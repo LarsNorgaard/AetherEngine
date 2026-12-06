@@ -458,7 +458,7 @@ By default AetherEngine does not tone-map (convert HDR to SDR, or to a dimmer di
 `LoadOptions.videoProcessing` (#957, opt-in) maps an HDR10 title brighter than the display to the display's peak itself, with BT.2390, instead of leaving it to the television. The title then plays on the software host.
 
 - Taken only for HDR10 (PQ) with a declared mastering display or MaxCLL whose peak is above `targetPeakNits`, on a display that takes HDR10.
-- Dolby Vision, HDR10+, HLG and SDR keep their usual route.
+- Dolby Vision, HDR10+, HLG and SDR keep their usual route. The exception is a Profile 7 or 8.1 title on a display without Dolby Vision: it is shown as its HDR10 base layer, and the tone map treats it as HDR10.
 - Each frame goes out with HDR10 metadata that says the target, so the television does not tone map it a second time.
 
 Details and costs: [api › `videoProcessing`](api.md#videoprocessing).

@@ -22,6 +22,19 @@ extension AetherEngine {
         (effectiveFormat == .hdr10 || effectiveFormat == .hdr10Plus) && panelRoutingSettled && routingPanelHDR
     }
 
+    /// The Dolby Vision profile the picture processing has to respect, or nil when the display presents
+    /// the source's HDR10 base layer. A Profile 7 or 8.1 source on a panel without Dolby Vision is served as
+    /// plain HDR10 (the clamp in `effectiveVideoFormat`), so the tone map applies to it like any HDR10
+    /// title. Profile 5 (IPT-PQ, no base layer to map) and every other record keep their Dolby Vision route.
+    nonisolated static func videoProcessingDolbyVisionProfile(
+        dvProfile: Int?, baseLayerCompatID: Int?, effectiveFormat: VideoFormat
+    ) -> Int? {
+        guard let dvProfile else { return nil }
+        let hdr10Base = dvProfile == 7 || baseLayerCompatID == 1
+        if effectiveFormat == .hdr10, hdr10Base { return nil }
+        return dvProfile
+    }
+
     func videoProcessingRouteDecision(
         options: LoadOptions, videoStream: UnsafeMutablePointer<AVStream>?, dvProfile: Int?,
         displayTakesHDR10: Bool, wirelessAirPlayRoute: Bool, demuxedAudioLive: Bool

@@ -10,7 +10,12 @@ the public-API contract.
 
 ## [Unreleased]
 
-_Nothing yet._
+### Changed
+
+- **Picture processing also tone maps a Dolby Vision source that the display presents as HDR10.** On a panel
+  without Dolby Vision, a Profile 7 or 8.1 title plays its HDR10 base layer. `LoadOptions.videoProcessing`
+  refused every Dolby Vision source, so that picture never reached the tone map. It now does, with the same
+  rules as an HDR10 title. Profile 5 and a display that keeps Dolby Vision are unchanged.
 
 ## [7.78.0] - 2026-11-30
 

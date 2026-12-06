@@ -6565,7 +6565,9 @@ public final class AetherEngine: ObservableObject {
             : videoProcessingRouteDecision(
                 options: options,
                 videoStream: probeOpened ? probe.stream(at: probe.videoStreamIndex) : nil,
-                dvProfile: detectedDVProfileNum,
+                dvProfile: Self.videoProcessingDolbyVisionProfile(
+                    dvProfile: detectedDVProfileNum, baseLayerCompatID: detectedDVBLCompatIDNum,
+                    effectiveFormat: effectiveFormat),
                 displayTakesHDR10: Self.videoProcessingDisplayTakesHDR10(
                     effectiveFormat: effectiveFormat, panelRoutingSettled: panelRoutingSettled,
                     routingPanelHDR: routingPanelHDR),

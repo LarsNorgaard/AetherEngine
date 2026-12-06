@@ -190,4 +190,22 @@ struct PictureProcessingTakesOnlyHDR10BrighterThanTheTargetTests {
         #expect(declared.maxCLL == 1200 && declared.masteringPeakNits == 0)
         #expect(Self.decide(declared: declared).plan?.sourcePeak == .maxCLL)
     }
+    /// A Dolby Vision source whose HDR10 base layer the display presents (Profile 7, or a record with
+    /// compatibility id 1, on a panel without Dolby Vision) is an HDR10 title for the tone map. Profile 5
+    /// and a display that keeps Dolby Vision are not.
+    @Test func aDolbyVisionSourcePresentedAsItsHDR10BaseLayerIsHandedToTheDecisionAsHDR10() {
+        let hdr10: VideoFormat = .hdr10
+        #expect(AetherEngine.videoProcessingDolbyVisionProfile(
+            dvProfile: 7, baseLayerCompatID: 6, effectiveFormat: hdr10) == nil)
+        #expect(AetherEngine.videoProcessingDolbyVisionProfile(
+            dvProfile: 8, baseLayerCompatID: 1, effectiveFormat: hdr10) == nil)
+        #expect(AetherEngine.videoProcessingDolbyVisionProfile(
+            dvProfile: 5, baseLayerCompatID: 0, effectiveFormat: hdr10) == 5)
+        #expect(AetherEngine.videoProcessingDolbyVisionProfile(
+            dvProfile: 8, baseLayerCompatID: 4, effectiveFormat: hdr10) == 8)
+        #expect(AetherEngine.videoProcessingDolbyVisionProfile(
+            dvProfile: 7, baseLayerCompatID: 6, effectiveFormat: .dolbyVision) == 7)
+        #expect(AetherEngine.videoProcessingDolbyVisionProfile(
+            dvProfile: nil, baseLayerCompatID: nil, effectiveFormat: hdr10) == nil)
+    }
 }
