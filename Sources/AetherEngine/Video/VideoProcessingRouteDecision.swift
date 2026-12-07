@@ -65,6 +65,8 @@ enum VideoProcessingRouteDecision: Equatable {
         case notFourTwoZero
         case geometryUnknown
         case wirelessAirPlayRoute
+        /// A Dolby Vision Profile 5 source VideoToolbox does not prove it can hardware-decode.
+        case hardwareHEVCDecodeUnavailable
         case demuxedAudioLive
         case stageFailedEarlier
     }
@@ -74,7 +76,7 @@ enum VideoProcessingRouteDecision: Equatable {
         carriesHDR10Plus: Bool, displayTakesHDR10: Bool, declared: HDR10StaticMetadata?,
         width: Int, height: Int, isFourTwoZero: Bool, wirelessAirPlayRoute: Bool, demuxedAudioLive: Bool,
         isDolbyVisionProfile5: Bool = false, dolbyVisionIPT: FrameIPTParams? = nil,
-        displayTakesDolbyVision: Bool = false,
+        hardwareDecodesHEVC: Bool = true, displayTakesDolbyVision: Bool = false,
         stageFailedEarlier: (VideoProcessingPlan) -> Bool = { _ in false }
     ) -> VideoProcessingRouteDecision {
         guard let options else { return .notTaken(.preferenceOff) }
@@ -86,6 +88,9 @@ enum VideoProcessingRouteDecision: Equatable {
             guard isDolbyVisionProfile5 else { return .notTaken(.dolbyVision) }
             guard !displayTakesDolbyVision else { return .notTaken(.dolbyVision) }
             guard displayTakesHDR10 else { return .notTaken(.displayNotHDR10) }
+            // The host decodes it with VideoToolbox only: libavcodec would hand the IPT signal on as is too, but
+            // the tap and the 10-bit 4:2:0 frames this route reads are the hardware decoder's.
+            guard hardwareDecodesHEVC else { return .notTaken(.hardwareHEVCDecodeUnavailable) }
             // The load found no usable first RPU: nothing to say what the picture is, so it plays native.
             guard let dolbyVisionIPT, dolbyVisionIPT.sourcePeakNits > 0 else { return .notTaken(.noStaticMetadata) }
             let peak = dolbyVisionIPT.sourcePeakNits
@@ -188,6 +193,7 @@ extension VideoProcessingRouteDecision.Reason {
         case .notFourTwoZero: return "source is not 8 or 10-bit 4:2:0"
         case .geometryUnknown: return "source size unknown"
         case .wirelessAirPlayRoute: return "a wireless AirPlay receiver holds the audio route"
+        case .hardwareHEVCDecodeUnavailable: return "VideoToolbox does not hardware-decode this stream"
         case .demuxedAudioLive: return "live stream with demuxed audio"
         case .stageFailedEarlier: return "the processing disabled itself for this title earlier in this process"
         }

@@ -1522,7 +1522,10 @@ final class SoftwarePlaybackHost {
         if let codecpar = vStream.pointee.codecpar,
            codecpar.pointee.codec_id == AV_CODEC_ID_VP9
             || (codecpar.pointee.codec_id == AV_CODEC_ID_HEVC
-                && VTCapabilityProbe.hardwareDecodeVerdict(codecpar: codecpar).opensHardwareDecoder) {
+                // A Profile 5 plan is HardwareVideoDecoder's alone: the load only takes it when VideoToolbox
+                // opens the stream, and a failed open is an error, never a libavcodec fallback.
+                && (videoProcessingPlan?.ipt == true
+                    || VTCapabilityProbe.hardwareDecodeVerdict(codecpar: codecpar).opensHardwareDecoder)) {
             videoDecoder.close()
             let dvProfile = configuredDVProfile ?? AetherEngine.dvProfile(stream: vStream)
             let chosen = selectVideoDecoder(

@@ -19,13 +19,15 @@ struct VideoProcessingRouteTakesProfile5Tests {
         options: VideoProcessingOptions? = target, isProfile5: Bool = true,
         params: FrameIPTParams? = ipt(peak: 4000), displayTakesHDR10: Bool = true,
         displayTakesDolbyVision: Bool = false, isFourTwoZero: Bool = true,
-        wirelessAirPlayRoute: Bool = false, stageFailedEarlier: @escaping (VideoProcessingPlan) -> Bool = { _ in false }
+        wirelessAirPlayRoute: Bool = false, hardwareDecodesHEVC: Bool = true,
+        stageFailedEarlier: @escaping (VideoProcessingPlan) -> Bool = { _ in false }
     ) -> VideoProcessingRouteDecision {
         VideoProcessingRouteDecision.decide(
             options: options, osSupportsStage: true, isPQ: false, isDolbyVision: true,
             carriesHDR10Plus: false, displayTakesHDR10: displayTakesHDR10, declared: nil,
             width: 3840, height: 2160, isFourTwoZero: isFourTwoZero, wirelessAirPlayRoute: wirelessAirPlayRoute,
             demuxedAudioLive: false, isDolbyVisionProfile5: isProfile5, dolbyVisionIPT: params,
+            hardwareDecodesHEVC: hardwareDecodesHEVC,
             displayTakesDolbyVision: displayTakesDolbyVision, stageFailedEarlier: stageFailedEarlier)
     }
 
@@ -86,5 +88,54 @@ struct VideoProcessingRouteTakesProfile5Tests {
             codecID: AV_CODEC_ID_HEVC, dvProfile: 5, dvBlCompatID: 0))
         #expect(!VideoRoutingPolicy.softwarePathCannotRepresent(
             codecID: AV_CODEC_ID_HEVC, dvProfile: 5, dvBlCompatID: 0, reconstructsDolbyVisionProfile5: true))
+    }
+
+    @Test func profile5WithoutAHardwareHEVCDecoderIsNotTaken() {
+        #expect(Self.decide(hardwareDecodesHEVC: false) == .notTaken(.hardwareHEVCDecodeUnavailable))
+        #expect(Self.decide(hardwareDecodesHEVC: true).plan != nil)
+    }
+
+    /// The load-level gate: URL sources only, HEVC Profile 5 only, and only where the panel can be observed.
+    @Test func theLoadMayTakeTheRouteOnlyForAUrlProfile5OnAnObservablePanel() {
+        func may(on: Bool = true, opened: Bool = true, url: Bool = true, hevc: Bool = true, profile: Int? = 5,
+                 observable: Bool = true) -> Bool {
+            AetherEngine.videoProcessingMayTakeDolbyVisionProfile5(
+                processingOn: on, probeOpened: opened, isURLSource: url, isHEVC: hevc, profile: profile,
+                capabilitiesObservable: observable)
+        }
+        #expect(may())
+        #expect(!may(on: false))
+        #expect(!may(opened: false))
+        #expect(!may(url: false))        // a custom reader's rebuild would hand its host no plan
+        #expect(!may(hevc: false))
+        #expect(!may(profile: 8))
+        #expect(!may(profile: 20))
+        #expect(!may(observable: false)) // macOS: a Dolby Vision panel cannot be told from one without
+    }
+
+    /// Every software host: a Profile 5 source without a Profile 5 plan is refused.
+    @Test func aSoftwareHostForProfile5WithoutAPlanIsRefused() {
+        func cannot(codec: AVCodecID = AV_CODEC_ID_HEVC, profile: Int? = 5, rpu: Int? = nil, compat: Int? = 0,
+                    baseLayerOnly: Bool = false, presentable: Bool = false, plan: Bool) -> Bool {
+            AetherEngine.softwareHostCannotRepresentDolbyVision(
+                codecID: codec, sourceDVProfile: profile, rpuProfile: rpu, blCompatID: compat,
+                baseLayerOnly: baseLayerOnly, baseLayerPresentable: presentable, hostPlanIsProfile5: plan)
+        }
+        #expect(cannot(plan: false))
+        #expect(!cannot(plan: true))
+        #expect(!cannot(profile: 8, compat: 1, plan: false))
+        #expect(!cannot(rpu: 8, plan: false))                                   // the RPU corrects the record
+        #expect(!cannot(baseLayerOnly: true, presentable: true, plan: false))
+        #expect(!cannot(codec: AV_CODEC_ID_H264, plan: false))
+    }
+
+    @Test func switchingTheOptionOffInPlaceIsRefusedForAProfile5Session() {
+        var on = LoadOptions(); on.videoProcessing = Self.target
+        let off = LoadOptions()
+        #expect(SessionOptionCorrection.videoProcessingRouteRefusal(
+            isCustomSource: true, current: on, proposed: off, sessionPlanIsProfile5: true)
+            == .videoProcessingRouteNeedsFreshLoad)
+        #expect(SessionOptionCorrection.videoProcessingRouteRefusal(
+            isCustomSource: true, current: on, proposed: off) == nil)
     }
 }

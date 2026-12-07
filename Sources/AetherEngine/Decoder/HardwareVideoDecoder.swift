@@ -730,11 +730,13 @@ final class HardwareVideoDecoder: VideoDecodingPipeline, @unchecked Sendable {
             if lost, (packet.pointee.flags & AV_PKT_FLAG_KEY) != 0 { onKeyframeWhileLost?() }
             return
         }
-        lock.unlock()
         #if DualLayerDolbyVision
-        // After the epoch check, in decode order: a Profile 5 plan matches each frame to its RPU by PTS.
+        // Under the same lock as the epoch check, in decode order: `flush()` takes it to retire the epoch and
+        // reset the tap, so a pre-seek RPU cannot land after the reset. A Profile 5 plan matches each frame to
+        // its RPU by PTS. The parse is tens of microseconds.
         iptFrameTap?.notePacket(UnsafePointer(packet), timeBase: timeBase)
         #endif
+        lock.unlock()
 
         // Wrap the packet (HEVC length-prefix framing from FFmpeg's matroska demuxer, already the VT-expected format)
         // in a CMBlockBuffer+CMSampleBuffer. Copy once: VT may retain the buffer past the call (async decode),
@@ -914,11 +916,11 @@ final class HardwareVideoDecoder: VideoDecodingPipeline, @unchecked Sendable {
         if bumpingEpoch {   // AE#492
             epochLock.lock(); _feedEpoch &+= 1; epochLock.unlock()
         }
+        #if DualLayerDolbyVision
+        iptFrameTap?.reset()   // the next frames belong to other packets; under the lock `decode` notes under
+        #endif
         let session = self.session
         lock.unlock()
-        #if DualLayerDolbyVision
-        iptFrameTap?.reset()   // the next frames belong to other packets
-        #endif
         guard let session else { return }
         // Drain in-flight frames then signal a discontinuity so VT drops its reference picture state.
         VTDecompressionSessionWaitForAsynchronousFrames(session)

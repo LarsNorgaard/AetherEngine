@@ -1,4 +1,5 @@
 import Foundation
+import AetherLibavcodec
 import AetherLibavformat
 import AetherLibavutil
 
@@ -35,10 +36,38 @@ extension AetherEngine {
         return dvProfile
     }
 
+    /// Whether the load may take the Dolby Vision Profile 5 route for this source (the flag `decide` reads;
+    /// the display and the first RPU are asked after it). Only a URL source (a rebuild of a custom-reader
+    /// session builds its host without the plan, which would show raw IPT), only HEVC Profile 5, and only
+    /// where the display's Dolby Vision support is observable: on macOS without that, a Dolby Vision panel
+    /// cannot be told from one without, and the route would replace Apple's Dolby Vision.
+    nonisolated static func videoProcessingMayTakeDolbyVisionProfile5(
+        processingOn: Bool, probeOpened: Bool, isURLSource: Bool, isHEVC: Bool, profile: Int?,
+        capabilitiesObservable: Bool
+    ) -> Bool {
+        processingOn && probeOpened && isURLSource && isHEVC && profile == 5 && capabilitiesObservable
+    }
+
+    /// The software host's own guard (every build of one, rebuilds included): a Profile 5 source whose host
+    /// has no Profile 5 plan would show raw IPT, so the host is refused. `softwarePathCannotRepresent` with
+    /// the session's state, which a reload judges the same way (`decodePathRefusal`).
+    nonisolated static func softwareHostCannotRepresentDolbyVision(
+        codecID: AVCodecID, sourceDVProfile: Int?, rpuProfile: Int?, blCompatID: Int?,
+        baseLayerOnly: Bool, baseLayerPresentable: Bool, hostPlanIsProfile5: Bool
+    ) -> Bool {
+        VideoRoutingPolicy.softwarePathCannotRepresent(
+            codecID: codecID,
+            dvProfile: DolbyVisionRecordAudit.correctedProfile(record: sourceDVProfile, rpu: rpuProfile) ?? sourceDVProfile,
+            dvBlCompatID: blCompatID,
+            presentsDolbyVisionBaseLayer: baseLayerOnly && baseLayerPresentable,
+            reconstructsDolbyVisionProfile5: hostPlanIsProfile5)
+    }
+
     func videoProcessingRouteDecision(
         options: LoadOptions, videoStream: UnsafeMutablePointer<AVStream>?, dvProfile: Int?,
         displayTakesHDR10: Bool, displayTakesDolbyVision: Bool = false,
         isDolbyVisionProfile5: Bool = false, dolbyVisionIPT: FrameIPTParams? = nil,
+        hardwareDecodesHEVC: Bool = true,
         wirelessAirPlayRoute: Bool, demuxedAudioLive: Bool
     ) -> VideoProcessingRouteDecision {
         guard options.videoProcessing != nil else { return .notTaken(.preferenceOff) }
@@ -75,7 +104,7 @@ extension AetherEngine {
             isFourTwoZero: isFourTwoZero, wirelessAirPlayRoute: wirelessAirPlayRoute,
             demuxedAudioLive: demuxedAudioLive,
             isDolbyVisionProfile5: isDolbyVisionProfile5, dolbyVisionIPT: dolbyVisionIPT,
-            displayTakesDolbyVision: displayTakesDolbyVision,
+            hardwareDecodesHEVC: hardwareDecodesHEVC, displayTakesDolbyVision: displayTakesDolbyVision,
             stageFailedEarlier: { VideoProcessingFailureMemory.contains($0, frameRate: frameRate) })
     }
 

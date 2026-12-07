@@ -675,4 +675,9 @@ final class DocumentedConstantsTests: XCTestCase {
         XCTAssertEqual(DolbyVisionLayerJoin<Int>.agreeingRunForRepair, 16)
         assertDocumented("once sixteen units agreed", try felDocument())
     }
+
+    func testProfile5RpuProbeBudgetMatchesDocumentation() throws {
+        XCTAssertEqual(DolbyVisionRecordAudit.auditPacketBudget, 16)
+        assertDocumented("reads at most 16 video packets", try documentation())
+    }
 }

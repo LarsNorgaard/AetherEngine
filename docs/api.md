@@ -3317,22 +3317,22 @@ The load logs one `[VideoProcessing] taken: <size>, tone map <source> nit (<mast
   - The title (size, declared metadata and target) is remembered for the process: with the source frame rate after an overrun or failures, at any rate after HDR10+. A later load it covers logs `[VideoProcessing] not taken (the processing disabled itself for this title earlier in this process)`.
 - **Timing log.** For the first ten 48-frame windows, it logs `[VideoProcessing] timing: ... ms mean over 48 frames at ... ms interval`.
 
+**Going back to native.** As for the upscaler: a URL VOD session that only the processing put on the software path reloads at the current position on the native path once it switches itself off (logged as `[VideoProcessing] processing disabled on a session it alone put on the software path: ...`). A custom `IOReader` source and a live session stay on the software path, with frames delivered as decoded (a Profile 5 source: dropped).
+
+**Correcting it.** A tuning field, correctable through `reloadAtCurrentPosition(applying:)` on a URL source, which re-runs `load()` and decides the route again. On a custom `IOReader` source, turning it off is honoured in place. Turning it on, or changing `targetPeakNits` while it is on, is refused with `SessionReloadRefusal.videoProcessingRouteNeedsFreshLoad`.
+
 ##### Dolby Vision Profile 5 as HDR10
 
 A Dolby Vision Profile 5 HEVC source has no HDR10 base layer (IPT-PQ-c2), so a display without Dolby Vision cannot show it from the base layer. With `videoProcessing` on, the engine reconstructs each frame from IPT to PQ BT.2020 on the GPU, using the frame's own RPU, then tone maps it as above. The display gets HDR10.
 
-- **Taken when** the source is Dolby Vision Profile 5 HEVC, the load can read its first RPU, and the display takes HDR10 but not Dolby Vision. Logged as `[VideoProcessing] taken: ..., Dolby Vision Profile 5 to PQ, ...`; `convertsDolbyVisionProfile5` is true in the status.
+- **Taken when** the source is a URL source with Dolby Vision Profile 5 HEVC that VideoToolbox hardware-decodes, the load can read its first RPU, and the display takes HDR10 but not Dolby Vision. A custom `IOReader` source keeps its route. On macOS the display's Dolby Vision support cannot be observed, so the route is not taken there and Apple's Dolby Vision plays. Logged as `[VideoProcessing] taken: ..., Dolby Vision Profile 5 to PQ, ...`; `convertsDolbyVisionProfile5` is true in the status.
 - **A display that takes Dolby Vision keeps Apple's Dolby Vision**, with the whole option off for that title (`[VideoProcessing] not taken (Dolby Vision source)`).
 - **Other Dolby Vision** (Profile 20, AV1 Profile 10, Profile 7 and 8) keeps its usual route.
 - **No readable first RPU** is `not taken (the source declares no mastering display and no MaxCLL)`: it plays native as before.
 - **The source peak** is the RPU's own (`sourcePeakNits`), not the container's. At or below `targetPeakNits` the frame is only reconstructed, with no tone map.
-- **Never passed through.** A failure, overrun or disable drops the frame (the picture freezes), because an IPT frame shown as decoded is green and purple. Where the session can return to native it does (see below).
+- **Never passed through.** A failure, overrun or disable drops the frame (the picture freezes), because an IPT frame shown as decoded is green and purple. Where the session can return to native it does (see "Going back to native" above).
 - **Interlaced sources** are not deinterlaced in this session; Profile 5 is progressive.
 - Needs the `DualLayerDolbyVision` package trait. Without it a Profile 5 source behaves as before.
-
-**Going back to native.** As for the upscaler: a URL VOD session that only the processing put on the software path reloads at the current position on the native path once it switches itself off (logged as `[VideoProcessing] processing disabled on a session it alone put on the software path: ...`). A custom `IOReader` source and a live session stay on the software path, with frames delivered as decoded (a Profile 5 source: dropped).
-
-**Correcting it.** A tuning field, correctable through `reloadAtCurrentPosition(applying:)` on a URL source, which re-runs `load()` and decides the route again. On a custom `IOReader` source, turning it off is honoured in place. Turning it on, or changing `targetPeakNits` while it is on, is refused with `SessionReloadRefusal.videoProcessingRouteNeedsFreshLoad`.
 
 #### `autoplay`
 

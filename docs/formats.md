@@ -668,15 +668,17 @@ It is the CPU reference a GPU kernel has to match. It applies no tone map. An RP
 - the source is Dolby Vision Profile 5 HEVC (a record the RPU contradicts, #532, is not Profile 5 here)
 - the display takes HDR10 but not Dolby Vision, and the panel routes as HDR once the load has settled it
 - the load read a usable first RPU from its own probe demuxer (no second open; it reads at most 16 video packets and rewinds). The RPU gives the source peak, so no container metadata is needed
-- the source is 8 or 10-bit 4:2:0, VOD and seekable, not a wireless AirPlay route, and OS 26 or later
+- VideoToolbox proves it can hardware-decode the stream (`VTCapabilityProbe.opensHardwareDecoder`)
+- the source is a URL (a custom `IOReader` source keeps its route, because a rebuild of its session cannot carry the plan), 8 or 10-bit 4:2:0, VOD and seekable, not a wireless AirPlay route, and OS 26 or later
+- the platform can observe the display's Dolby Vision support (tvOS, iOS). On macOS that cannot be told, so the route is not taken and Apple's Dolby Vision plays
 
-The session then runs on the software host. Each frame is reconstructed to PQ BT.2020 on the GPU with its own RPU, tone mapped to `targetPeakNits` when the peak is above it, and shown as HDR10. The display criteria ask for HDR10 (`hvc1`), not Dolby Vision. The video is decoded by the host's usual decoder for HEVC, and the RPU of each packet is read as the packet goes in. Interlace handling is off for this session, because Profile 5 is progressive.
+The session then runs on the software host. Each frame is reconstructed to PQ BT.2020 on the GPU with its own RPU, tone mapped to `targetPeakNits` when the peak is above it, and shown as HDR10. The video is decoded by VideoToolbox (`HardwareVideoDecoder`, never libavcodec), and the RPU of each packet is read as the packet goes in. Interlace handling is off for this session, because Profile 5 is progressive.
 
 **Kept native.**
 
 - A display that takes Dolby Vision always keeps Apple's Dolby Vision (`[VideoProcessing] not taken (Dolby Vision source)`).
 - Dolby Vision Profile 20, AV1 Profile 10, Profile 7 and Profile 8 keep their usual route.
-- A first RPU that cannot be read (or a source that cannot be rewound after the read, or a live source) plays native, as without the option. The log says `not taken (the source declares no mastering display and no MaxCLL)`.
+- A stream VideoToolbox does not hardware-decode, and a first RPU that cannot be read (or a source that cannot be rewound after the read, or a live source) plays native, as without the option. The log says `not taken (the source declares no mastering display and no MaxCLL)`.
 - With `videoProcessing` nil, or a build without the trait, Profile 5 behaves as before.
 
 **Fallback.** A frame that fails, or that cannot be reconstructed, is dropped and never shown as IPT. If processing then switches itself off, the status carries the reason (`$activeVideoProcessing`) and a URL VOD session that only the processing put on the software path reloads native, see [`videoProcessing`](api.md#videoprocessing).

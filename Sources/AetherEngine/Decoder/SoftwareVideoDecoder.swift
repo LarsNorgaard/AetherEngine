@@ -459,7 +459,8 @@ final class SoftwareVideoDecoder: VideoDecodingPipeline, @unchecked Sendable {
         if let epoch, epoch != _feedEpoch { lock.unlock(); return }
         guard let ctx = codecContext else { lock.unlock(); return }
         #if DualLayerDolbyVision
-        // Under the lock, after the epoch check: a packet a flush retired never reaches the tap.
+        // Under the lock, after the epoch check: a packet a flush retired never reaches the tap, and `flush()`
+        // resets it under the same lock. The parse (one RPU, tens of microseconds) is cheap next to the send.
         iptFrameTap?.notePacket(UnsafePointer(packet), timeBase: timeBase)
         #endif
         var sendStart = DispatchTime.now().uptimeNanoseconds

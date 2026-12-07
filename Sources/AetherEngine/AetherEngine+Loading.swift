@@ -2252,6 +2252,22 @@ extension AetherEngine {
             sessionPlan: sourceVideoProcessingPlan, optionOn: loadedOptions.videoProcessing != nil,
             disabled: sourceVideoProcessingDisabled)
         host.videoProcessingPlan = processingRebuild.plan
+        // Every software host, a rebuild included: IPT-PQ-c2 shown without its plan is green and purple, and a
+        // rebuild can hand the host no plan (the processing switched itself off, or the option went off).
+        if Self.softwareHostCannotRepresentDolbyVision(
+            codecID: lastDetectedVideoCodec, sourceDVProfile: sourceDVProfile,
+            rpuProfile: sourceDolbyVisionRPUProfile, blCompatID: sourceDVBLCompatID,
+            baseLayerOnly: loadedOptions.dolbyVisionHandling == .baseLayerOnly,
+            baseLayerPresentable: sourceDolbyVisionBaseLayerPresentable,
+            hostPlanIsProfile5: host.videoProcessingPlan?.ipt == true) {
+            EngineLog.emit(
+                "[AetherEngine] software host for a Dolby Vision Profile 5 source without a Profile 5 plan; "
+                + "IPT-PQ-c2 would render green/purple, failing fast (#176)",
+                category: .engine)
+            publishError(.dolbyVisionRequiresHardware,
+                         "Dolby Vision Profile 5 requires a hardware playback path on this device")
+            throw AetherEngineError.dolbyVisionUnplayableOnSoftwarePath(profile: "5")
+        }
         host.elType = elType ?? sourceElType
         host.objectAudioRendering = loadedOptions.objectAudioRendering
         host.rendersDTSXObjectAudio = loadedOptions.rendersDTSXObjectAudio

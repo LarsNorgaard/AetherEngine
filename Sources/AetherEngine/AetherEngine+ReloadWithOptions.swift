@@ -150,7 +150,8 @@ extension AetherEngine {
 
         // #957: the same shape for the picture processing.
         if let refusal = SessionOptionCorrection.videoProcessingRouteRefusal(
-            isCustomSource: isCustomSource, current: loadedOptions, proposed: proposed
+            isCustomSource: isCustomSource, current: loadedOptions, proposed: proposed,
+            sessionPlanIsProfile5: sourceVideoProcessingPlan?.ipt == true
         ) {
             EngineLog.emit(
                 "[AetherEngine] videoProcessing correction refused, \(refusal.rawValue): a custom source keeps "
@@ -537,11 +538,17 @@ enum SessionOptionCorrection {
 
     /// Why a correction of `videoProcessing` cannot be honoured, or nil when it can (#957). Same rule as
     /// `upscaleRouteRefusal`: on a custom source turning it on, or changing the target while it stays on,
-    /// is refused; turning it off is honoured, because the next host simply gets no plan.
+    /// is refused; turning it off is honoured, because the next host simply gets no plan. A Dolby Vision
+    /// Profile 5 session (`sessionPlanIsProfile5`) is the exception: with no plan its next host would show raw
+    /// IPT, so turning it off is refused too and the title is loaded again (a URL source reloads, to native).
     static func videoProcessingRouteRefusal(
-        isCustomSource: Bool, current: LoadOptions, proposed: LoadOptions
+        isCustomSource: Bool, current: LoadOptions, proposed: LoadOptions, sessionPlanIsProfile5: Bool = false
     ) -> SessionReloadRefusal? {
-        guard isCustomSource, let next = proposed.videoProcessing, next != current.videoProcessing else { return nil }
+        guard isCustomSource else { return nil }
+        if sessionPlanIsProfile5, proposed.videoProcessing == nil, current.videoProcessing != nil {
+            return .videoProcessingRouteNeedsFreshLoad
+        }
+        guard let next = proposed.videoProcessing, next != current.videoProcessing else { return nil }
         return .videoProcessingRouteNeedsFreshLoad
     }
 
