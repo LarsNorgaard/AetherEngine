@@ -6,6 +6,11 @@ import Foundation
 /// trailing byte), the first RPU of "Test Jellyfin 4K DV P5.mp4" from Jellyfin's test-video set
 /// (https://repo.jellyfin.org/test-videos/, CC BY-SA 4.0).
 enum DolbyVisionIPTFixture {
+    /// The fixture RPU parsed into reconstruction parameters, shared by the CPU and GPU tests.
+    static func params() -> DolbyVisionIPTParams? {
+        rpu.withUnsafeBufferPointer { DolbyVisionIPTParams.parse(rpuNAL: $0.baseAddress!, length: $0.count) }
+    }
+
     static let rpuHex = [
         "7c01190809004061b6506f003ff801ffc00fffd0000008000006800000400000340000030200000301a2000031f06912",
         "000fc5b04432000010bea57000000300008000000300800000042b9fea3fea3fea342b9fea3fea3fea342b9ffff00000",

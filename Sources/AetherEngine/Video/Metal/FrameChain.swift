@@ -37,6 +37,8 @@ final class FrameChain {
     private let kernels: FrameChainKernels
     private let io: MetalFrameIO
     private let stages: [any FrameChainStage]
+    /// Replaces the YCbCr to RGB kernel (`FrameChainInput`); nil is the chain's own conversion.
+    private let inputKernel: (any FrameChainInput)?
     /// Nil when the chain runs as one round-trip kernel (`isRoundTripOnly`).
     private let rgb: MTLTexture?
     /// One kernel from the input planes to the output planes, no RGB texture.
@@ -53,9 +55,12 @@ final class FrameChain {
 
     /// `fusesRoundTrip: false` keeps the two passes even where one kernel would do; for comparing the two.
     /// `io` is the chain's own texture cache and dispatch; nil makes one for `device`.
+    /// `input` replaces the chain's YCbCr to RGB kernel (a Dolby Vision Profile 5 picture is not YCbCr). With
+    /// one the chain never fuses the round trip, and its output is always 10-bit video-range BT.2020 PQ,
+    /// whatever the input buffer carried (`attach` writes the tags). The input buffer must be 10-bit.
     init(device: MTLDevice, queue: MTLCommandQueue, sourceWidth: Int, sourceHeight: Int,
          targetWidth: Int, targetHeight: Int, stages: [any FrameChainStage], fusesRoundTrip: Bool = true,
-         io: MetalFrameIO? = nil) throws {
+         io: MetalFrameIO? = nil, input: (any FrameChainInput)? = nil) throws {
         let kernels: FrameChainKernels
         do {
             kernels = try FrameChainKernels.shared(for: device)
@@ -73,8 +78,9 @@ final class FrameChain {
         self.targetWidth = targetWidth
         self.targetHeight = targetHeight
         self.stages = stages
+        inputKernel = input
         let toneMaps = stages.compactMap(\.fusedToneMap)
-        isRoundTripOnly = fusesRoundTrip && toneMaps.count <= 1
+        isRoundTripOnly = fusesRoundTrip && input == nil && toneMaps.count <= 1
             && stages.allSatisfy { $0.isIdentity || $0.fusedToneMap != nil }
             && sourceWidth == targetWidth && sourceHeight == targetHeight
         roundTripToneMap = isRoundTripOnly ? toneMaps.first : nil
@@ -106,6 +112,18 @@ final class FrameChain {
     /// `outputColorVolume`. Callers run it on every buffer `process` returns.
     func attach(from input: CVPixelBuffer, to output: CVPixelBuffer) {
         FrameChainOutputAttachments.carry(from: input, to: output, volume: outputColorVolume)
+        if inputKernel != nil {
+            // The input kernel's picture is PQ-coded BT.2020 whatever the buffer said (Profile 5 buffers carry
+            // no usable tags, or IPT's own), and the output is encoded with the BT.2020 matrix.
+            let tags: [(CFString, CFString)] = [
+                (kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_2020),
+                (kCVImageBufferTransferFunctionKey, kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ),
+                (kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_2020),
+            ]
+            for (key, value) in tags {
+                CVBufferSetAttachment(output, key, value, .shouldPropagate)
+            }
+        }
     }
 
     /// `picture` is the region of `input` the chain scales (the clean aperture), with an even origin.
@@ -137,7 +155,15 @@ final class FrameChain {
             || format == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
         var params = FrameChainColorParams(tenBit: tenBit, videoRange: videoRange, matrix: UpscaleMatrix.of(input),
                                            siting: ChromaSiting.of(input), origin: (picture.x, picture.y))
-        let output = try makeOutput(format: format)
+        var outputFormat = format
+        if inputKernel != nil {
+            // IPT codes are read as they are; the output is 10-bit video-range BT.2020 whatever the input was.
+            guard tenBit else { throw Failure("input kernel needs a 10-bit buffer, got format \(format)") }
+            params = FrameChainColorParams(tenBit: true, videoRange: true, matrix: .bt2020,
+                                           siting: ChromaSiting.of(input), origin: (picture.x, picture.y))
+            outputFormat = kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
+        }
+        let output = try makeOutput(format: outputFormat)
         let lumaFormat: MTLPixelFormat = tenBit ? .r16Unorm : .r8Unorm
         let chromaFormat: MTLPixelFormat = tenBit ? .rg16Unorm : .rg8Unorm
         // The wide round trip sees luma and the output chroma as 4-sample texels (2 CbCr pairs for chroma).
@@ -154,7 +180,11 @@ final class FrameChain {
         }
         enc.setBytes(&params, length: MemoryLayout<FrameChainColorParams>.size, index: 0)
         if let rgb {
-            Self.dispatch(enc, kernels.toRGB, textures: [iy, ic, rgb], grid: (sourceWidth, sourceHeight), io: io)
+            if let inputKernel {
+                inputKernel.encode(enc, luma: iy, chroma: ic, rgb: rgb, io: io)
+            } else {
+                Self.dispatch(enc, kernels.toRGB, textures: [iy, ic, rgb], grid: (sourceWidth, sourceHeight), io: io)
+            }
             var current = rgb
             var written = false
             for (i, stage) in stages.enumerated() {
@@ -231,6 +261,17 @@ final class FrameChain {
         guard status == kCVReturnSuccess, let buffer else { throw Failure("pool buffer: \(status)") }
         return buffer
     }
+}
+
+/// What fills the chain's RGB texture from the input planes instead of the YCbCr to RGB kernel: a picture
+/// whose samples are not Y'CbCr (Dolby Vision Profile 5's IPT). The chain has bound its colour parameters at
+/// buffer 0 (the picture origin leads them); `luma` is r16Unorm and `chroma` rg16Unorm, 10-bit in the high
+/// bits of 16, and `rgb` is the half-float texture at the source size, to be written with PQ-coded
+/// BT.2020 RGB in 0...1. Not trait-gated: the chain compiles the same with or without the DV composer.
+@available(tvOS 26, iOS 26, macOS 26, visionOS 26, *)
+protocol FrameChainInput: AnyObject {
+    func encode(_ encoder: MTLComputeCommandEncoder, luma: MTLTexture, chroma: MTLTexture, rgb: MTLTexture,
+                io: MetalFrameIO)
 }
 
 /// One step of a `FrameChain`: RGB half-float texture in, RGB half-float texture out.

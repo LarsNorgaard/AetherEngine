@@ -4,9 +4,7 @@ import Testing
 
 struct DolbyVisionIPTParamsTests {
     func fixtureParams() -> DolbyVisionIPTParams? {
-        DolbyVisionIPTFixture.rpu.withUnsafeBufferPointer {
-            DolbyVisionIPTParams.parse(rpuNAL: $0.baseAddress!, length: $0.count)
-        }
+        DolbyVisionIPTFixture.params()
     }
 
     @Test("a real Profile 5 RPU parses into reconstruction parameters")
