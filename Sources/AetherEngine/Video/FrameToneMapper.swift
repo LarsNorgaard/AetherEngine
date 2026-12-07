@@ -14,7 +14,9 @@ import Metal
 /// (`DolbyVisionIPTInput`), which reads each frame's own RPU parameters, and runs `ToneMapStage` after it
 /// when the plan has a curve (a plain pass-through otherwise). Such a frame carries no usable PQ tag or
 /// metadata, so the plan's declaration stands in for both, HDR10+ never applies, and a frame without
-/// parameters is dropped, not delivered as the original (a Profile 5 picture is no picture to show as it is).
+/// parameters is dropped, not delivered as the original (a Profile 5 picture is no picture to show as it is). Every
+/// path that passes a frame through for another plan (a failure, the stage switched off, a frame it cannot
+/// take) drops it for this one; the failure and overrun status is reported as before.
 ///
 /// The curve starts from the frame's own HDR10 metadata and falls back to the plan's (the source's
 /// declaration) for a frame that carries none. A frame the stage does not apply to (not PQ, not 4:2:0, a
@@ -148,7 +150,7 @@ final class FrameToneMapper: @unchecked Sendable {
                ipt: FrameIPTParams? = nil) -> PipelinedFrameStage.Begun {
         processLock.lock()
         defer { processLock.unlock() }
-        guard !isDisabled else { return .passThrough }
+        guard !isDisabled else { return plan.ipt ? .drop : .passThrough }
         if plan.ipt { return beginIPT(input, pts: pts, ipt: ipt) }
         if carriesHDR10Plus {
             disable(reason: "HDR10+ metadata in the stream (the display would map the mapped picture again)",
@@ -222,12 +224,12 @@ final class FrameToneMapper: @unchecked Sendable {
         let format = CVPixelBufferGetPixelFormatType(input)
         guard FrameChain.supportedFormats.contains(format) else {
             notePassThrough("pixel format \(format) is not 8 or 10-bit 4:2:0")
-            return .passThrough
+            return .drop
         }
         let picture = FrameUpscaler.pictureRegion(of: input)
         guard picture.width % 2 == 0, picture.height % 2 == 0 else {
             notePassThrough("picture \(picture.width)x\(picture.height) is odd")
-            return .passThrough
+            return .drop
         }
         #if DualLayerDolbyVision
         do {
@@ -238,12 +240,12 @@ final class FrameToneMapper: @unchecked Sendable {
             return try encodeFrame(input, picture: picture, chain: built.chain, status: built.status)
         } catch {
             recordFailure(error)
-            return .passThrough
+            return .drop
         }
         #else
         _ = ipt
         notePassThrough("Dolby Vision Profile 5 reconstruction is not built in")
-        return .passThrough
+        return .drop
         #endif
     }
 

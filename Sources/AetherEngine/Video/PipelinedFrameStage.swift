@@ -88,6 +88,9 @@ final class PipelinedFrameStage: @unchecked Sendable {
     static let settleTimeout = 0.5
 
     let depth: Int
+    /// True when a frame whose GPU work failed (its completion returns nil) is dropped, not delivered as
+    /// the original: for a picture the renderer cannot show undecoded (Dolby Vision Profile 5's IPT).
+    let dropsFailedGPUFrames: Bool
     /// `settleTimeout` unless a test needs `settle()` to outlast a slow runner: the settle test holds a
     /// frame for a 200 ms window and then releases it, and on a loaded CI runner that took past 0.5 s,
     /// so `settle()` gave up first and the test read the timeout as an early return.
@@ -126,12 +129,14 @@ final class PipelinedFrameStage: @unchecked Sendable {
     /// `deliver` is the decoder's own frame handler; `begin` runs on the submitting thread. `stamp` reads
     /// the generation a frame was decoded under, `isCurrent` says whether a generation is still live.
     init(depth: Int = defaultDepth,
+         dropsFailedGPUFrames: Bool = false,
          settleTimeout: Double = PipelinedFrameStage.settleTimeout,
          stamp: @escaping @Sendable () -> UInt64 = { 0 },
          isCurrent: @escaping @Sendable (UInt64) -> Bool = { _ in true },
          deliver: @escaping DecodedFrameHandler,
          begin: @escaping (CVPixelBuffer, CMTime, Data?) -> Begun) {
         self.depth = max(1, depth)
+        self.dropsFailedGPUFrames = dropsFailedGPUFrames
         self.settleTimeout = settleTimeout
         self.deliver = deliver
         self.begin = begin
@@ -192,7 +197,8 @@ final class PipelinedFrameStage: @unchecked Sendable {
                         complete: @escaping @Sendable (Double) -> CVPixelBuffer?, start: UInt64) {
         work.commandBuffer.addCompletedHandler { [self] _ in
             lock.lock(); let released = entry.released ?? DispatchTime.now().uptimeNanoseconds; lock.unlock()
-            finish(entry, output: complete(Double(released - start) / 1_000_000), inline: false)
+            let output = complete(Double(released - start) / 1_000_000)
+            finish(entry, output: output, inline: false, dropped: output == nil && dropsFailedGPUFrames)
         }
         work.commandBuffer.commit()
     }

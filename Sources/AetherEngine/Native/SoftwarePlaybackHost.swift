@@ -1340,7 +1340,7 @@ final class SoftwarePlaybackHost {
                 let interval = frameRate.flatMap { $0.isFinite && $0 > 0 ? 1 / $0 : nil } ?? 1.0 / 25
                 let stage = FrameToneMapper(plan: plan, frameInterval: interval)
                 frameToneMapper = stage
-                let pipeline = makeFramePipeline(handler, depth: stage.pipelineDepth) { buffer, pts, hdr10Plus in
+                let pipeline = makeFramePipeline(handler, depth: stage.pipelineDepth, dropsFailedFrames: plan.ipt) { buffer, pts, hdr10Plus in
                     stage.begin(buffer, pts: pts, carriesHDR10Plus: hdr10Plus != nil)
                 }
                 framePipeline = pipeline
@@ -1375,9 +1375,10 @@ final class SoftwarePlaybackHost {
     private func makeFramePipeline(
         _ handler: @escaping DecodedFrameHandler,
         depth: Int = PipelinedFrameStage.defaultDepth,
+        dropsFailedFrames: Bool = false,
         begin: @escaping (CVPixelBuffer, CMTime, Data?) -> PipelinedFrameStage.Begun
     ) -> PipelinedFrameStage {
-        PipelinedFrameStage(depth: depth, stamp: { [weak self] in self?.decodeGeneration ?? 0 },
+        PipelinedFrameStage(depth: depth, dropsFailedGPUFrames: dropsFailedFrames, stamp: { [weak self] in self?.decodeGeneration ?? 0 },
                             isCurrent: { [weak self] generation in self?.seekGeneration == generation },
                             deliver: handler, begin: begin)
     }

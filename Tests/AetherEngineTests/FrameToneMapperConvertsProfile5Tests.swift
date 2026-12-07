@@ -107,6 +107,25 @@ struct FrameToneMapperConvertsProfile5Tests {
         #expect(stage.disabledReason == nil)
     }
 
+    @Test("a Profile 5 frame the chain refuses is dropped, never passed through")
+    @available(macOS 26, iOS 26, tvOS 26, visionOS 26, *)
+    func issueP5FrameTheChainRefusesIsDropped() throws {
+        let params = try #require(DolbyVisionIPTFixture.params())
+        let stage = FrameToneMapper(plan: Self.iptPlan(targetPeakNits: 600), frameInterval: 1.0 / 24)
+        var pb: CVPixelBuffer?
+        let attrs: [CFString: Any] = [kCVPixelBufferMetalCompatibilityKey: true,
+                                      kCVPixelBufferIOSurfacePropertiesKey: [String: Any]()]
+        #expect(CVPixelBufferCreate(kCFAllocatorDefault, Self.size, Self.size,
+                                    kCVPixelFormatType_420YpCbCr8BiPlanarFullRange, attrs as CFDictionary,
+                                    &pb) == kCVReturnSuccess)
+        let eightBit = try #require(pb)
+        switch stage.begin(eightBit, pts: .zero, carriesHDR10Plus: false, ipt: FrameIPTParams(params)) {
+        case .drop: break
+        default: Issue.record("a frame the chain refuses must deliver nothing")
+        }
+        #expect(stage.stats.failures == 1)
+    }
+
     @Test("HDR10+ does not switch off a Profile 5 plan")
     @available(macOS 26, iOS 26, tvOS 26, visionOS 26, *)
     func issueP5PlanIgnoresHDR10Plus() throws {
