@@ -1393,6 +1393,7 @@ final class SoftwarePlaybackHost {
                     let ipt = params.map { FrameIPTParams($0) }
                     return stage.begin(buffer, pts: pts, carriesHDR10Plus: hdr10Plus != nil, ipt: ipt)
                     #else
+                    _ = self   // the capture is for the trait branch's starvation report
                     return stage.begin(buffer, pts: pts, carriesHDR10Plus: hdr10Plus != nil)
                     #endif
                 }

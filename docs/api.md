@@ -3325,12 +3325,13 @@ The load logs one `[VideoProcessing] taken: <size>, tone map <source> nit (<mast
 
 A Dolby Vision Profile 5 HEVC source has no HDR10 base layer (IPT-PQ-c2), so a display without Dolby Vision cannot show it from the base layer. With `videoProcessing` on, the engine reconstructs each frame from IPT to PQ BT.2020 on the GPU, using the frame's own RPU, then tone maps it as above. The display gets HDR10.
 
-- **Taken when** the source is a URL source with Dolby Vision Profile 5 HEVC that VideoToolbox hardware-decodes, the load can read its first RPU, and the display takes HDR10 but not Dolby Vision. A custom `IOReader` source keeps its route. On macOS the display's Dolby Vision support cannot be observed, so the route is not taken there and Apple's Dolby Vision plays. Logged as `[VideoProcessing] taken: ..., Dolby Vision Profile 5 to PQ, ...`; `convertsDolbyVisionProfile5` is true in the status.
+- **Taken when** the source is a URL source with Dolby Vision Profile 5 HEVC that VideoToolbox hardware-decodes, the load can read its first RPU, the source is VOD and seekable and 8 or 10-bit 4:2:0, routing has not already put it on the software path (`preferredDecodePath` `.software`: such a title keeps failing fast as before), and the display takes HDR10 but not Dolby Vision. A custom `IOReader` source keeps its route. On macOS the display's Dolby Vision support cannot be observed, so the route is not taken there and Apple's Dolby Vision plays. Logged as `[VideoProcessing] taken: ..., Dolby Vision Profile 5 to PQ, ...`; `convertsDolbyVisionProfile5` is true in the status.
 - **A display that takes Dolby Vision keeps Apple's Dolby Vision**, with the whole option off for that title (`[VideoProcessing] not taken (Dolby Vision source)`).
 - **Other Dolby Vision** (Profile 20, AV1 Profile 10, Profile 7 and 8) keeps its usual route.
 - **No readable first RPU** is `not taken (the source declares no mastering display and no MaxCLL)`: it plays native as before.
 - **The source peak** is the RPU's own (`sourcePeakNits`), not the container's. At or below `targetPeakNits` the frame is only reconstructed, with no tone map.
 - **Never passed through.** A failure, overrun or disable drops the frame (the picture freezes), because an IPT frame shown as decoded is green and purple. Where the session can return to native it does (see "Going back to native" above).
+- **Frames without RPU parameters.** 48 frames in a row without RPU parameters (counted since the last seek, before the first usable RPU) switch the processing off and hand the session to the native route, as a disable does.
 - **Interlaced sources** are not deinterlaced in this session; Profile 5 is progressive.
 - Needs the `DualLayerDolbyVision` package trait. Without it a Profile 5 source behaves as before.
 

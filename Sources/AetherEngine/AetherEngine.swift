@@ -6577,7 +6577,7 @@ public final class AetherEngine: ObservableObject {
         let isDolbyVisionProfile5 = Self.videoProcessingMayTakeDolbyVisionProfile5(
             processingOn: options.videoProcessing != nil, probeOpened: probeOpened, isURLSource: isURLSource,
             isHEVC: detectedCodecID == AV_CODEC_ID_HEVC, profile: correctedDVProfile ?? detectedDVProfileNum,
-            capabilitiesObservable: Self.perModeDisplayCapabilitiesObservable)
+            capabilitiesObservable: Self.perModeDisplayCapabilitiesObservable, routedSoftware: useSoftwarePath)
         if isDolbyVisionProfile5, processingDisplayTakesHDR10, effectiveFormat != .dolbyVision {
             hardwareDecodesHEVC = opensHardwareHEVC()
         }
@@ -6629,6 +6629,7 @@ public final class AetherEngine: ObservableObject {
             EngineLog.emit(line, category: .engine)
         }
         sourceVideoProcessingPlan = processingDecision.plan
+        if processingDecision.plan?.ipt == true { Self.prewarmDolbyVisionProfile5Pipelines() }
         sourceSoftwareOnlyForVideoProcessing = sourceVideoProcessingPlan != nil && !useSoftwarePath
         if sourceVideoProcessingPlan != nil { useSoftwarePath = true }
         // TEST-ONLY: forces SW path for aetherctl live --sw; unset in shipping builds.

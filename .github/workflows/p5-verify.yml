@@ -25,9 +25,6 @@ concurrency:
   group: p5-verify-${{ github.ref }}
   cancel-in-progress: true
 
-env:
-  SWIFT_FLAGS: ${{ (inputs.runner || 'macos-26') == 'macos-26' && '-Xswiftc -Xfrontend -Xswiftc -solver-expression-time-threshold=600' || '' }}
-
 jobs:
   verify:
     runs-on: ${{ inputs.runner || 'macos-26' }}
@@ -41,10 +38,9 @@ jobs:
           key: swiftpm-repos-${{ hashFiles('Package.resolved') }}
           restore-keys: swiftpm-repos-
 
-      # xcode-27 jobs sat queued until cancelled (2026-12-07), so the default is macos-26. It carries
-      # Xcode 26.x only (Swift 6.3), whose type checker gives up on PerFrameBenchmark.swift:383, so
-      # SWIFT_FLAGS raises the solver limit there. A pass here is a strong signal, not proof for Xcode 27.
-      - name: Select Xcode 27
+      # xcode-27 jobs sat queued until cancelled (2026-12-07), so the default is macos-26, which carries
+      # Xcode 26.x only. A pass there is a strong signal, not proof for Xcode 27.
+      - name: Select newest Xcode
         run: |
           ls -d /Applications/Xcode*.app
           xcode=$(ls -d /Applications/Xcode_27*.app 2>/dev/null | sort -V | tail -n 1)
@@ -53,17 +49,17 @@ jobs:
           swift --version
 
       - name: swift build (default traits)
-        run: swift build $SWIFT_FLAGS
+        run: swift build
 
       - name: swift build --build-tests (all traits)
-        run: swift build $SWIFT_FLAGS --enable-all-traits --build-tests --scratch-path .build-alltraits
+        run: swift build --enable-all-traits --build-tests --scratch-path .build-alltraits
 
       - name: swift test (all traits)
         run: |
           if [ -n "${{ inputs.filter }}" ]; then
-            Scripts/ci-hang-watchdog.sh 10 swift test $SWIFT_FLAGS --enable-all-traits --scratch-path .build-alltraits --skip-build --filter "${{ inputs.filter }}"
+            Scripts/ci-hang-watchdog.sh 10 swift test --enable-all-traits --scratch-path .build-alltraits --skip-build --filter "${{ inputs.filter }}"
           else
-            Scripts/ci-hang-watchdog.sh 10 swift test $SWIFT_FLAGS --enable-all-traits --scratch-path .build-alltraits --skip-build
+            Scripts/ci-hang-watchdog.sh 10 swift test --enable-all-traits --scratch-path .build-alltraits --skip-build
           fi
 
       - name: Build the tests for tvOS Simulator
@@ -74,5 +70,4 @@ jobs:
             -destination 'generic/platform=tvOS Simulator' \
             -derivedDataPath .build/xcode-tvos \
             EXCLUDED_ARCHS=x86_64 \
-            CODE_SIGNING_ALLOWED=NO \
-            ${{ (inputs.runner || 'macos-26') == 'macos-26' && 'OTHER_SWIFT_FLAGS="$(inherited) -Xfrontend -solver-expression-time-threshold=600"' || '' }}
+            CODE_SIGNING_ALLOWED=NO

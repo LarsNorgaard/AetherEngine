@@ -667,6 +667,7 @@ It is the CPU reference a GPU kernel has to match. It applies no tone map. An RP
 
 - the source is Dolby Vision Profile 5 HEVC (a record the RPU contradicts, #532, is not Profile 5 here)
 - the display takes HDR10 but not Dolby Vision, and the panel routes as HDR once the load has settled it
+- routing has not already put the title on the software path (`LoadOptions.preferredDecodePath` `.software`): that session has no native route to hand back to, so it fails fast as before
 - the load read a usable first RPU from its own probe demuxer (no second open; it reads at most 16 video packets and rewinds). The RPU gives the source peak, so no container metadata is needed
 - VideoToolbox proves it can hardware-decode the stream (`VTCapabilityProbe.opensHardwareDecoder`)
 - the source is a URL (a custom `IOReader` source keeps its route, because a rebuild of its session cannot carry the plan), 8 or 10-bit 4:2:0, VOD and seekable, not a wireless AirPlay route, and OS 26 or later
@@ -682,7 +683,7 @@ The session then runs on the software host. Each frame is reconstructed to PQ BT
 - A first RPU that cannot be read (or a source that cannot be rewound after the read, or a live source) plays native, as without the option. The log says `not taken (the source declares no mastering display and no MaxCLL)`.
 - With `videoProcessing` nil, or a build without the trait, Profile 5 behaves as before.
 
-**Fallback.** A frame that fails, or that cannot be reconstructed, is dropped and never shown as IPT. If processing then switches itself off, the status carries the reason (`$activeVideoProcessing`) and a URL VOD session that only the processing put on the software path reloads native, see [`videoProcessing`](api.md#videoprocessing). The same reload happens when the conversion cannot get RPU parameters: 48 frames in a row without them (counted since the last seek, before the first usable RPU) switch the processing off. The plan is recorded as failed, the frames stop, and the session reloads at the current position once, through `reloadAtCurrentPosition()`, which decides the route again and plays native (`[VideoProcessing] Dolby Vision Profile 5 frames lack RPU parameters`). A custom source or a live session has no such reload and stays frozen.
+**Fallback.** A frame that fails, or that cannot be reconstructed, is dropped and never shown as IPT. If processing then switches itself off, the status carries the reason (`$activeVideoProcessing`) and a URL VOD session that only the processing put on the software path reloads native, see [`videoProcessing`](api.md#videoprocessing). The same reload happens when the conversion cannot get RPU parameters: 48 frames in a row without RPU parameters (counted since the last seek, before the first usable RPU) switch the processing off. The plan is recorded as failed, the frames stop, and the session reloads at the current position once, through `reloadAtCurrentPosition()`, which decides the route again and plays native (`[VideoProcessing] Dolby Vision Profile 5 frames lack RPU parameters`). A custom source or a live session has no such reload and stays frozen.
 
 #### Profile 7
 

@@ -2229,6 +2229,29 @@ extension AetherEngine {
             await activateRendererAudioSession(audioSourceStreamIndex: audioSourceStreamIndex)
             try checkLoadCurrent(generation)
         }
+        let processingRebuild = VideoProcessingRouteDecision.forRebuild(
+            sessionPlan: sourceVideoProcessingPlan, optionOn: loadedOptions.videoProcessing != nil,
+            disabled: sourceVideoProcessingDisabled)
+        // Every software host, a rebuild included: IPT-PQ-c2 shown without its plan is green and purple, and a
+        // rebuild can hand the host no plan (the processing switched itself off, or the option went off).
+        if Self.softwareHostCannotRepresentDolbyVision(
+            codecID: lastDetectedVideoCodec, sourceDVProfile: sourceDVProfile,
+            rpuProfile: sourceDolbyVisionRPUProfile, blCompatID: sourceDVBLCompatID,
+            baseLayerOnly: loadedOptions.dolbyVisionHandling == .baseLayerOnly,
+            baseLayerPresentable: sourceDolbyVisionBaseLayerPresentable,
+            hostPlanIsProfile5: processingRebuild.plan?.ipt == true) {
+            let profileLabel = lastDetectedVideoCodec == AV_CODEC_ID_AV1 ? "10.0" : "5"
+            EngineLog.emit(
+                "[AetherEngine] software host for a Dolby Vision Profile \(profileLabel) source without a Profile 5 plan; "
+                + "IPT-PQ-c2 would render green/purple, failing fast (#176)",
+                category: .engine)
+            // As `load()`'s own fail-fast: the handed demuxer is ours to close.
+            preopenedDemuxer?.markClosed()
+            if let demuxer = preopenedDemuxer { BlockingWork.detached { demuxer.close() } }
+            publishError(.dolbyVisionRequiresHardware,
+                         "Dolby Vision Profile \(profileLabel) requires a hardware playback path on this device")
+            throw AetherEngineError.dolbyVisionUnplayableOnSoftwarePath(profile: profileLabel)
+        }
         // Drop the previous session's sinks BEFORE anything wires this one's. Standing further down,
         // between two groups of `.store(in:)` calls, this cancelled everything wired above it: the
         // SW-PiP cue mirror never delivered a cue after the frame compositor was armed. Both halves
@@ -2248,27 +2271,7 @@ extension AetherEngine {
         host.preferDualLayerDolbyVision = loadedOptions.preferDualLayerDolbyVision
         host.upscalePlan = upscaleRebuild.plan
         host.upscaleSizePolicy = UpscaleSizePolicy(loadedOptions)
-        let processingRebuild = VideoProcessingRouteDecision.forRebuild(
-            sessionPlan: sourceVideoProcessingPlan, optionOn: loadedOptions.videoProcessing != nil,
-            disabled: sourceVideoProcessingDisabled)
         host.videoProcessingPlan = processingRebuild.plan
-        // Every software host, a rebuild included: IPT-PQ-c2 shown without its plan is green and purple, and a
-        // rebuild can hand the host no plan (the processing switched itself off, or the option went off).
-        if Self.softwareHostCannotRepresentDolbyVision(
-            codecID: lastDetectedVideoCodec, sourceDVProfile: sourceDVProfile,
-            rpuProfile: sourceDolbyVisionRPUProfile, blCompatID: sourceDVBLCompatID,
-            baseLayerOnly: loadedOptions.dolbyVisionHandling == .baseLayerOnly,
-            baseLayerPresentable: sourceDolbyVisionBaseLayerPresentable,
-            hostPlanIsProfile5: host.videoProcessingPlan?.ipt == true) {
-            let profileLabel = lastDetectedVideoCodec == AV_CODEC_ID_AV1 ? "10.0" : "5"
-            EngineLog.emit(
-                "[AetherEngine] software host for a Dolby Vision Profile \(profileLabel) source without a Profile 5 plan; "
-                + "IPT-PQ-c2 would render green/purple, failing fast (#176)",
-                category: .engine)
-            publishError(.dolbyVisionRequiresHardware,
-                         "Dolby Vision Profile \(profileLabel) requires a hardware playback path on this device")
-            throw AetherEngineError.dolbyVisionUnplayableOnSoftwarePath(profile: profileLabel)
-        }
         host.elType = elType ?? sourceElType
         host.objectAudioRendering = loadedOptions.objectAudioRendering
         host.rendersDTSXObjectAudio = loadedOptions.rendersDTSXObjectAudio

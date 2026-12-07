@@ -36,6 +36,16 @@ extension AetherEngine {
         return dvProfile
     }
 
+    /// A Profile 5 plan compiles its Metal pipelines off the decode thread, so the first frame does not pay
+    /// for them inside the overrun window (the FEL composer's `prewarmDualLayerDolbyVision` does the same).
+    nonisolated static func prewarmDolbyVisionProfile5Pipelines() {
+        #if DualLayerDolbyVision && !targetEnvironment(simulator)
+        if #available(tvOS 26, iOS 26, macOS 26, visionOS 26, *) {
+            BlockingWork.detached(priority: .utility) { DolbyVisionIPTInput.prewarmPipelines() }
+        }
+        #endif
+    }
+
     /// Whether the load may take the Dolby Vision Profile 5 route for this source (the flag `decide` reads;
     /// the display and the first RPU are asked after it). Only a URL source (a rebuild of a custom-reader
     /// session builds its host without the plan, which would show raw IPT), only HEVC Profile 5, and only
@@ -43,9 +53,12 @@ extension AetherEngine {
     /// cannot be told from one without, and the route would replace Apple's Dolby Vision.
     nonisolated static func videoProcessingMayTakeDolbyVisionProfile5(
         processingOn: Bool, probeOpened: Bool, isURLSource: Bool, isHEVC: Bool, profile: Int?,
-        capabilitiesObservable: Bool
+        capabilitiesObservable: Bool, routedSoftware: Bool
     ) -> Bool {
-        processingOn && probeOpened && isURLSource && isHEVC && profile == 5 && capabilitiesObservable
+        // A session routing already put on the software path has no native route to return to when the
+        // conversion stops, so it keeps failing fast as it did before the route existed.
+        !routedSoftware && processingOn && probeOpened && isURLSource && isHEVC && profile == 5
+            && capabilitiesObservable
     }
 
     /// The software host's own guard (every build of one, rebuilds included): a Profile 5 source whose host
@@ -154,7 +167,17 @@ extension AetherEngine {
         guard Self.upscaleDisableReturnsToNative(
             softwareOnlyForUpscale: sourceSoftwareOnlyForVideoProcessing, isCustomSource: isCustomSource,
             isLive: loadedOptions.isLive)
-        else { return }
+        else {
+            // No native return exists and the dropped frames would freeze the picture silently: say so, as
+            // the load's own Profile 5 fail-fast does.
+            if plan.ipt {
+                EngineLog.emit("[VideoProcessing] Dolby Vision Profile 5 conversion stopped and the session "
+                               + "cannot return to the native route", category: .engine)
+                publishError(.dolbyVisionRequiresHardware,
+                             "Dolby Vision Profile 5 requires a hardware playback path on this device")
+            }
+            return
+        }
         guard upscaleNativeReturnOwed != loadGeneration else { return }
         upscaleNativeReturnOwed = loadGeneration
         nativeReturnOwedBy = "[VideoProcessing] processing"

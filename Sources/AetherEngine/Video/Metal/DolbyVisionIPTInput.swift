@@ -56,18 +56,36 @@ final class DolbyVisionIPTInput: FrameChainInput, @unchecked Sendable {
     private var slot = 0
     private var pending: DolbyVisionIPTParams?
 
-    /// `slotCount` is how many frames' buffers exist; it must be at least the depth of the
-    /// `PipelinedFrameStage` that drives the chain (two frames on the GPU today), or a frame's buffers are
-    /// rewritten while the GPU still reads them.
-    init(device: MTLDevice, slotCount: Int = 2) throws {
-        guard slotCount >= 1 else { throw FrameChain.Failure("slot count \(slotCount)") }
-        pipeline = try Self.cache.resolve(device: device) {
+    private static func resolvePipeline(_ device: MTLDevice) throws -> MTLComputePipelineState {
+        try cache.resolve(device: device) {
             let library = try device.makeLibrary(source: DolbyVisionIPTShaderSource.source, options: nil)
             guard let function = library.makeFunction(name: DolbyVisionIPTShaderSource.kernelName) else {
                 throw FrameChain.Failure("kernel \(DolbyVisionIPTShaderSource.kernelName) missing")
             }
             return try device.makeComputePipelineState(function: function)
         }
+    }
+
+    /// Compiles the input's pipeline and the chain's kernels for the system default device now, off the
+    /// decode thread, so the first Profile 5 frame finds them built. The same caches the stage reads, so a
+    /// frame that starts mid-compile waits for this one. False when there is no device or a compile fails
+    /// (kept, as on first use).
+    static func prewarmPipelines() -> Bool {
+        guard let device = MTLCreateSystemDefaultDevice() else { return false }
+        let start = CFAbsoluteTimeGetCurrent()
+        guard (try? resolvePipeline(device)) != nil, (try? FrameChainKernels.shared(for: device)) != nil
+        else { return false }
+        EngineLog.emit(String(format: "[VideoProcessing] Dolby Vision Profile 5 pipelines ready after %.1f ms (prewarm)",
+                              (CFAbsoluteTimeGetCurrent() - start) * 1000), category: .swPlayback, level: .verbose)
+        return true
+    }
+
+    /// `slotCount` is how many frames' buffers exist; it must be at least the depth of the
+    /// `PipelinedFrameStage` that drives the chain (two frames on the GPU today), or a frame's buffers are
+    /// rewritten while the GPU still reads them.
+    init(device: MTLDevice, slotCount: Int = 2) throws {
+        guard slotCount >= 1 else { throw FrameChain.Failure("slot count \(slotCount)") }
+        pipeline = try Self.resolvePipeline(device)
         func buffers(_ length: Int) throws -> [MTLBuffer] {
             try (0..<slotCount).map { _ in
                 guard let b = device.makeBuffer(length: length, options: .storageModeShared) else {

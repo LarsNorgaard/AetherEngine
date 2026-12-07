@@ -104,6 +104,9 @@ final class FrameToneMapper: @unchecked Sendable {
     private var iptInput: AnyObject?
     private var droppedWithoutParametersNoted = false
     private var recentMs: [Double] = []
+    /// A Profile 5 plan's frame that built the chain holds the decode thread for the chain's setup, not for
+    /// its work: it is left out of the timing window (other plans never set this).
+    private var excludeNextFromTiming = false
     private var totalMs = 0.0
     private var timingLinesLogged = 0
     private var consecutiveFailures = 0
@@ -277,6 +280,7 @@ final class FrameToneMapper: @unchecked Sendable {
         chain = built
         iptInput = input
         chainSize = (width, height)
+        excludeNextFromTiming = true
         EngineLog.emit(String(format: "[VideoProcessing] chain %@ for %dx%d: Dolby Vision Profile 5 to PQ, %@",
                               rebuilt ? "rebuilt" : "built", width, height,
                               plan.curve.map { String(format: "tone map %g nit to %g nit", $0.sourcePeakNits,
@@ -333,19 +337,26 @@ final class FrameToneMapper: @unchecked Sendable {
 
     private func recordSuccess(_ ms: Double, status: VideoProcessingStatus) {
         consecutiveFailures = 0
-        totalMs += ms
-        recentMs.append(ms)
-        if recentMs.count > Self.budgetWindow { recentMs.removeFirst() }
+        let excludedFromTiming = excludeNextFromTiming
+        excludeNextFromTiming = false
+        if !excludedFromTiming {
+            totalMs += ms
+            recentMs.append(ms)
+            if recentMs.count > Self.budgetWindow { recentMs.removeFirst() }
+        }
         stateLock.lock()
         _stats.framesProcessed += 1
-        _stats.meanMs = totalMs / Double(_stats.framesProcessed)
-        _stats.maxMs = max(_stats.maxMs, ms)
+        if !excludedFromTiming {
+            _stats.meanMs = totalMs / Double(_stats.framesProcessed)
+            _stats.maxMs = max(_stats.maxMs, ms)
+        }
         let frames = _stats.framesProcessed
         let changed = _delivered != status
         if changed { _delivered = status }
         let handler = _onEvent
         stateLock.unlock()
         if changed { handler?(.processed(status)) }
+        if excludedFromTiming { return }
 
         let windowMean = recentMs.reduce(0, +) / Double(recentMs.count)
         if frames % Self.budgetWindow == 0, timingLinesLogged < Self.timingLines {

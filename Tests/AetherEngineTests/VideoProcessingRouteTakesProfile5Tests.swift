@@ -98,10 +98,10 @@ struct VideoProcessingRouteTakesProfile5Tests {
     /// The load-level gate: URL sources only, HEVC Profile 5 only, and only where the panel can be observed.
     @Test func theLoadMayTakeTheRouteOnlyForAUrlProfile5OnAnObservablePanel() {
         func may(on: Bool = true, opened: Bool = true, url: Bool = true, hevc: Bool = true, profile: Int? = 5,
-                 observable: Bool = true) -> Bool {
+                 observable: Bool = true, software: Bool = false) -> Bool {
             AetherEngine.videoProcessingMayTakeDolbyVisionProfile5(
                 processingOn: on, probeOpened: opened, isURLSource: url, isHEVC: hevc, profile: profile,
-                capabilitiesObservable: observable)
+                capabilitiesObservable: observable, routedSoftware: software)
         }
         #expect(may())
         #expect(!may(on: false))
@@ -110,6 +110,7 @@ struct VideoProcessingRouteTakesProfile5Tests {
         #expect(!may(hevc: false))
         #expect(!may(profile: 8))
         #expect(!may(profile: 20))
+        #expect(!may(software: true))    // routing chose software already: no native return to fall back to
         #expect(!may(observable: false)) // macOS: a Dolby Vision panel cannot be told from one without
     }
 
