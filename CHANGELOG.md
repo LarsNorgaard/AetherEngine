@@ -10,6 +10,12 @@ the public-API contract.
 
 ## [Unreleased]
 
+### Fixed
+
+- **Dolby Vision Profile 5 to HDR10 no longer crashes on the first frame.** The frame closure was MainActor
+  isolated and ran on VideoToolbox's callback thread, so Swift's executor check stopped the app (7.79.0). It
+  is now `@Sendable` and runs on the decoder thread as intended.
+
 ### Added
 
 - **A Dolby Vision Profile 5 title plays as HDR10 on a display without Dolby Vision (`LoadOptions.videoProcessing`).**

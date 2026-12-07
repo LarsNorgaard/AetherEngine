@@ -1376,7 +1376,9 @@ final class SoftwarePlaybackHost {
                 let tap = plan.ipt ? iptFrameTap : nil
                 let starvation = IPTStarvationLatch()
                 #endif
-                let pipeline = makeFramePipeline(handler, depth: stage.pipelineDepth, dropsFailedFrames: plan.ipt) { [weak self] buffer, pts, hdr10Plus in
+                // @Sendable so the closure is not MainActor isolated: it runs on the decoder's callback thread, and
+                // an isolated closure that captures `self` traps there in Swift's executor check.
+                let pipeline = makeFramePipeline(handler, depth: stage.pipelineDepth, dropsFailedFrames: plan.ipt) { @Sendable [weak self] buffer, pts, hdr10Plus in
                     #if DualLayerDolbyVision
                     // Once the engine has been told the conversion is starved, no further frame is enqueued: the
                     // session is about to reload on the native route.
