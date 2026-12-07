@@ -55,14 +55,16 @@ struct DolbyVisionProfile5DecodesTenBitTests {
     @Test("a Profile 5 stream with no transfer and no bit depth decodes at 10 bits")
     func profile5IsTenBit() throws {
         try Self.withStream(dolbyVisionProfile: 5) { stream in
-            #expect(try VideoToolboxVideoFormat.make(stream: stream).bitDepth == 10)
+            let configuration = try VideoToolboxVideoFormat.make(stream: stream)
+            #expect(configuration.bitDepth == 10)
         }
     }
 
     @Test("the same stream without a Dolby Vision record stays at 8 bits")
     func plainStreamStaysEightBit() throws {
         try Self.withStream(dolbyVisionProfile: nil) { stream in
-            #expect(try VideoToolboxVideoFormat.make(stream: stream).bitDepth == 8)
+            let configuration = try VideoToolboxVideoFormat.make(stream: stream)
+            #expect(configuration.bitDepth == 8)
         }
     }
 
