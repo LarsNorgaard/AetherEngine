@@ -15,6 +15,9 @@ the public-API contract.
 - **Dolby Vision Profile 5 to HDR10 no longer crashes on the first frame.** The frame closure was MainActor
   isolated and ran on VideoToolbox's callback thread, so Swift's executor check stopped the app (7.79.0). It
   is now `@Sendable` and runs on the decoder thread as intended.
+- **Dolby Vision Profile 5 to HDR10 now runs on the device instead of falling back at once.** VideoToolbox was
+  asked for 8-bit buffers, because a Profile 5 MP4 names no HDR transfer and no bit depth, and the conversion
+  refuses 8-bit frames. A Profile 5 stream now decodes at 10 bits, in its own range.
 
 ### Added
 

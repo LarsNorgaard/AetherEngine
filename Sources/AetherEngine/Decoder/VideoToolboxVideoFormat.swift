@@ -64,8 +64,11 @@ enum VideoToolboxVideoFormat {
                 kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms: atoms
             ])
             addColor(codecpar: codecpar, to: extensions)
+            // Dolby Vision Profile 5 is always Main 10 but names no transfer (its planes are IPT) and an MP4
+            // leaves bits_per_raw_sample at 0, so without the record check it decoded to 8 bits.
             let bitDepth = codecpar.pointee.bits_per_raw_sample > 8
-                || ColorAttachments.isHDRTransfer(codecpar.pointee.color_trc) ? 10 : 8
+                || ColorAttachments.isHDRTransfer(codecpar.pointee.color_trc)
+                || FrameDecodeContext.isDVNoBaseLayer(codecpar: UnsafePointer(codecpar)) ? 10 : 8
             return Configuration(
                 codecName: "HEVC",
                 codecType: kCMVideoCodecType_HEVC,
