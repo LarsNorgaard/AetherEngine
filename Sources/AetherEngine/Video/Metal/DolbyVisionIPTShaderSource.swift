@@ -44,21 +44,22 @@ struct DoviIPTMatrices {
 static inline float dovi_ipt_pq_eotf(float e) {
     const float m1 = 0.1593017578125f, m2 = 78.84375f;
     const float c1 = 0.8359375f, c2 = 18.8515625f, c3 = 18.6875f;
-    float ep = pow(max(e, 0.0f), 1.0f / m2);
+    float ep = precise::pow(max(e, 0.0f), 1.0f / m2);
     float num = max(ep - c1, 0.0f);
     float den = max(c2 - c3 * ep, 1e-6f);
-    return pow(num / den, 1.0f / m1);
+    return precise::pow(num / den, 1.0f / m1);
 }
 
 static inline float dovi_ipt_pq_oetf(float l) {
     const float m1 = 0.1593017578125f, m2 = 78.84375f;
     const float c1 = 0.8359375f, c2 = 18.8515625f, c3 = 18.6875f;
-    float lm = pow(max(l, 0.0f), m1);
-    return pow((c1 + c2 * lm) / (1.0f + c3 * lm), m2);
+    float lm = precise::pow(max(l, 0.0f), m1);
+    return precise::pow((c1 + c2 * lm) / (1.0f + c3 * lm), m2);
 }
 
 // One thread per output sample, at the full size of the chain's RGB texture. Luma and chroma are read as
-// the codes they hold (a 10-bit plane keeps the code in the high bits of 16: unorm * 65535 / 64), chroma
+// the codes they hold (a 10-bit plane keeps the code in the high bits of 16: unorm * 65535 / 64, floored
+// with a quarter-code guard against float error, as the composer's `>> 6` drops the low bits), chroma
 // at the 4:2:0 site of the sample's 2x2 block, nearest. Curve inputs are normalised by bl_max + 1, the
 // composer's convention, so the prediction matches the CPU reference.
 kernel void dovi_ipt_to_pq_rgb(
@@ -76,10 +77,10 @@ kernel void dovi_ipt_to_pq_rgb(
     }
     const float code_scale = 65535.0f / 64.0f;
     uint2 pos = gid + uint2(origin.originX, origin.originY);
-    int code_i = int(rint(luma_tex.read(pos).r * code_scale));
-    float2 c = chroma_tex.read(pos >> 1u).rg * code_scale;
-    int code_t = int(rint(c.x));
-    int code_p = int(rint(c.y));
+    int code_i = int(floor(luma_tex.read(pos).r * code_scale + 0.25f));
+    float2 c = chroma_tex.read(pos >> 1u).rg * code_scale + 0.25f;
+    int code_t = int(floor(c.x));
+    int code_p = int(floor(c.y));
 
     uint norm_u = params.bl_max + 1u;
     float norm = float(norm_u);
@@ -107,7 +108,7 @@ kernel void dovi_ipt_to_pq_rgb(
     float3 rgb_lin = float3(dot(m.lms_to_rgb0.xyz, lin), dot(m.lms_to_rgb1.xyz, lin), dot(m.lms_to_rgb2.xyz, lin));
     rgb_lin = max(rgb_lin, 0.0f);
     float3 pq = float3(dovi_ipt_pq_oetf(rgb_lin.x), dovi_ipt_pq_oetf(rgb_lin.y), dovi_ipt_pq_oetf(rgb_lin.z));
-    rgb_tex.write(half4(half3(pq), 1.0h), gid);
+    rgb_tex.write(half4(half3(saturate(pq)), 1.0h), gid);
 }
 """
 }

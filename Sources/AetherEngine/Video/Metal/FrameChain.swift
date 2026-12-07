@@ -159,6 +159,7 @@ final class FrameChain {
         if inputKernel != nil {
             // IPT codes are read as they are; the output is 10-bit video-range BT.2020 whatever the input was.
             guard tenBit else { throw Failure("input kernel needs a 10-bit buffer, got format \(format)") }
+            guard inputKernel?.hasPendingParams == true else { throw Failure("input has no parameters") }
             params = FrameChainColorParams(tenBit: true, videoRange: true, matrix: .bt2020,
                                            siting: ChromaSiting.of(input), origin: (picture.x, picture.y))
             outputFormat = kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
@@ -181,7 +182,12 @@ final class FrameChain {
         enc.setBytes(&params, length: MemoryLayout<FrameChainColorParams>.size, index: 0)
         if let rgb {
             if let inputKernel {
-                inputKernel.encode(enc, luma: iy, chroma: ic, rgb: rgb, io: io)
+                do {
+                    try inputKernel.encode(enc, luma: iy, chroma: ic, rgb: rgb, io: io)
+                } catch {
+                    enc.endEncoding()
+                    throw Failure("input kernel failed", underlying: error)
+                }
             } else {
                 Self.dispatch(enc, kernels.toRGB, textures: [iy, ic, rgb], grid: (sourceWidth, sourceHeight), io: io)
             }
@@ -270,8 +276,12 @@ final class FrameChain {
 /// BT.2020 RGB in 0...1. Not trait-gated: the chain compiles the same with or without the DV composer.
 @available(tvOS 26, iOS 26, macOS 26, visionOS 26, *)
 protocol FrameChainInput: AnyObject {
+    /// True when the next `encode` has what it needs (a frame's parameters). The chain asks before it
+    /// allocates anything, so a frame the input cannot take fails cleanly.
+    var hasPendingParams: Bool { get }
+    /// Throws when it cannot encode; the chain then ends the encoder and fails the frame.
     func encode(_ encoder: MTLComputeCommandEncoder, luma: MTLTexture, chroma: MTLTexture, rgb: MTLTexture,
-                io: MetalFrameIO)
+                io: MetalFrameIO) throws
 }
 
 /// One step of a `FrameChain`: RGB half-float texture in, RGB half-float texture out.

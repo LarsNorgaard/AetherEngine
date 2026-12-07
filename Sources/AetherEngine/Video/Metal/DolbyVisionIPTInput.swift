@@ -40,16 +40,12 @@ struct DoviIPTMatrices {
 /// YCbCr to RGB kernel (`dovi_ipt_to_pq_rgb`). The result is what `DolbyVisionIPTParams.reconstructPQ`
 /// computes on the CPU, and the stages after it see an ordinary HDR10 picture.
 ///
-/// The RPU changes every frame, so `setParams` is called before each `encode`. The parameter and MMR
-/// buffers are double-buffered: `FrameChain.encode` hands its work to a `PipelinedFrameStage`, which keeps
-/// two frames on the GPU, so a frame's buffers are not rewritten until the frame before it has finished.
+/// Per frame: `setParams` with that frame's RPU, then exactly one `encode`. `setParams` only stores the
+/// parameters; `encode` takes them (nothing is pending afterwards), advances to the next in-flight slot and
+/// writes them into that slot's buffers, so the slot rotates once per encoded frame. An `encode` with
+/// nothing pending throws: a frame without an RPU is never reconstructed with the previous frame's.
 @available(tvOS 26, iOS 26, macOS 26, visionOS 26, *)
 final class DolbyVisionIPTInput: FrameChainInput, @unchecked Sendable {
-
-    /// In-flight frames; the same as `FrameToneMapper` keeps on the GPU.
-    static let slotCount = 2
-    /// `float`s in the MMR table: three components, eight pieces, a constant and 21 coefficients each.
-    private static let mmrTableFloats = 3 * DoviMmrParams.maxPieces * (1 + DoviMmrParams.coefficientsPerPiece)
 
     private static let cache = MetalPipelineCache<MTLComputePipelineState>()
 
@@ -58,10 +54,13 @@ final class DolbyVisionIPTInput: FrameChainInput, @unchecked Sendable {
     private let mmrBuffers: [MTLBuffer]
     private let lock = NSLock()
     private var slot = 0
-    private var matrices = DoviIPTMatrices()
-    private var hasParams = false
+    private var pending: DolbyVisionIPTParams?
 
-    init(device: MTLDevice) throws {
+    /// `slotCount` is how many frames' buffers exist; it must be at least the depth of the
+    /// `PipelinedFrameStage` that drives the chain (two frames on the GPU today), or a frame's buffers are
+    /// rewritten while the GPU still reads them.
+    init(device: MTLDevice, slotCount: Int = 2) throws {
+        guard slotCount >= 1 else { throw FrameChain.Failure("slot count \(slotCount)") }
         pipeline = try Self.cache.resolve(device: device) {
             let library = try device.makeLibrary(source: DolbyVisionIPTShaderSource.source, options: nil)
             guard let function = library.makeFunction(name: DolbyVisionIPTShaderSource.kernelName) else {
@@ -70,7 +69,7 @@ final class DolbyVisionIPTInput: FrameChainInput, @unchecked Sendable {
             return try device.makeComputePipelineState(function: function)
         }
         func buffers(_ length: Int) throws -> [MTLBuffer] {
-            try (0..<Self.slotCount).map { _ in
+            try (0..<slotCount).map { _ in
                 guard let b = device.makeBuffer(length: length, options: .storageModeShared) else {
                     throw FrameChain.Failure("buffer of \(length) bytes not allocated")
                 }
@@ -78,33 +77,41 @@ final class DolbyVisionIPTInput: FrameChainInput, @unchecked Sendable {
             }
         }
         paramBuffers = try buffers(DoviMetalParams.serializedSize)
-        mmrBuffers = try buffers(Self.mmrTableFloats * MemoryLayout<Float>.size)
+        mmrBuffers = try buffers(DoviFelComposer.mmrTableCount * MemoryLayout<Float>.size)
     }
 
-    /// Takes the next frame's parameters into the next in-flight slot. Call once before each `encode`.
+    /// Stores the next frame's parameters; the next `encode` uses them.
     func setParams(_ params: DolbyVisionIPTParams) {
         lock.lock()
         defer { lock.unlock() }
-        slot = (slot + 1) % Self.slotCount
+        pending = params
+    }
+
+    var hasPendingParams: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return pending != nil
+    }
+
+    /// Encodes the kernel over the whole of `rgb`. The chain has bound its colour parameters at buffer 0
+    /// (the picture origin leads them). Throws when no `setParams` is pending, and consumes what is.
+    func encode(_ encoder: MTLComputeCommandEncoder, luma: MTLTexture, chroma: MTLTexture, rgb: MTLTexture,
+                io: MetalFrameIO) throws {
+        lock.lock()
+        guard let params = pending else {
+            lock.unlock()
+            throw FrameChain.Failure("input has no parameters")
+        }
+        pending = nil
+        slot = (slot + 1) % paramBuffers.count
+        let slot = self.slot
         let p = paramBuffers[slot]
         params.reshaping.serialize(into: UnsafeMutableRawBufferPointer(start: p.contents(), count: p.length))
         DoviFelComposer.populateMmrTable(into: mmrBuffers[slot].contents().assumingMemoryBound(to: Float.self),
                                          params: params.reshaping)
-        matrices = DoviIPTMatrices(params)
-        hasParams = true
-    }
-
-    /// Encodes the kernel over the whole of `rgb`. The chain has bound its colour parameters at buffer 0
-    /// (the picture origin leads them). Encodes nothing before the first `setParams`.
-    func encode(_ encoder: MTLComputeCommandEncoder, luma: MTLTexture, chroma: MTLTexture, rgb: MTLTexture,
-                io: MetalFrameIO) {
-        lock.lock()
-        let slot = self.slot
-        var m = matrices
-        let ready = hasParams
         lock.unlock()
-        guard ready else { return }
-        encoder.setBuffer(paramBuffers[slot], offset: 0, index: 1)
+        var m = DoviIPTMatrices(params)
+        encoder.setBuffer(p, offset: 0, index: 1)
         encoder.setBuffer(mmrBuffers[slot], offset: 0, index: 2)
         encoder.setBytes(&m, length: MemoryLayout<DoviIPTMatrices>.size, index: 3)
         FrameChain.dispatch(encoder, pipeline, textures: [luma, chroma, rgb], grid: (rgb.width, rgb.height), io: io)

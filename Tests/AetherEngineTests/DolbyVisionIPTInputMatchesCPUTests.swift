@@ -100,13 +100,18 @@ struct DolbyVisionIPTInputMatchesCPUTests {
         defer { CVPixelBufferUnlockBaseAddress(out, .readOnly) }
         let kg = 1 - Self.kr - Self.kb
         var worstLuma = 0.0, worstChroma = 0.0
+        var lumaWhere = "", chromaWhere = ""
         for y in 0..<Self.size {
             for x in 0..<Self.size {
                 let rgb = Self.expectedRGB(params, x: x, y: y)
                 let expected = Self.kr * rgb.x + kg * rgb.y + Self.kb * rgb.z
                 // Video range 10-bit: 876 codes of luma over 64...940.
                 let got = (Double(Self.sample(out, plane: 0, index: x, row: y)) - 64) / 876
-                worstLuma = max(worstLuma, abs(got - expected))
+                if abs(got - expected) > worstLuma {
+                    worstLuma = abs(got - expected)
+                    let c = Self.codes(x: x, chromaRow: y / 2)
+                    lumaWhere = "(\(x),\(y)) I/Ct/Cp \(c.i)/\(c.ct)/\(c.cp) expected Y' \(expected) got \(got)"
+                }
             }
         }
         // Untagged chroma sits on the left luma column, halfway between the block's rows.
@@ -120,12 +125,36 @@ struct DolbyVisionIPTInputMatchesCPUTests {
                 let cr = (mean.x - y) / (2 * (1 - Self.kr))
                 let gotCb = (Double(Self.sample(out, plane: 1, index: cx * 2, row: cy)) - 512) / 896
                 let gotCr = (Double(Self.sample(out, plane: 1, index: cx * 2 + 1, row: cy)) - 512) / 896
-                worstChroma = max(worstChroma, abs(gotCb - cb), abs(gotCr - cr))
+                let e = max(abs(gotCb - cb), abs(gotCr - cr))
+                if e > worstChroma {
+                    worstChroma = e
+                    let c = Self.codes(x: cx * 2, chromaRow: cy)
+                    chromaWhere = "block (\(cx),\(cy)) I/Ct/Cp \(c.i)/\(c.ct)/\(c.cp) expected Cb/Cr \(cb)/\(cr) got \(gotCb)/\(gotCr)"
+                }
             }
         }
         print("[DolbyVisionIPTInputMatchesCPUTests] worst luma \(worstLuma * 1023)/1023, chroma \(worstChroma * 1023)/1023")
-        #expect(worstLuma < 2.0 / 1023, "luma \(worstLuma * 1023) codes")
-        #expect(worstChroma < 4.0 / 1023, "chroma \(worstChroma * 1023) codes")
+        #expect(worstLuma < 2.0 / 1023, "luma \(worstLuma * 1023) codes at \(lumaWhere)")
+        #expect(worstChroma < 4.0 / 1023, "chroma \(worstChroma * 1023) codes at \(chromaWhere)")
+    }
+
+    @Test("a chain with the input and no parameters throws, and parameters are used for one frame only")
+    @available(macOS 26, iOS 26, tvOS 26, visionOS 26, *)
+    func missingParametersThrow() throws {
+        let params = try #require(DolbyVisionIPTFixture.params())
+        let device = try #require(MTLCreateSystemDefaultDevice())
+        let queue = try #require(device.makeCommandQueue())
+        let ipt = try DolbyVisionIPTInput(device: device)
+        let chain = try FrameChain(device: device, queue: queue, sourceWidth: Self.size, sourceHeight: Self.size,
+                                   targetWidth: Self.size, targetHeight: Self.size, stages: [PassThroughStage()],
+                                   input: ipt)
+        let input = try Self.makeInput()
+        let region = FrameUpscaler.PictureRegion(x: 0, y: 0, width: Self.size, height: Self.size)
+        #expect(throws: (any Error).self) { _ = try chain.process(input, picture: region) }
+        ipt.setParams(params)
+        _ = try chain.process(input, picture: region)
+        // Consumed: the next frame needs its own RPU.
+        #expect(throws: (any Error).self) { _ = try chain.process(input, picture: region) }
     }
 
     @Test("an 8-bit input buffer is refused rather than misread")
