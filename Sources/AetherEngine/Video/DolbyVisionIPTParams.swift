@@ -60,6 +60,11 @@ struct DolbyVisionIPTParams: Sendable, Equatable {
         guard profile == 5 else { return nil }
 
         guard let reshaping = DoviFelComposer.parseRpuParameters(rpu: rpu, profile5: true) else { return nil }
+        // parseRpuParameters swaps a curve it rejects for identity (numPivots 0) and only logs. For Profile 5
+        // that would hand raw IPT to the renderer, so a missing curve refuses the whole RPU.
+        guard reshaping.polyY.numPivots >= 2, reshaping.polyCb.numPivots >= 2, reshaping.polyCr.numPivots >= 2 else {
+            return nil
+        }
 
         guard let dmPtr = dovi_rpu_get_vdr_dm_data(rpu) else { return nil }
         defer { dovi_rpu_free_vdr_dm_data(dmPtr) }
@@ -115,6 +120,7 @@ struct DolbyVisionIPTParams: Sendable, Equatable {
     /// prediction is clamped to the VDR range (`vdr_max` over `(bl_max + 1) * vdr_scale`). The kernel
     /// rounds the prediction to an integer VDR code; this does not.
     func reshape(_ code: SIMD3<Double>) -> SIMD3<Double> {
+        // Deliberate: normalise by blMax + 1 (1024) to match the GPU kernel; DolbyVisionStillConverter uses 1023.
         let p = reshaping
         let blMax = Double(p.blMax)
         let norm = blMax + 1

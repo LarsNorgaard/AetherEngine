@@ -34,6 +34,13 @@ struct DolbyVisionIPTParamsTests {
         #expect(max(black.x, black.y, black.z) < 0.02)
     }
 
+    @Test("PQ OETF inverts the EOTF")
+    func pqRoundTrip() {
+        for x in [0.0, 0.1, 0.25, 0.5, 0.75, 0.9, 1.0] {
+            #expect(abs(DolbyVisionIPTParams.pqOETF(DolbyVisionIPTParams.pqEOTF(x)) - x) < 1e-9)
+        }
+    }
+
     @Test("a truncated RPU is refused")
     func refusesTruncated() {
         let bytes = Array(DolbyVisionIPTFixture.rpu.prefix(40))

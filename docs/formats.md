@@ -652,7 +652,16 @@ On hardware-AV1 hosts the cross-compatible profiles (10.1, 10.4) are signaled th
 
 #### Profile 5 on an HDR10 display
 
-A Profile 5 base layer is IPTPQc2, not YCbCr, so it cannot be shown as HDR10 by relabelling it. Undoing it takes the RPU's own data: the per-component reshaping curves, the `ycc_to_rgb` and `rgb_to_lms` matrices and the mastering range (`source_min_pq`, `source_max_pq`, and L6 MaxCLL when present). With the `DualLayerDolbyVision` trait, `DolbyVisionIPTParams` parses these from one RPU and its `reconstructPQ` turns base-layer codes into PQ-coded BT.2020 RGB: reshape, remove the neutral offset, `ycc_to_rgb`, PQ EOTF, `lms_to_rgb * rgb_to_lms` in linear light, PQ OETF. It is the CPU reference a GPU kernel has to match, and it applies no tone map.
+A Profile 5 base layer is IPTPQc2, not YCbCr, so relabelling it does not make it HDR10. Undoing it takes the RPU's own data: the reshaping curves, the `ycc_to_rgb` and `rgb_to_lms` matrices and the mastering range (`source_min_pq`, `source_max_pq`, L6 MaxCLL when present). With the `DualLayerDolbyVision` trait, `DolbyVisionIPTParams` parses these from one RPU. Its `reconstructPQ` turns base-layer codes into PQ-coded BT.2020 RGB in these steps:
+
+1. Reshape each component with its curve.
+2. Remove the neutral offset.
+3. Apply `ycc_to_rgb`, which gives PQ-coded LMS.
+4. Apply the PQ EOTF.
+5. Apply `lms_to_rgb * rgb_to_lms` in linear light.
+6. Apply the PQ OETF.
+
+It is the CPU reference a GPU kernel has to match. It applies no tone map. An RPU whose reshaping curve cannot be parsed is refused rather than shown as raw IPT.
 
 #### Profile 7
 
