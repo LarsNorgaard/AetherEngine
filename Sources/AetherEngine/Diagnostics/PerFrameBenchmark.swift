@@ -378,12 +378,26 @@ struct PerFrameBenchmark {
             zeros = byte == 0 ? zeros + 1 : 0
         }
         rbsp.removeAll()
-        let nals: [[UInt8]] = [[35 << 1, 1, 0x50], sei]
-            + (0 ..< 4).map { i in [19 << 1, 1] + (0 ..< sliceBytes / 4).map { UInt8(0x11 &+ UInt8(truncatingIfNeeded: $0 &* 7 &+ i)) | 1 } }
-        return nals.flatMap { nal in
-            [UInt8(nal.count >> 24 & 0xFF), UInt8(nal.count >> 16 & 0xFF), UInt8(nal.count >> 8 & 0xFF),
-             UInt8(nal.count & 0xFF)] + nal
+        // Split into typed steps: the Swift 6.3 type checker gives up on the one-expression form.
+        var nals: [[UInt8]] = [[35 << 1, 1, 0x50], sei]
+        for i in 0 ..< 4 {
+            var slice: [UInt8] = [19 << 1, 1]
+            for j in 0 ..< sliceBytes / 4 {
+                let low: UInt8 = UInt8(truncatingIfNeeded: j &* 7 &+ i)
+                slice.append((0x11 &+ low) | 1)
+            }
+            nals.append(slice)
         }
+        var out: [UInt8] = []
+        for nal in nals {
+            let n: Int = nal.count
+            out.append(UInt8(truncatingIfNeeded: n >> 24))
+            out.append(UInt8(truncatingIfNeeded: n >> 16))
+            out.append(UInt8(truncatingIfNeeded: n >> 8))
+            out.append(UInt8(truncatingIfNeeded: n))
+            out.append(contentsOf: nal)
+        }
+        return out
     }
 
     private static func deviceName() -> String {
