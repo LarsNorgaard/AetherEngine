@@ -42,6 +42,11 @@ final class DolbyVisionIPTFrameTap: @unchecked Sendable {
     /// How many PTS keys are held, for the capacity test.
     var keyCount: Int { lock.withLock { byPTS.count } }
 
+    /// Whether the frame stamped `pts` has its own parameters held (no fallback), for the eviction test.
+    func contains(pts: CMTime) -> Bool {
+        lock.withLock { pts.isValid && byPTS[Key(value: pts.value, timescale: pts.timescale)] != nil }
+    }
+
     /// Reads the packet's RPU, if it has a usable one. Parses on the caller's thread, outside the lock.
     func notePacket(_ packet: UnsafePointer<AVPacket>, timeBase: AVRational) {
         guard let data = packet.pointee.data, packet.pointee.size > 0 else { return }

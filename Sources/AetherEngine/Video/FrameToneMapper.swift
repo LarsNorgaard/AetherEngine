@@ -223,18 +223,22 @@ final class FrameToneMapper: @unchecked Sendable {
         trackFrameInterval(pts)
         let format = CVPixelBufferGetPixelFormatType(input)
         guard FrameChain.supportedFormats.contains(format) else {
-            notePassThrough("pixel format \(format) is not 8 or 10-bit 4:2:0")
+            notePassThrough("pixel format \(format) is not 8 or 10-bit 4:2:0", verb: "dropping frames")
             return .drop
         }
         let picture = FrameUpscaler.pictureRegion(of: input)
         guard picture.width % 2 == 0, picture.height % 2 == 0 else {
-            notePassThrough("picture \(picture.width)x\(picture.height) is odd")
+            notePassThrough("picture \(picture.width)x\(picture.height) is odd", verb: "dropping frames")
             return .drop
         }
         #if DualLayerDolbyVision
         do {
+            guard let params = ipt.payload as? DolbyVisionIPTParams else {
+                notePassThrough("the frame's parameters are not Dolby Vision Profile 5 parameters",
+                                verb: "dropping frames")
+                return .drop
+            }
             let built = try iptChain(width: picture.width, height: picture.height)
-            guard let params = ipt.payload as? DolbyVisionIPTParams else { return .drop }
             // Right before this frame's encode, after the pipeline gave it its slot: one set per encode.
             built.input.setParams(params)
             return try encodeFrame(input, picture: picture, chain: built.chain, status: built.status)
@@ -244,7 +248,7 @@ final class FrameToneMapper: @unchecked Sendable {
         }
         #else
         _ = ipt
-        notePassThrough("Dolby Vision Profile 5 reconstruction is not built in")
+        notePassThrough("Dolby Vision Profile 5 reconstruction is not built in", verb: "dropping frames")
         return .drop
         #endif
     }
@@ -376,10 +380,11 @@ final class FrameToneMapper: @unchecked Sendable {
         }
     }
 
-    private func notePassThrough(_ note: String) {
+    /// `verb` is what happens to the frame: an IPT plan drops it, every other plan passes it through.
+    private func notePassThrough(_ note: String, verb: String = "passing frames through") {
         guard note != lastPassThroughNote else { return }
         lastPassThroughNote = note
-        EngineLog.emit("[VideoProcessing] passing frames through: \(note)", category: .swPlayback)
+        EngineLog.emit("[VideoProcessing] \(verb): \(note)", category: .swPlayback)
     }
 
     private func disable(reason: String, cause: DisableCause) {

@@ -682,12 +682,14 @@ public struct LoadOptions: Sendable, Equatable {
     /// (MaxCLL when it is below the mastering peak, else the mastering peak) to
     /// `VideoProcessingOptions.targetPeakNits`, and the frame goes out with HDR10 metadata that says the
     /// target, so the display does not tone map it again. Needs tvOS / iOS / macOS 26. These keep their
-    /// usual route: Dolby Vision, a source that is not HDR10 (SDR, HLG), a display that does not take
+    /// usual route: Dolby Vision (except Profile 5 on a display that takes HDR10 but not Dolby Vision, which
+    /// is reconstructed to PQ first), a source that is not HDR10 (SDR, HLG), a display that does not take
     /// HDR10, a source whose container declares no mastering display and no MaxCLL, a source peak at or
     /// below the target, a wireless AirPlay route and a demuxed-audio live stream. The load logs one
     /// `[VideoProcessing]` line saying which.
     ///
-    /// The processing never stops playback: a frame it cannot process is delivered as decoded, and
+    /// The processing never stops playback: a frame it cannot process is delivered as decoded (a Dolby Vision
+    /// Profile 5 frame is dropped instead, as decoded it is not a picture), and
     /// repeated failures, a sustained overrun of the frame budget or HDR10+ metadata in the stream switch
     /// it off for the session (`AetherEngine.activeVideoProcessing`). A session it alone moved to the
     /// software path then reloads on the native path (URL sources, not live).
@@ -2366,6 +2368,8 @@ public struct VideoProcessingStatus: Sendable, Equatable {
     public let convertsDolbyVisionProfile5: Bool
     /// Set when the processing switched itself off mid-session (repeated failures, a sustained overrun
     /// of the frame budget, or HDR10+ metadata in the stream); frames are then delivered as decoded.
+    /// A Dolby Vision Profile 5 source (`convertsDolbyVisionProfile5`) drops them instead: its frames are
+    /// IPT coded and are not a picture as decoded.
     public let disabledReason: String?
 
     init(stages: [VideoProcessingStage], sourcePeakNits: Double, sourcePeak: ToneMapSourcePeak,

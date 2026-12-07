@@ -69,6 +69,7 @@ struct DolbyVisionIPTFrameTapTests {
         let expected = try #require(DolbyVisionIPTFixture.params())
         #expect(tap.params(forPTS: Self.time(7200)) == expected)
         #expect(tap.framesWithoutParams == 0)
+        #expect(tap.keyCount == 1)
     }
 
     @Test("the map never holds more than 64 keys")
@@ -79,6 +80,8 @@ struct DolbyVisionIPTFrameTapTests {
         let expected = try #require(DolbyVisionIPTFixture.params())
         #expect(tap.params(forPTS: Self.time(Int64(total - 1) * 3600)) == expected)
         #expect(tap.keyCount == DolbyVisionIPTFrameTap.capacity)
+        #expect(!tap.contains(pts: Self.time(0)))
+        #expect(tap.contains(pts: Self.time(Int64(total - 1) * 3600)))
     }
 }
 #endif
