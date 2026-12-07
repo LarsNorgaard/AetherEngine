@@ -12,6 +12,10 @@ on:
         description: "swift test --filter (empty runs all)"
         required: false
         default: ""
+      runner:
+        description: "Runner image (xcode-27 or macos-26)"
+        required: false
+        default: "macos-26"
       tvos:
         description: "Also build the tests for tvOS Simulator"
         type: boolean
@@ -23,7 +27,7 @@ concurrency:
 
 jobs:
   verify:
-    runs-on: xcode-27
+    runs-on: ${{ inputs.runner || 'macos-26' }}
     timeout-minutes: 75
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -33,6 +37,16 @@ jobs:
           path: ~/Library/Caches/org.swift.swiftpm/repositories
           key: swiftpm-repos-${{ hashFiles('Package.resolved') }}
           restore-keys: swiftpm-repos-
+
+      # xcode-27 jobs sat queued until cancelled (2026-12-07), so the default is macos-26 with the
+      # newest Xcode 27 it carries. Fails loudly if it has none.
+      - name: Select Xcode 27
+        run: |
+          ls -d /Applications/Xcode*.app
+          xcode=$(ls -d /Applications/Xcode_27*.app 2>/dev/null | sort -V | tail -n 1)
+          if [ -n "$xcode" ]; then sudo xcode-select -s "$xcode"; fi
+          xcodebuild -version
+          swift --version
 
       - name: swift build (default traits)
         run: swift build
