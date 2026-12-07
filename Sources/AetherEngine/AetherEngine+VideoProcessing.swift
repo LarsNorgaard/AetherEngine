@@ -144,7 +144,12 @@ extension AetherEngine {
         activeVideoProcessing = status
         sourceVideoProcessingDisabled = status
         VideoProcessingFailureMemory.record(plan, frameRate: anyFrameRate ? nil : sourceVideoProcessingFrameRate)
-        if plan.ipt { profile5NativeFallbackRequested = true }
+        // A Profile 5 plan asks for its one native reload here, whichever event (a disable, or frames without
+        // RPU parameters) got here first; a second one finds the flag set and stops.
+        if plan.ipt {
+            guard !profile5NativeFallbackRequested else { return }
+            profile5NativeFallbackRequested = true
+        }
         // The upscaler's rule, for the same reasons: a URL VOD session the processing alone moved.
         guard Self.upscaleDisableReturnsToNative(
             softwareOnlyForUpscale: sourceSoftwareOnlyForVideoProcessing, isCustomSource: isCustomSource,
@@ -176,17 +181,10 @@ extension AetherEngine {
               !profile5NativeFallbackRequested,
               Self.profile5FallbackNeeded(plan: plan, disabled: false, framesWithoutParams: framesWithoutParams)
         else { return }
-        profile5NativeFallbackRequested = true
-        VideoProcessingFailureMemory.record(plan, frameRate: sourceVideoProcessingFrameRate)
         EngineLog.emit("[VideoProcessing] Dolby Vision Profile 5 frames lack RPU parameters "
                        + "(\(framesWithoutParams) frames): handing over to the native route", category: .engine)
-        guard Self.upscaleDisableReturnsToNative(
-            softwareOnlyForUpscale: sourceSoftwareOnlyForVideoProcessing, isCustomSource: isCustomSource,
-            isLive: loadedOptions.isLive)
-        else { return }
-        guard upscaleNativeReturnOwed != loadGeneration else { return }
-        upscaleNativeReturnOwed = loadGeneration
-        nativeReturnOwedBy = "[VideoProcessing] processing"
-        settleOwedUpscaleNativeReturn()
+        // The disable publishes the status, records the plan (no frame rate: this is no overrun) and owes
+        // the URL VOD return, and sets `sourceVideoProcessingDisabled`, which stops a later disable event.
+        latchVideoProcessingDisabled(reason: "RPU parameters missing", anyFrameRate: true, plan: plan)
     }
 }

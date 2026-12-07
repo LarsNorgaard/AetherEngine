@@ -120,9 +120,11 @@ struct PictureProcessingTakesOnlyHDR10BrighterThanTheTargetTests {
     }
 
     @Test func issue957ATitleThatGaveUpStaysNativeForTheProcess() throws {
-        VideoProcessingFailureMemory.reset()
-        defer { VideoProcessingFailureMemory.reset() }
-        let plan = try Self.plan()
+        // The memory is a process-wide global and suites run in parallel: no reset, and a geometry no other
+        // test uses, so this test only ever reads its own entries.
+        var plan = try Self.plan()
+        plan.width = 2561
+        plan.height = 1441
         // An overrun at 59.94 blocks that rate and faster, not a 24 fps title of the same size.
         VideoProcessingFailureMemory.record(plan, frameRate: 59.94)
         #expect(VideoProcessingFailureMemory.contains(plan, frameRate: 59.94))
@@ -131,11 +133,11 @@ struct PictureProcessingTakesOnlyHDR10BrighterThanTheTargetTests {
         #expect(VideoProcessingFailureMemory.contains(plan, frameRate: nil))
         // HDR10+ is kept without a rate: no rate makes the title processable.
         var other = plan
-        other.width = 1920
-        other.height = 1080
+        other.width = 1921
+        other.height = 1081
         VideoProcessingFailureMemory.record(other, frameRate: nil)
         #expect(VideoProcessingFailureMemory.contains(other, frameRate: 23.976))
-        let decision = Self.decide(width: 1920, height: 1080,
+        let decision = Self.decide(width: 1921, height: 1081,
                                    stageFailedEarlier: { VideoProcessingFailureMemory.contains($0, frameRate: 24) })
         #expect(decision == .notTaken(.stageFailedEarlier))
     }

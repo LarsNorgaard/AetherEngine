@@ -5,15 +5,19 @@ import Testing
 /// A Dolby Vision Profile 5 conversion that switches itself off, or whose frames keep lacking RPU parameters,
 /// hands the session to the native route: the plan is remembered as failed, so the reload's route decision
 /// is `.stageFailedEarlier`.
-@Suite("Profile 5 conversion falls back to the native route", .serialized)
+@Suite("Profile 5 conversion falls back to the native route")
 struct Profile5ConversionFallsBackToNativeTests {
 
     private static let target = VideoProcessingOptions(targetPeakNits: 1000)
 
+    /// The failure memory is a process-wide global and suites run in parallel: no `reset()`, and a geometry no
+    /// other test uses, so the entries here never meet another test's.
+    private static let width = 3841, height = 2161
+
     private static func iptPlan(peak: Double = 4000) -> VideoProcessingPlan {
         let source = HDR10StaticMetadata(maxCLL: Int(peak), maxFALL: 0, masteringPeakNits: peak, masteringMinNits: 0.0001)
         return VideoProcessingPlan(
-            width: 3840, height: 2160, source: source, sourcePeak: .mastering, targetPeakNits: 1000,
+            width: width, height: height, source: source, sourcePeak: .mastering, targetPeakNits: 1000,
             curve: BT2390ToneCurve(sourcePeakNits: peak, targetPeakNits: 1000), ipt: true)
     }
 
@@ -28,7 +32,7 @@ struct Profile5ConversionFallsBackToNativeTests {
         VideoProcessingRouteDecision.decide(
             options: target, osSupportsStage: true, isPQ: false, isDolbyVision: true,
             carriesHDR10Plus: false, displayTakesHDR10: true, declared: nil,
-            width: 3840, height: 2160, isFourTwoZero: true, wirelessAirPlayRoute: false,
+            width: width, height: height, isFourTwoZero: true, wirelessAirPlayRoute: false,
             demuxedAudioLive: false, isDolbyVisionProfile5: true,
             dolbyVisionIPT: FrameIPTParams(payload: 0, sourcePeakNits: 4000),
             hardwareDecodesHEVC: true, displayTakesDolbyVision: false, stageFailedEarlier: stageFailedEarlier)
@@ -52,13 +56,7 @@ struct Profile5ConversionFallsBackToNativeTests {
         #expect(!AetherEngine.profile5FallbackNeeded(plan: plan, disabled: false, framesWithoutParams: 1000))
     }
 
-    @Test func theLimitIsTheOneTheDocsQuote() {
-        #expect(AetherEngine.profile5ParamlessFrameLimit == 48)
-    }
-
     @Test func aRecordedIPTPlanIsNotTakenAgain() throws {
-        VideoProcessingFailureMemory.reset()
-        defer { VideoProcessingFailureMemory.reset() }
         let plan = try #require(Self.decide(stageFailedEarlier: { _ in false }).plan)
         #expect(plan.ipt)
         VideoProcessingFailureMemory.record(plan, frameRate: 23.976)

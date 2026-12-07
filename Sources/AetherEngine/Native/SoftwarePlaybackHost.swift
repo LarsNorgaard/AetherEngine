@@ -1375,9 +1375,8 @@ final class SoftwarePlaybackHost {
                 #if DualLayerDolbyVision
                 let tap = plan.ipt ? iptFrameTap : nil
                 let starvation = IPTStarvationLatch()
-                weak var starvedOwner = self
                 #endif
-                let pipeline = makeFramePipeline(handler, depth: stage.pipelineDepth, dropsFailedFrames: plan.ipt) { buffer, pts, hdr10Plus in
+                let pipeline = makeFramePipeline(handler, depth: stage.pipelineDepth, dropsFailedFrames: plan.ipt) { [weak self] buffer, pts, hdr10Plus in
                     #if DualLayerDolbyVision
                     // Once the engine has been told the conversion is starved, no further frame is enqueued: the
                     // session is about to reload on the native route.
@@ -1387,7 +1386,7 @@ final class SoftwarePlaybackHost {
                     if params == nil, let tap {
                         let missing = tap.framesWithoutParams
                         if missing >= AetherEngine.profile5ParamlessFrameLimit, starvation.report() {
-                            starvedOwner?.onIPTParamsStarved?(missing)
+                            self?.onIPTParamsStarved?(missing)
                             return .drop
                         }
                     }
