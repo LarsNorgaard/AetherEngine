@@ -22,7 +22,7 @@ on:
         default: true
 
 concurrency:
-  group: p5-verify-${{ github.ref }}
+  group: p5-verify-${{ github.ref }}-${{ inputs.runner || 'macos-26' }}
   cancel-in-progress: true
 
 jobs:
