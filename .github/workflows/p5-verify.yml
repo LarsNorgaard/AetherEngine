@@ -51,10 +51,27 @@ jobs:
       - name: swift build (default traits)
         run: swift build
 
+      # On macos-26 (Xcode 26, Swift 6.3) several upstream test files exceed the 6.3 type checker
+      # (written for 6.4), so that runner builds the library only: all traits on macOS, default traits for tvOS. The
+      # xcode-27 runner builds and runs the tests.
+      - name: swift build (all traits)
+        run: swift build --enable-all-traits --scratch-path .build-alltraits
+
+      - name: Build the library for tvOS (default traits)
+        if: ${{ (inputs.runner || 'macos-26') == 'macos-26' }}
+        run: |
+          xcodebuild build \
+            -scheme AetherEngine \
+            -destination 'generic/platform=tvOS' \
+            -derivedDataPath .build/xcode-tvos-lib \
+            CODE_SIGNING_ALLOWED=NO
+
       - name: swift build --build-tests (all traits)
+        if: ${{ inputs.runner == 'xcode-27' }}
         run: swift build --enable-all-traits --build-tests --scratch-path .build-alltraits
 
       - name: swift test (all traits)
+        if: ${{ inputs.runner == 'xcode-27' }}
         run: |
           if [ -n "${{ inputs.filter }}" ]; then
             Scripts/ci-hang-watchdog.sh 10 swift test --enable-all-traits --scratch-path .build-alltraits --skip-build --filter "${{ inputs.filter }}"
@@ -63,7 +80,7 @@ jobs:
           fi
 
       - name: Build the tests for tvOS Simulator
-        if: ${{ github.event_name == 'push' || inputs.tvos }}
+        if: ${{ inputs.runner == 'xcode-27' && inputs.tvos }}
         run: |
           xcodebuild build-for-testing \
             -scheme AetherEngineTests \

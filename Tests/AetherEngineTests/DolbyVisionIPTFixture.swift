@@ -1,6 +1,7 @@
 // Only where the Profile 5 picture route is built.
 #if DualLayerDolbyVision
 import Foundation
+@testable import AetherEngine
 
 /// One real Dolby Vision Profile 5 RPU (NAL unit type 62, 202 bytes, from its 0x7C01 header to the 0x80
 /// trailing byte), the first RPU of "Test Jellyfin 4K DV P5.mp4" from Jellyfin's test-video set
