@@ -195,6 +195,7 @@ Notes:
 | --- | --- |
 | `A53ReorderBuffer.swift` | Decode-to-presentation reorder for SEI caption groups (#131). |
 | `A53SEIParser.swift` | A53/GA94 cc_data extraction from H.264/HEVC SEI NALs (#131). |
+| `DolbyVisionIPTFrameTap.swift` | `DualLayerDolbyVision` trait: reads each Profile 5 packet's RPU as it goes to the decoder and keeps the parameters by PTS (64 keys), so the tone mapper gets its frame's own; a frame without its own gets the last good set, none before the first. |
 | `DualLayerPictureAlignment.swift` | Software FEL path (`DualLayerDolbyVision` trait): pairs each EL picture with the base picture of the same display slot (POC), falling back to access-unit pairing (#702). |
 | `FrameSideDataRing.swift` | Software FEL path (`DualLayerDolbyVision` trait): fixed ring of per-frame RPU parameters and display metadata, keyed by timestamp (#702). |
 | `OrderedDelivery.swift` | Software FEL path (`DualLayerDolbyVision` trait): hands composed frames from the Metal completion queue to the renderer in decode order, with an epoch for seeks and a stall guard (#702). |
