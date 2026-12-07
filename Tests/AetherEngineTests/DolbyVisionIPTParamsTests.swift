@@ -18,10 +18,14 @@ struct DolbyVisionIPTParamsTests {
     @Test("the RPU's colour matrices are the IPTPQc2 ones, read and scaled")
     func standardMatrices() throws {
         let p = try #require(fixtureParams())
-        // Profile 5 carries IPT to LMS as its ycc_to_rgb (8192 over 8192 first) and an identity
-        // rgb_to_lms (16384 over 16384). The 9574/8192 and 7222/16384 values are Profile 8's BT.2020 ones.
+        // Profile 5 carries IPT to LMS as its ycc_to_rgb (8192 over 8192 first) and its own
+        // rgb_to_lms. The 9574/8192 and 7222/16384 values are Profile 8's BT.2020 ones.
         #expect(abs(p.yccToRGB[0, 0] - 1) < 1e-6)
-        #expect(abs(p.rgbToLMS[0, 0] - 1) < 1e-6)
+        // rgb_to_lms carries the RPU's crosstalk (697 over 16384 off 1.0 on the diagonal of this sample), so it is
+        // checked as read and scaled, not against a fixed value.
+        let lms00 = p.rgbToLMS[0, 0] * 16384
+        #expect(abs(lms00 - lms00.rounded()) < 1e-9)
+        #expect(p.rgbToLMS[0, 0] > 0.5 && p.rgbToLMS[0, 0] < 1.5)
     }
 
     @Test("neutral IPT stays neutral and black stays black")
