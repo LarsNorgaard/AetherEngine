@@ -15,12 +15,13 @@ struct DolbyVisionIPTParamsTests {
         #expect(p.sourcePeakNits >= 100 && p.sourcePeakNits <= 10000)
     }
 
-    @Test("the RPU's colour matrices are the standard IPTPQc2 ones")
+    @Test("the RPU's colour matrices are the IPTPQc2 ones, read and scaled")
     func standardMatrices() throws {
         let p = try #require(fixtureParams())
-        // DoviDmDigest's reference record: ycc_to_rgb 9574,0,13802,... over 8192; rgb_to_lms 7222,8771,390,... over 16384.
-        #expect(abs(p.yccToRGB[0, 0] - 9574.0 / 8192) < 1e-6)
-        #expect(abs(p.rgbToLMS[0, 0] - 7222.0 / 16384) < 1e-6)
+        // Profile 5 carries IPT to LMS as its ycc_to_rgb (8192 over 8192 first) and an identity
+        // rgb_to_lms (16384 over 16384). The 9574/8192 and 7222/16384 values are Profile 8's BT.2020 ones.
+        #expect(abs(p.yccToRGB[0, 0] - 1) < 1e-6)
+        #expect(abs(p.rgbToLMS[0, 0] - 1) < 1e-6)
     }
 
     @Test("neutral IPT stays neutral and black stays black")
@@ -35,7 +36,8 @@ struct DolbyVisionIPTParamsTests {
     @Test("PQ OETF inverts the EOTF")
     func pqRoundTrip() {
         for x in [0.0, 0.1, 0.25, 0.5, 0.75, 0.9, 1.0] {
-            #expect(abs(DolbyVisionIPTParams.pqOETF(DolbyVisionIPTParams.pqEOTF(x)) - x) < 1e-9)
+            // PQ's own floor: the OETF of 0 is c1^m2, about 7.3e-7.
+            #expect(abs(DolbyVisionIPTParams.pqOETF(DolbyVisionIPTParams.pqEOTF(x)) - x) < 1e-6)
         }
     }
 
