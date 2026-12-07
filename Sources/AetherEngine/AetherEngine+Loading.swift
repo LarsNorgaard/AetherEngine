@@ -2292,6 +2292,12 @@ extension AetherEngine {
         host.onFirstHDR10PlusDetected = { [weak self] in
             Task { @MainActor in self?.handleHDR10PlusDetected() }
         }
+        host.onIPTParamsStarved = { [weak self, weak host] framesWithoutParams in
+            Task { @MainActor in
+                guard let self, let host, self.softwareHost === host else { return }
+                self.handleProfile5ParamsStarved(framesWithoutParams: framesWithoutParams)
+            }
+        }
         host.onDecodedVideoFormat = { [weak self, weak host] format in
             Task { @MainActor in
                 guard let self, let host, self.softwareHost === host else { return }

@@ -281,6 +281,11 @@ final class SoftwarePlaybackHost {
     /// #800: every hold of the clock by the preroll and its end, forwarded from `AudioOutput`, off-main.
     nonisolated(unsafe) var onClockHoldTransition: (@Sendable (AudioOutput.PrerollTransition) -> Void)?
 
+    /// A Dolby Vision Profile 5 plan's frames kept lacking RPU parameters: fires once per host, off-main, with the
+    /// count of frames without parameters since the tap's last reset. Hooked by `AetherEngine` to hand the session
+    /// over to the native route. Never fires without the `DualLayerDolbyVision` trait.
+    nonisolated(unsafe) var onIPTParamsStarved: (@Sendable (Int) -> Void)?
+
     /// AE#658: forwarded from the video decoder, off-main.
     nonisolated(unsafe) var onDecodedVideoFormat: (@Sendable (DecodedVideoFormat) -> Void)?
 
@@ -1369,11 +1374,24 @@ final class SoftwarePlaybackHost {
                 frameToneMapper = stage
                 #if DualLayerDolbyVision
                 let tap = plan.ipt ? iptFrameTap : nil
+                let starvation = IPTStarvationLatch()
+                weak var starvedOwner = self
                 #endif
                 let pipeline = makeFramePipeline(handler, depth: stage.pipelineDepth, dropsFailedFrames: plan.ipt) { buffer, pts, hdr10Plus in
                     #if DualLayerDolbyVision
+                    // Once the engine has been told the conversion is starved, no further frame is enqueued: the
+                    // session is about to reload on the native route.
+                    if starvation.isReported { return .drop }
                     // A frame the tap has no parameters for is dropped by the stage (never shown as IPT).
-                    let ipt = tap?.params(forPTS: pts).map { FrameIPTParams($0) }
+                    let params = tap?.params(forPTS: pts)
+                    if params == nil, let tap {
+                        let missing = tap.framesWithoutParams
+                        if missing >= AetherEngine.profile5ParamlessFrameLimit, starvation.report() {
+                            starvedOwner?.onIPTParamsStarved?(missing)
+                            return .drop
+                        }
+                    }
+                    let ipt = params.map { FrameIPTParams($0) }
                     return stage.begin(buffer, pts: pts, carriesHDR10Plus: hdr10Plus != nil, ipt: ipt)
                     #else
                     return stage.begin(buffer, pts: pts, carriesHDR10Plus: hdr10Plus != nil)
@@ -5479,3 +5497,22 @@ final class SoftwareResidentRangePublication {
         return task
     }
 }
+
+#if DualLayerDolbyVision
+/// One-shot latch for the Profile 5 starvation report: the first caller of `report()` gets true, every later
+/// one false, and `isReported` is what the frame closure reads to stop enqueuing.
+final class IPTStarvationLatch: @unchecked Sendable {
+    private let lock = NSLock()
+    private var reported = false
+
+    var isReported: Bool { lock.withLock { reported } }
+
+    func report() -> Bool {
+        lock.withLock {
+            if reported { return false }
+            reported = true
+            return true
+        }
+    }
+}
+#endif

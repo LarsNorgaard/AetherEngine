@@ -144,7 +144,42 @@ extension AetherEngine {
         activeVideoProcessing = status
         sourceVideoProcessingDisabled = status
         VideoProcessingFailureMemory.record(plan, frameRate: anyFrameRate ? nil : sourceVideoProcessingFrameRate)
+        if plan.ipt { profile5NativeFallbackRequested = true }
         // The upscaler's rule, for the same reasons: a URL VOD session the processing alone moved.
+        guard Self.upscaleDisableReturnsToNative(
+            softwareOnlyForUpscale: sourceSoftwareOnlyForVideoProcessing, isCustomSource: isCustomSource,
+            isLive: loadedOptions.isLive)
+        else { return }
+        guard upscaleNativeReturnOwed != loadGeneration else { return }
+        upscaleNativeReturnOwed = loadGeneration
+        nativeReturnOwedBy = "[VideoProcessing] processing"
+        settleOwedUpscaleNativeReturn()
+    }
+
+    /// Frames without RPU parameters, since the last seek or flush, at which a Profile 5 conversion hands over.
+    nonisolated static let profile5ParamlessFrameLimit = 48
+
+    /// Whether a Dolby Vision Profile 5 conversion hands the session to the native route: the plan is an
+    /// IPT one and its processing has switched itself off, or its frames have kept lacking RPU parameters.
+    nonisolated static func profile5FallbackNeeded(
+        plan: VideoProcessingPlan, disabled: Bool, framesWithoutParams: Int
+    ) -> Bool {
+        plan.ipt && (disabled || framesWithoutParams >= profile5ParamlessFrameLimit)
+    }
+
+    /// The tap reported frames without parameters. Records the plan in the failure memory, so the reload's
+    /// route decision is `.stageFailedEarlier`, and owes the same URL VOD return to native a disable owes
+    /// (`settleOwedUpscaleNativeReturn`, which calls `reloadAtCurrentPosition()` and so re-runs `load()`;
+    /// never a software-host rebuild, which refuses a Profile 5 host without a plan). Once per session.
+    func handleProfile5ParamsStarved(framesWithoutParams: Int) {
+        guard let plan = sourceVideoProcessingPlan, sourceVideoProcessingDisabled == nil,
+              !profile5NativeFallbackRequested,
+              Self.profile5FallbackNeeded(plan: plan, disabled: false, framesWithoutParams: framesWithoutParams)
+        else { return }
+        profile5NativeFallbackRequested = true
+        VideoProcessingFailureMemory.record(plan, frameRate: sourceVideoProcessingFrameRate)
+        EngineLog.emit("[VideoProcessing] Dolby Vision Profile 5 frames lack RPU parameters "
+                       + "(\(framesWithoutParams) frames): handing over to the native route", category: .engine)
         guard Self.upscaleDisableReturnsToNative(
             softwareOnlyForUpscale: sourceSoftwareOnlyForVideoProcessing, isCustomSource: isCustomSource,
             isLive: loadedOptions.isLive)

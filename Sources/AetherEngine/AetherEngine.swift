@@ -728,6 +728,10 @@ public final class AetherEngine: ObservableObject {
     /// #957: the picture processing owes it the same way (`nativeReturnOwedBy` names which).
     var upscaleNativeReturnOwed: UInt64? = nil
 
+    /// Set once this session has handed a Dolby Vision Profile 5 conversion back to the native route (a
+    /// disable, or frames that kept lacking RPU parameters), so the reload is asked for once. Reset by `stopInternal`.
+    var profile5NativeFallbackRequested = false
+
     /// #957: the log prefix of the stage that owes the native return.
     var nativeReturnOwedBy = "[Upscale] stage"
 
@@ -9457,6 +9461,7 @@ public final class AetherEngine: ObservableObject {
         cancelAudioMenuPicks()
         // Bump generation to invalidate in-flight load() checkpoints.
         loadGeneration &+= 1
+        profile5NativeFallbackRequested = false
         clearDisplaySwitchGate()
         scrubPreviewSourceGeneration = UUID()
         resumeAfterInterruption = false

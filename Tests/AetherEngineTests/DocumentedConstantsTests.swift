@@ -680,4 +680,9 @@ final class DocumentedConstantsTests: XCTestCase {
         XCTAssertEqual(DolbyVisionRecordAudit.auditPacketBudget, 16)
         assertDocumented("reads at most 16 video packets", try documentation())
     }
+
+    func testProfile5ParamlessFrameLimitMatchesDocumentation() throws {
+        XCTAssertEqual(AetherEngine.profile5ParamlessFrameLimit, 48)
+        assertDocumented("48 frames in a row without RPU parameters", try documentation())
+    }
 }

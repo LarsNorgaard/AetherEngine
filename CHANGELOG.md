@@ -20,6 +20,8 @@ the public-API contract.
   takes Dolby Vision keeps Apple's Dolby Vision, and so does every other Dolby Vision profile. A frame that cannot
   be converted is dropped, never shown as raw IPT. `VideoProcessingStatus.convertsDolbyVisionProfile5` is true
   for it. The route needs a URL source and HEVC that VideoToolbox hardware-decodes, and is not taken on macOS.
+  A conversion that switches itself off, or whose frames lack RPU parameters for 48 in a row, hands the session
+  over to the native route: it reloads at the current position once, and plays Apple's own conversion.
 
 ### Changed
 
