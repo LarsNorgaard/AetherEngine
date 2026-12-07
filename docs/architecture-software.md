@@ -275,7 +275,7 @@ Retirement is how a stopped host lets go of its renderers safely. Each software 
 
 With `LoadOptions.upscalesLowResolutionVideo` (#846, AE#1039), `load()` asks `UpscaleRouteDecision` once, from the probe, the display size and the device (`AetherEngine+Upscale.swift`). The decision is a pure function and logs one line.
 
-**When the route is taken.** For an HDR10 source, all of these must hold:
+**When the route is taken.** All of these must hold:
 
 - SDR, non-Dolby-Vision, 8-bit 4:2:0 video below 1080p,
 - OS 26 or later,
@@ -359,7 +359,7 @@ With `LoadOptions.videoProcessing` (#957), `load()` asks `VideoProcessingRouteDe
 
 A Dolby Vision Profile 5 source has its own conditions instead of the metadata and curve rules above:
 
-- Taken as a `VideoProcessingPlan.ipt` plan (see [Profile 5 on an HDR10 display](formats.md#profile-5-on-an-hdr10-display)): URL source, HEVC that VideoToolbox hardware-decodes, a display that takes HDR10 but not Dolby Vision (only where that is observable, so not macOS), and a first RPU the load could read.  Its peak comes from the RPU, not the container.
+- Taken as a `VideoProcessingPlan.ipt` plan (see [Profile 5 on an HDR10 display](formats.md#profile-5-on-an-hdr10-display)): URL source, HEVC that VideoToolbox hardware-decodes, a display that takes HDR10 but not Dolby Vision (only where that is observable, so not macOS), and a first RPU the load could read. Its peak comes from the RPU, not the container.
 
 A title whose processing gave up earlier in this process (`VideoProcessingFailureMemory`) is not taken again: at that frame rate or a faster one after an overrun or failures, at any rate after HDR10+.
 

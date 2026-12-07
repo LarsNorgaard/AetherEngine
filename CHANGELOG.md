@@ -19,7 +19,7 @@ the public-API contract.
   IPT to PQ BT.2020 on the GPU with its own RPU, tone maps it to `targetPeakNits` and shows HDR10. A display that
   takes Dolby Vision keeps Apple's Dolby Vision, and so does every other Dolby Vision profile. A frame that cannot
   be converted is dropped, never shown as raw IPT. `VideoProcessingStatus.convertsDolbyVisionProfile5` is true
-  for it.
+  for it. The route needs a URL source and HEVC that VideoToolbox hardware-decodes, and is not taken on macOS.
 
 ### Changed
 

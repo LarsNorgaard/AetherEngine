@@ -678,7 +678,8 @@ The session then runs on the software host. Each frame is reconstructed to PQ BT
 
 - A display that takes Dolby Vision always keeps Apple's Dolby Vision (`[VideoProcessing] not taken (Dolby Vision source)`).
 - Dolby Vision Profile 20, AV1 Profile 10, Profile 7 and Profile 8 keep their usual route.
-- A stream VideoToolbox does not hardware-decode, and a first RPU that cannot be read (or a source that cannot be rewound after the read, or a live source) plays native, as without the option. The log says `not taken (the source declares no mastering display and no MaxCLL)`.
+- A stream VideoToolbox does not hardware-decode plays native, as without the option. The log says `not taken (VideoToolbox does not hardware-decode this stream)`.
+- A first RPU that cannot be read (or a source that cannot be rewound after the read, or a live source) plays native, as without the option. The log says `not taken (the source declares no mastering display and no MaxCLL)`.
 - With `videoProcessing` nil, or a build without the trait, Profile 5 behaves as before.
 
 **Fallback.** A frame that fails, or that cannot be reconstructed, is dropped and never shown as IPT. If processing then switches itself off, the status carries the reason (`$activeVideoProcessing`) and a URL VOD session that only the processing put on the software path reloads native, see [`videoProcessing`](api.md#videoprocessing).

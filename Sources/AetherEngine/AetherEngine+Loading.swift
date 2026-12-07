@@ -2260,13 +2260,14 @@ extension AetherEngine {
             baseLayerOnly: loadedOptions.dolbyVisionHandling == .baseLayerOnly,
             baseLayerPresentable: sourceDolbyVisionBaseLayerPresentable,
             hostPlanIsProfile5: host.videoProcessingPlan?.ipt == true) {
+            let profileLabel = lastDetectedVideoCodec == AV_CODEC_ID_AV1 ? "10.0" : "5"
             EngineLog.emit(
-                "[AetherEngine] software host for a Dolby Vision Profile 5 source without a Profile 5 plan; "
+                "[AetherEngine] software host for a Dolby Vision Profile \(profileLabel) source without a Profile 5 plan; "
                 + "IPT-PQ-c2 would render green/purple, failing fast (#176)",
                 category: .engine)
             publishError(.dolbyVisionRequiresHardware,
-                         "Dolby Vision Profile 5 requires a hardware playback path on this device")
-            throw AetherEngineError.dolbyVisionUnplayableOnSoftwarePath(profile: "5")
+                         "Dolby Vision Profile \(profileLabel) requires a hardware playback path on this device")
+            throw AetherEngineError.dolbyVisionUnplayableOnSoftwarePath(profile: profileLabel)
         }
         host.elType = elType ?? sourceElType
         host.objectAudioRendering = loadedOptions.objectAudioRendering
