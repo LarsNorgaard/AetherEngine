@@ -1579,7 +1579,10 @@ final class DoviFelComposer: @unchecked Sendable {
     /// single unusable component instead degrades to an identity curve for that
     /// component, which is visually the base layer for that channel and never
     /// flat mid-grey.
-    static func parseRpuParameters(rpu: OpaquePointer) -> DoviMetalParams? {
+    ///
+    /// `profile5` is for a Profile 5 RPU (`DolbyVisionIPTParams`): it has no enhancement layer, so the
+    /// enhancement-layer bit depth is not checked and the residual is switched off.
+    static func parseRpuParameters(rpu: OpaquePointer, profile5: Bool = false) -> DoviMetalParams? {
         _parseRpuCount += 1
 
         if let err = dovi_rpu_get_error(rpu) {
@@ -1619,13 +1622,21 @@ final class DoviFelComposer: @unchecked Sendable {
         let blBitDepth = Int(header.pointee.bl_bit_depth_minus8) + 8
         let vdrBitDepth = Int(header.pointee.vdr_bit_depth_minus8) + 8
         let elBitDepth = Int(header.pointee.el_bit_depth_minus8) + 8
-        guard layerBitDepthsSupported(bl: blBitDepth, el: elBitDepth) else { return nil }
+        if profile5 {
+            // Profile 5 has no enhancement layer, so its el_bit_depth is not a constraint; only the base layer is.
+            guard blBitDepth == 10 else {
+                logOnce("[DoviFelComposer] bl_bit_depth \(blBitDepth) unsupported; refusing to compose", category: .swPlayback)
+                return nil
+            }
+        } else {
+            guard layerBitDepthsSupported(bl: blBitDepth, el: elBitDepth) else { return nil }
+        }
         guard params.setBitDepths(bl: blBitDepth, vdr: vdrBitDepth) else {
             logOnce("[DoviFelComposer] bit depth pair bl=\(blBitDepth) vdr=\(vdrBitDepth) unsupported; refusing to compose", category: .swPlayback)
             return nil
         }
 
-        if header.pointee.disable_residual_flag {
+        if header.pointee.disable_residual_flag || profile5 {
             params.flags.insert(.disableResidual)
         }
         if let elType = header.pointee.el_type, strcmp(elType, "MEL") == 0 {

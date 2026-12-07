@@ -650,6 +650,10 @@ On hardware-AV1 hosts the cross-compatible profiles (10.1, 10.4) are signaled th
 - Measured with a pulse clip (constant pixels under an RPU that alternates): it pulses on an Apple TV 4K (3rd generation, tvOS 27) into an LG CX, and on macOS 27 (M5 Pro), where it composites to within 0.0001 PQ of the same RPU played as HEVC 8.1 through AVPlayer. A null-RPU clip stays steady.
 - Profile 10.0 (no base layer) and 10.4 (its HLG base is unmeasured) keep the plain path.
 
+#### Profile 5 on an HDR10 display
+
+A Profile 5 base layer is IPTPQc2, not YCbCr, so it cannot be shown as HDR10 by relabelling it. Undoing it takes the RPU's own data: the per-component reshaping curves, the `ycc_to_rgb` and `rgb_to_lms` matrices and the mastering range (`source_min_pq`, `source_max_pq`, and L6 MaxCLL when present). With the `DualLayerDolbyVision` trait, `DolbyVisionIPTParams` parses these from one RPU and its `reconstructPQ` turns base-layer codes into PQ-coded BT.2020 RGB: reshape, remove the neutral offset, `ycc_to_rgb`, PQ EOTF, `lms_to_rgb * rgb_to_lms` in linear light, PQ OETF. It is the CPU reference a GPU kernel has to match, and it applies no tone map.
+
 #### Profile 7
 
 Profile 7 (dual-layer, the common UHD Blu-ray remux profile) is handled according to two options: `LoadOptions.preferDualLayerDolbyVision` (default `false`, so dual-layer composition is opt-in) and `LoadOptions.dolbyVisionHandling`. The dual-layer composer is an optional component, compiled only with the `DualLayerDolbyVision` package trait (off by default, [Installation › Optional components](installation.md#optional-components)). Built without it, `preferDualLayerDolbyVision` changes nothing and every Profile 7 source takes the single-layer conversion.
