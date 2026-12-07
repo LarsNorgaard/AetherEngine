@@ -1,14 +1,26 @@
 import Foundation
 
 /// What the picture processing does for one source (#957): the tone curve from the source's declared
-/// peak to the target, and the values it was built from.
+/// peak to the target, and the values it was built from. A Dolby Vision Profile 5 source (`ipt`) is first
+/// reconstructed from IPT to PQ BT.2020 RGB; its curve is nil when its peak is at or below the target.
 struct VideoProcessingPlan: Equatable, Sendable {
     var width: Int
     var height: Int
     /// The source's declared HDR10 metadata, the stand-in for a frame that carries none.
     var source: HDR10StaticMetadata
     var sourcePeak: ToneMapSourcePeak
-    var curve: BT2390ToneCurve
+    /// The peak the picture is mapped to (`VideoProcessingOptions.targetPeakNits`); the curve's own when it has one.
+    var targetPeakNits: Double
+    /// Nil only for an `ipt` plan whose peak is at or below the target (the reconstruction alone runs).
+    var curve: BT2390ToneCurve?
+    /// True for a Dolby Vision Profile 5 source: IPT-PQ-c2 frames are reconstructed to PQ before the curve.
+    var ipt = false
+
+    /// The peak the tone map starts from, in nit: the curve's, else the one the source declares.
+    var sourcePeakNits: Double {
+        curve?.sourcePeakNits
+            ?? ToneMapSourcePeak.choose(masteringPeakNits: source.masteringPeakNits, maxCLL: source.maxCLL)?.nits ?? 0
+    }
 }
 
 /// Whether a load takes the picture processing route (#957), and if not, why. Pure so every exit is
@@ -68,7 +80,7 @@ enum VideoProcessingRouteDecision: Equatable {
         guard !wirelessAirPlayRoute else { return .notTaken(.wirelessAirPlayRoute) }
         guard !demuxedAudioLive else { return .notTaken(.demuxedAudioLive) }
         let plan = VideoProcessingPlan(width: width, height: height, source: declared, sourcePeak: peak.from,
-                                       curve: curve)
+                                       targetPeakNits: target, curve: curve)
         guard !stageFailedEarlier(plan) else { return .notTaken(.stageFailedEarlier) }
         return .taken(plan)
     }
@@ -95,10 +107,15 @@ enum VideoProcessingRouteDecision: Equatable {
         case .notTaken(.preferenceOff):
             return nil
         case let .taken(plan):
-            let curve = plan.curve
-            return String(format: "[VideoProcessing] taken: %dx%d, tone map %g nit (%@) to %g nit, knee at %.0f nit",
-                          plan.width, plan.height, curve.sourcePeakNits, plan.sourcePeak.rawValue,
-                          curve.targetPeakNits, curve.kneeNits)
+            guard let curve = plan.curve else {
+                return String(format: "[VideoProcessing] taken: %dx%d, Dolby Vision Profile 5 to PQ, no tone map "
+                              + "(peak %g nit is at or below the %g nit target)",
+                              plan.width, plan.height, plan.sourcePeakNits, plan.targetPeakNits)
+            }
+            let tail = String(format: "tone map %g nit (%@) to %g nit, knee at %.0f nit",
+                              curve.sourcePeakNits, plan.sourcePeak.rawValue, curve.targetPeakNits, curve.kneeNits)
+            return String(format: "[VideoProcessing] taken: %dx%d, ", plan.width, plan.height)
+                + (plan.ipt ? "Dolby Vision Profile 5 to PQ, " : "") + tail
         case let .notTaken(reason):
             return "[VideoProcessing] not taken (\(reason.text))"
         }

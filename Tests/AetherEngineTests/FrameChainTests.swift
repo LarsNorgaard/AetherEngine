@@ -657,7 +657,7 @@ struct FrameToneMapperTests {
         let output = try #require(stage.process(input, pts: CMTime(value: 0, timescale: 24), carriesHDR10Plus: false))
         #expect(ChainFrames.lumaRange(output).upperBound < ChainFrames.lumaRange(input).upperBound)
         #expect(ChainFrames.lumaRange(output).lowerBound == ChainFrames.lumaRange(input).lowerBound)
-        #expect(Self.metadata(of: output) == plan.curve.outputMetadata(from: Self.master))
+        #expect(Self.metadata(of: output) == plan.curve?.outputMetadata(from: Self.master))
         #expect(stage.delivered == VideoProcessingStatus(stages: [.toneMap], sourcePeakNits: 1000, sourcePeak: .mastering,
                                                          targetPeakNits: 600))
         #expect(stage.disabledReason == nil)
@@ -669,7 +669,7 @@ struct FrameToneMapperTests {
         let plan = try plan()
         let stage = FrameToneMapper(plan: plan, frameInterval: 1.0 / 24)
         let output = try #require(stage.process(try frame(metadata: nil), pts: .zero, carriesHDR10Plus: false))
-        #expect(Self.metadata(of: output) == plan.curve.outputMetadata(from: Self.master))
+        #expect(Self.metadata(of: output) == plan.curve?.outputMetadata(from: Self.master))
     }
 
     /// A frame whose own metadata gives another peak rebuilds the curve, and the status follows it.

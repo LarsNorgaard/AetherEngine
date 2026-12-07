@@ -47,7 +47,7 @@ struct PictureProcessingTakesOnlyHDR10BrighterThanTheTargetTests {
         let declared = HDR10StaticMetadata(maxCLL: 1200, maxFALL: 300, masteringPeakNits: 4000, masteringMinNits: 0.005)
         let plan = try #require(Self.decide(declared: declared).plan)
         #expect(plan.sourcePeak == .maxCLL)
-        #expect(plan.curve.sourcePeakNits == 1200)
+        #expect(plan.curve?.sourcePeakNits == 1200)
     }
 
     /// Each exit, with every earlier check passing, so the order is pinned too.

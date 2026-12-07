@@ -10,6 +10,12 @@ import Metal
 /// frames on the GPU at once; `process` is the same frame start to finish on the calling thread, nil
 /// whenever the caller should deliver the original frame.
 ///
+/// A Dolby Vision Profile 5 plan (`plan.ipt`) swaps the chain's YCbCr to RGB kernel for the IPT input
+/// (`DolbyVisionIPTInput`), which reads each frame's own RPU parameters, and runs `ToneMapStage` after it
+/// when the plan has a curve (a plain pass-through otherwise). Such a frame carries no usable PQ tag or
+/// metadata, so the plan's declaration stands in for both, HDR10+ never applies, and a frame without
+/// parameters is dropped, not delivered as the original (a Profile 5 picture is no picture to show as it is).
+///
 /// The curve starts from the frame's own HDR10 metadata and falls back to the plan's (the source's
 /// declaration) for a frame that carries none. A frame the stage does not apply to (not PQ, not 4:2:0, a
 /// peak at or below the target) passes through, logged once. Repeated failures, a sustained overrun of the
@@ -46,6 +52,9 @@ final class FrameToneMapper: @unchecked Sendable {
     static let timingLines = 10
 
     let plan: VideoProcessingPlan
+    /// How many frames the pipeline driving this stage keeps in flight; the IPT input keeps that many
+    /// parameter slots, so the host hands the same value to its `PipelinedFrameStage`.
+    let pipelineDepth: Int
 
     var onEvent: (@Sendable (Event) -> Void)? {
         get { stateLock.lock(); defer { stateLock.unlock() }; return _onEvent }
@@ -89,6 +98,9 @@ final class FrameToneMapper: @unchecked Sendable {
     private var chainSize: (width: Int, height: Int)?
     /// The source metadata the chain's curve was built from; a frame with other values rebuilds it.
     private var chainSource: HDR10StaticMetadata?
+    /// The `DolbyVisionIPTInput` of an IPT plan's chain (typed loosely: the class exists only with the trait).
+    private var iptInput: AnyObject?
+    private var droppedWithoutParametersNoted = false
     private var recentMs: [Double] = []
     private var totalMs = 0.0
     private var timingLinesLogged = 0
@@ -104,17 +116,20 @@ final class FrameToneMapper: @unchecked Sendable {
         set { processLock.lock(); _forcedCommandBufferError = newValue; processLock.unlock() }
     }
 
-    init(plan: VideoProcessingPlan, frameInterval: Double, device: MTLDevice? = MTLCreateSystemDefaultDevice()) {
+    init(plan: VideoProcessingPlan, frameInterval: Double, pipelineDepth: Int = PipelinedFrameStage.defaultDepth,
+         device: MTLDevice? = MTLCreateSystemDefaultDevice()) {
         self.plan = plan
+        self.pipelineDepth = max(1, pipelineDepth)
         self.device = device
         queue = device?.makeCommandQueue()
         configuredInterval = frameInterval
         self.frameInterval = frameInterval
     }
 
-    func process(_ input: CVPixelBuffer, pts: CMTime, carriesHDR10Plus: Bool) -> CVPixelBuffer? {
+    func process(_ input: CVPixelBuffer, pts: CMTime, carriesHDR10Plus: Bool,
+                 ipt: FrameIPTParams? = nil) -> CVPixelBuffer? {
         let start = DispatchTime.now().uptimeNanoseconds
-        switch begin(input, pts: pts, carriesHDR10Plus: carriesHDR10Plus) {
+        switch begin(input, pts: pts, carriesHDR10Plus: carriesHDR10Plus, ipt: ipt) {
         case .passThrough, .later, .drop: return nil
         case let .ready(output): return output
         case let .gpu(work, complete):
@@ -126,20 +141,21 @@ final class FrameToneMapper: @unchecked Sendable {
 
     /// `process` without the commit and the wait (AE#957). The completion records the frame with the time
     /// it held the caller's thread, which the overrun check compares with the frame interval.
-    func begin(_ input: CVPixelBuffer, pts: CMTime, carriesHDR10Plus: Bool) -> PipelinedFrameStage.Begun {
+    ///
+    /// `ipt` is this frame's Dolby Vision parameters; it is read for an IPT plan only (nil there drops the
+    /// frame, and is no failure) and ignored for any other.
+    func begin(_ input: CVPixelBuffer, pts: CMTime, carriesHDR10Plus: Bool,
+               ipt: FrameIPTParams? = nil) -> PipelinedFrameStage.Begun {
         processLock.lock()
         defer { processLock.unlock() }
         guard !isDisabled else { return .passThrough }
+        if plan.ipt { return beginIPT(input, pts: pts, ipt: ipt) }
         if carriesHDR10Plus {
             disable(reason: "HDR10+ metadata in the stream (the display would map the mapped picture again)",
                     cause: .hdr10Plus)
             return .passThrough
         }
-        if pts.isNumeric {
-            recentPTS = FrameUpscaler.recentPTS(recentPTS, adding: pts.seconds)
-            frameInterval = FrameUpscaler.liveInterval(deltas: FrameUpscaler.framePeriods(recentPTS),
-                                                       configured: configuredInterval)
-        }
+        trackFrameInterval(pts)
         let format = CVPixelBufferGetPixelFormatType(input)
         guard FrameChain.supportedFormats.contains(format) else {
             notePassThrough("pixel format \(format) is not 8 or 10-bit 4:2:0")
@@ -164,19 +180,105 @@ final class FrameToneMapper: @unchecked Sendable {
             guard let built = try chain(for: source, width: picture.width, height: picture.height) else {
                 return .passThrough
             }
-            let (output, work) = try built.chain.encode(input, picture: picture)
-            built.chain.attach(from: input, to: output)
-            lastPassThroughNote = nil
-            let delivered = UncheckedSendable(output)
-            let status = built.status
-            return .gpu(work) { [weak self] holdMs in
-                self?.complete(work, output: delivered.value, status: status, holdMs: holdMs)
-            }
+            return try encodeFrame(input, picture: picture, chain: built.chain, status: built.status)
         } catch {
             recordFailure(error)
             return .passThrough
         }
     }
+
+    private func trackFrameInterval(_ pts: CMTime) {
+        guard pts.isNumeric else { return }
+        recentPTS = FrameUpscaler.recentPTS(recentPTS, adding: pts.seconds)
+        frameInterval = FrameUpscaler.liveInterval(deltas: FrameUpscaler.framePeriods(recentPTS),
+                                                   configured: configuredInterval)
+    }
+
+    /// Encodes the frame (an IPT chain has its parameters set already) and hands the GPU work back.
+    private func encodeFrame(_ input: CVPixelBuffer, picture: FrameUpscaler.PictureRegion, chain: FrameChain,
+                             status: VideoProcessingStatus) throws -> PipelinedFrameStage.Begun {
+        let (output, work) = try chain.encode(input, picture: picture)
+        chain.attach(from: input, to: output)
+        lastPassThroughNote = nil
+        let delivered = UncheckedSendable(output)
+        return .gpu(work) { [weak self] holdMs in
+            self?.complete(work, output: delivered.value, status: status, holdMs: holdMs)
+        }
+    }
+
+    /// An IPT plan's frame. Caller holds `processLock`. No HDR10+ rule and no PQ check: the frame is IPT
+    /// coded and the chain's input kernel makes it PQ. A frame without parameters is dropped (the original
+    /// is not a picture) and is no GPU failure.
+    private func beginIPT(_ input: CVPixelBuffer, pts: CMTime, ipt: FrameIPTParams?) -> PipelinedFrameStage.Begun {
+        guard let ipt else {
+            if !droppedWithoutParametersNoted {
+                droppedWithoutParametersNoted = true
+                EngineLog.emit("[VideoProcessing] dropping a Dolby Vision Profile 5 frame without parameters",
+                               category: .swPlayback)
+            }
+            return .drop
+        }
+        trackFrameInterval(pts)
+        let format = CVPixelBufferGetPixelFormatType(input)
+        guard FrameChain.supportedFormats.contains(format) else {
+            notePassThrough("pixel format \(format) is not 8 or 10-bit 4:2:0")
+            return .passThrough
+        }
+        let picture = FrameUpscaler.pictureRegion(of: input)
+        guard picture.width % 2 == 0, picture.height % 2 == 0 else {
+            notePassThrough("picture \(picture.width)x\(picture.height) is odd")
+            return .passThrough
+        }
+        #if DualLayerDolbyVision
+        do {
+            let built = try iptChain(width: picture.width, height: picture.height)
+            guard let params = ipt.payload as? DolbyVisionIPTParams else { return .drop }
+            // Right before this frame's encode, after the pipeline gave it its slot: one set per encode.
+            built.input.setParams(params)
+            return try encodeFrame(input, picture: picture, chain: built.chain, status: built.status)
+        } catch {
+            recordFailure(error)
+            return .passThrough
+        }
+        #else
+        _ = ipt
+        notePassThrough("Dolby Vision Profile 5 reconstruction is not built in")
+        return .passThrough
+        #endif
+    }
+
+    #if DualLayerDolbyVision
+    /// The IPT chain at this size, built when the size changed. It has no per-frame curve: the plan's
+    /// declaration is the source.
+    private func iptChain(width: Int, height: Int) throws
+        -> (chain: FrameChain, input: DolbyVisionIPTInput, status: VideoProcessingStatus) {
+        let status = VideoProcessingStatus(plan: plan)
+        if let chain, let input = iptInput as? DolbyVisionIPTInput,
+           chainSize.map({ $0 == (width, height) }) == true {
+            return (chain, input, status)
+        }
+        guard let device, let queue else { throw FrameToneMapperError.noMetalDevice }
+        let input = try DolbyVisionIPTInput(device: device, slotCount: pipelineDepth)
+        let stage: any FrameChainStage
+        if let curve = plan.curve {
+            stage = ToneMapStage(curve: curve, source: plan.source)
+        } else {
+            stage = PassThroughStage()
+        }
+        let built = try FrameChain(device: device, queue: queue, sourceWidth: width, sourceHeight: height,
+                                   targetWidth: width, targetHeight: height, stages: [stage], input: input)
+        let rebuilt = chain != nil
+        chain = built
+        iptInput = input
+        chainSize = (width, height)
+        EngineLog.emit(String(format: "[VideoProcessing] chain %@ for %dx%d: Dolby Vision Profile 5 to PQ, %@",
+                              rebuilt ? "rebuilt" : "built", width, height,
+                              plan.curve.map { String(format: "tone map %g nit to %g nit", $0.sourcePeakNits,
+                                                      $0.targetPeakNits) } ?? "no tone map"),
+                       category: .swPlayback)
+        return (built, input, status)
+    }
+    #endif
 
     private func complete(_ work: EncodedGPUWork, output: CVPixelBuffer, status: VideoProcessingStatus,
                           holdMs: Double) -> CVPixelBuffer? {
@@ -196,7 +298,7 @@ final class FrameToneMapper: @unchecked Sendable {
     /// this source's peak gives no curve to the target.
     private func chain(for source: HDR10StaticMetadata, width: Int, height: Int) throws
         -> (chain: FrameChain, status: VideoProcessingStatus)? {
-        let target = plan.curve.targetPeakNits
+        let target = plan.targetPeakNits
         guard let peak = ToneMapSourcePeak.choose(masteringPeakNits: source.masteringPeakNits, maxCLL: source.maxCLL),
               let curve = BT2390ToneCurve(sourcePeakNits: peak.nits, targetPeakNits: target) else {
             notePassThrough("the frame's metadata gives no curve to the \(String(format: "%g", target)) nit target")
@@ -282,6 +384,7 @@ final class FrameToneMapper: @unchecked Sendable {
         guard !isDisabled else { return }
         isDisabled = true
         chain = nil
+        iptInput = nil
         stateLock.lock()
         _disabledReason = reason
         _disabledCause = cause
@@ -293,6 +396,17 @@ final class FrameToneMapper: @unchecked Sendable {
                        category: .swPlayback)
         handler?(.disabled(reason: reason, cause: cause, stats: stats))
     }
+}
+
+/// One frame's Dolby Vision Profile 5 parameters, as `FrameToneMapper.begin` takes them. Opaque so the
+/// signature compiles with the `DualLayerDolbyVision` trait off, where `DolbyVisionIPTParams` does not
+/// exist; only a build with the trait can make one.
+struct FrameIPTParams: @unchecked Sendable {
+    let payload: Any
+
+    #if DualLayerDolbyVision
+    init(_ params: DolbyVisionIPTParams) { payload = params }
+    #endif
 }
 
 enum FrameToneMapperError: Error, CustomStringConvertible {

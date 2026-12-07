@@ -2360,12 +2360,17 @@ public struct VideoProcessingStatus: Sendable, Equatable {
     public let sourcePeak: ToneMapSourcePeak
     /// The peak the picture is mapped to (`VideoProcessingOptions.targetPeakNits`).
     public let targetPeakNits: Double
+    /// True when the source is Dolby Vision Profile 5 and each frame is first reconstructed from IPT-PQ-c2 to
+    /// PQ BT.2020 RGB (so a display without Dolby Vision shows the real picture, as HDR10). `stages` is
+    /// empty then when the source peak is at or below the target.
+    public let convertsDolbyVisionProfile5: Bool
     /// Set when the processing switched itself off mid-session (repeated failures, a sustained overrun
     /// of the frame budget, or HDR10+ metadata in the stream); frames are then delivered as decoded.
     public let disabledReason: String?
 
     init(stages: [VideoProcessingStage], sourcePeakNits: Double, sourcePeak: ToneMapSourcePeak,
-         targetPeakNits: Double, disabledReason: String? = nil) {
+         targetPeakNits: Double, convertsDolbyVisionProfile5: Bool = false, disabledReason: String? = nil) {
+        self.convertsDolbyVisionProfile5 = convertsDolbyVisionProfile5
         self.stages = stages
         self.sourcePeakNits = sourcePeakNits
         self.sourcePeak = sourcePeak
@@ -2375,8 +2380,9 @@ public struct VideoProcessingStatus: Sendable, Equatable {
 
     /// The status of a plan before or without a processed frame.
     init(plan: VideoProcessingPlan, disabledReason: String? = nil) {
-        self.init(stages: [.toneMap], sourcePeakNits: plan.curve.sourcePeakNits, sourcePeak: plan.sourcePeak,
-                  targetPeakNits: plan.curve.targetPeakNits, disabledReason: disabledReason)
+        self.init(stages: plan.curve == nil ? [] : [.toneMap], sourcePeakNits: plan.sourcePeakNits,
+                  sourcePeak: plan.sourcePeak, targetPeakNits: plan.targetPeakNits,
+                  convertsDolbyVisionProfile5: plan.ipt, disabledReason: disabledReason)
     }
 
     /// A processed frame publishes what ran (the first one, and one that rebuilt the curve), unless a
@@ -2392,6 +2398,7 @@ public struct VideoProcessingStatus: Sendable, Equatable {
         let base = current ?? VideoProcessingStatus(plan: plan)
         return VideoProcessingStatus(stages: base.stages, sourcePeakNits: base.sourcePeakNits,
                                      sourcePeak: base.sourcePeak, targetPeakNits: base.targetPeakNits,
+                                     convertsDolbyVisionProfile5: base.convertsDolbyVisionProfile5,
                                      disabledReason: reason)
     }
 }
