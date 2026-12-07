@@ -99,6 +99,11 @@ final class HardwareVideoDecoder: VideoDecodingPipeline, @unchecked Sendable {
     private var session: VTDecompressionSession?
     private var formatDescription: CMVideoFormatDescription?
     private var timeBase: AVRational = AVRational(num: 1, den: 90000)
+
+    #if DualLayerDolbyVision
+    /// Set by the host before open for a Dolby Vision Profile 5 plan; see `SoftwareVideoDecoder.iptFrameTap`.
+    var iptFrameTap: DolbyVisionIPTFrameTap?
+    #endif
     private var width: Int32 = 0
     private var height: Int32 = 0
     private var codecName = "HEVC"
@@ -726,6 +731,10 @@ final class HardwareVideoDecoder: VideoDecodingPipeline, @unchecked Sendable {
             return
         }
         lock.unlock()
+        #if DualLayerDolbyVision
+        // After the epoch check, in decode order: a Profile 5 plan matches each frame to its RPU by PTS.
+        iptFrameTap?.notePacket(UnsafePointer(packet), timeBase: timeBase)
+        #endif
 
         // Wrap the packet (HEVC length-prefix framing from FFmpeg's matroska demuxer, already the VT-expected format)
         // in a CMBlockBuffer+CMSampleBuffer. Copy once: VT may retain the buffer past the call (async decode),
@@ -907,6 +916,9 @@ final class HardwareVideoDecoder: VideoDecodingPipeline, @unchecked Sendable {
         }
         let session = self.session
         lock.unlock()
+        #if DualLayerDolbyVision
+        iptFrameTap?.reset()   // the next frames belong to other packets
+        #endif
         guard let session else { return }
         // Drain in-flight frames then signal a discontinuity so VT drops its reference picture state.
         VTDecompressionSessionWaitForAsynchronousFrames(session)

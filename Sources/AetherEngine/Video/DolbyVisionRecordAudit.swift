@@ -271,6 +271,53 @@ public enum DolbyVisionRecordAudit {
         return nil
     }
 
+    #if DualLayerDolbyVision
+    /// Walks the first video packets of an open demuxer for the first RPU of a Profile 5 source and parses
+    /// its picture parameters (the load's source peak for the Profile 5 route). nil when no packet in the
+    /// budget carries a usable one, which plays the source native as before.
+    ///
+    /// The same walk, ceilings and caller duty as `probeEnhancementLayerType`: it takes the session's own
+    /// probe demuxer, so the caller rewinds it afterwards.
+    static func probeFirstIPTParams(
+        demuxer: Demuxer, streamIndex: Int32, packetBudget: Int = auditPacketBudget,
+        byteBudget: Int64 = Int64(walkByteBudget)
+    ) -> DolbyVisionIPTParams? {
+        guard let stream = demuxer.stream(at: streamIndex) else { return nil }
+        let codecpar = stream.pointee.codecpar
+        let framing = A53SEIParser.nalFraming(
+            codec: .hevc, extradata: codecpar?.pointee.extradata,
+            size: Int(codecpar?.pointee.extradata_size ?? 0))
+
+        demuxer.beginInputByteBudget(byteBudget)
+        defer { demuxer.endInputByteBudget() }
+
+        var walked = 0
+        var packetsRead = 0
+        var bytesRead = 0
+        while walked < packetBudget {
+            guard !walkExhausted(packetsRead: packetsRead, bytesRead: bytesRead, packetBudget: packetBudget)
+            else { return nil }
+            guard let packet = (try? demuxer.readPacket()) ?? nil else { return nil }
+            defer {
+                av_packet_unref(packet)
+                av_packet_free_safe(packet)
+            }
+            packetsRead += 1
+            bytesRead += Int(max(packet.pointee.size, 0))
+            guard packet.pointee.stream_index == streamIndex else { continue }
+            walked += 1
+            guard let data = packet.pointee.data, packet.pointee.size > 2 else { continue }
+            var parsed: DolbyVisionIPTParams?
+            A53SEIParser.forEachNAL(data, Int(packet.pointee.size), framing) { nal, len in
+                guard parsed == nil, len > 2, (nal[0] >> 1) & 0x3F == nalTypeRPU else { return }
+                parsed = DolbyVisionIPTParams.parse(rpuNAL: nal, length: len)
+            }
+            if let parsed { return parsed }
+        }
+        return nil
+    }
+    #endif
+
     /// Audit BIT-2: the walk counted only video packets, so a source that stops delivering video after
     /// its head made every open read the rest of the file. Every packet counts against these instead.
     /// No AVDISCARD_ALL on the other streams: the demuxer would then skip them inside one read, where

@@ -10,12 +10,23 @@ the public-API contract.
 
 ## [Unreleased]
 
+### Added
+
+- **A Dolby Vision Profile 5 title plays as HDR10 on a display without Dolby Vision (`LoadOptions.videoProcessing`).**
+  A Profile 5 source has no HDR10 base layer, so a panel that takes HDR10 but not Dolby Vision got
+  AVPlayer's own conversion, with no say over its brightness. With the option on and the
+  `DualLayerDolbyVision` trait built in, the engine now reads the first RPU at load, reconstructs each frame from
+  IPT to PQ BT.2020 on the GPU with its own RPU, tone maps it to `targetPeakNits` and shows HDR10. A display that
+  takes Dolby Vision keeps Apple's Dolby Vision, and so does every other Dolby Vision profile. A frame that cannot
+  be converted is dropped, never shown as raw IPT. `VideoProcessingStatus.convertsDolbyVisionProfile5` is true
+  for it.
+
 ### Changed
 
 - **Picture processing also tone maps a Dolby Vision source that the display presents as HDR10.** On a panel
   without Dolby Vision, a Profile 7 or 8.1 title plays its HDR10 base layer. `LoadOptions.videoProcessing`
   refused every Dolby Vision source, so that picture never reached the tone map. It now does, with the same
-  rules as an HDR10 title. Profile 5 and a display that keeps Dolby Vision are unchanged.
+  rules as an HDR10 title. A display that keeps Dolby Vision is unchanged, and Profile 5 has its own entry above.
 
 ## [7.78.0] - 2026-11-30
 

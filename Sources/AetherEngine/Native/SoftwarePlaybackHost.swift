@@ -229,6 +229,12 @@ final class SoftwarePlaybackHost {
     /// loosely for the same reason as `frameUpscaler`.
     private(set) var frameToneMapper: AnyObject?
 
+    #if DualLayerDolbyVision
+    /// A Dolby Vision Profile 5 plan's per-frame parameters: fed every video packet by the decoder (right
+    /// before it decodes, `reset()` on every flush) and asked for by the frame handler. Nil for any other plan.
+    private(set) var iptFrameTap: DolbyVisionIPTFrameTap?
+    #endif
+
     /// AE#957: the queue the upscaler or the tone map runs in, two frames on the GPU at once. Nil when no
     /// GPU stage wraps the frame handler. Settled after every decoder flush or drain (`settleFramePipeline`).
     private(set) var framePipeline: PipelinedFrameStage?
@@ -1321,6 +1327,27 @@ final class SoftwarePlaybackHost {
         }
     }
 
+    /// A Dolby Vision Profile 5 plan reads each frame's RPU from its own packet. The hook is the decoder's
+    /// own `decode(packet:)` (after its epoch check) and `flush()`, the one place every video packet of
+    /// this host passes in decode order, whichever decoder `selectVideoDecoder` chose. Other plans and a
+    /// build without the trait leave the decoders untouched.
+    private func installIPTFrameTap(stream: UnsafeMutablePointer<AVStream>) {
+        #if DualLayerDolbyVision
+        iptFrameTap = nil
+        (videoDecoder as? SoftwareVideoDecoder)?.iptFrameTap = nil
+        (videoDecoder as? HardwareVideoDecoder)?.iptFrameTap = nil
+        guard videoProcessingPlan?.ipt == true, !Self.isDualLayer(videoDecoder) else { return }
+        let codecpar = stream.pointee.codecpar
+        let framing = A53SEIParser.nalFraming(
+            codec: .hevc, extradata: codecpar?.pointee.extradata,
+            size: Int(codecpar?.pointee.extradata_size ?? 0))
+        let tap = DolbyVisionIPTFrameTap(framing: framing)
+        iptFrameTap = tap
+        (videoDecoder as? SoftwareVideoDecoder)?.iptFrameTap = tap
+        (videoDecoder as? HardwareVideoDecoder)?.iptFrameTap = tap
+        #endif
+    }
+
     /// #846: `handler` wrapped in the upscale stage when a plan is set and a stage builds, else unchanged.
     /// Never for the dual-layer decoder (FEL sources are HDR and refused upstream).
     /// #957: the picture processing stage the same way for its own plan (HDR10 only, so never both).
@@ -1340,8 +1367,17 @@ final class SoftwarePlaybackHost {
                 let interval = frameRate.flatMap { $0.isFinite && $0 > 0 ? 1 / $0 : nil } ?? 1.0 / 25
                 let stage = FrameToneMapper(plan: plan, frameInterval: interval)
                 frameToneMapper = stage
+                #if DualLayerDolbyVision
+                let tap = plan.ipt ? iptFrameTap : nil
+                #endif
                 let pipeline = makeFramePipeline(handler, depth: stage.pipelineDepth, dropsFailedFrames: plan.ipt) { buffer, pts, hdr10Plus in
-                    stage.begin(buffer, pts: pts, carriesHDR10Plus: hdr10Plus != nil)
+                    #if DualLayerDolbyVision
+                    // A frame the tap has no parameters for is dropped by the stage (never shown as IPT).
+                    let ipt = tap?.params(forPTS: pts).map { FrameIPTParams($0) }
+                    return stage.begin(buffer, pts: pts, carriesHDR10Plus: hdr10Plus != nil, ipt: ipt)
+                    #else
+                    return stage.begin(buffer, pts: pts, carriesHDR10Plus: hdr10Plus != nil)
+                    #endif
                 }
                 framePipeline = pipeline
                 return pipeline.frameHandler
@@ -1581,7 +1617,9 @@ final class SoftwarePlaybackHost {
         // Flip display layer into HDR mode before frames arrive; without this preferredDynamicRange stays .standard and PQ/HLG renders desaturated.
         if let codecpar = vStream.pointee.codecpar {
             let trc = codecpar.pointee.color_trc
+            // A Profile 5 plan's frames leave the tone mapper as PQ, though the stream's VUI names no transfer.
             let sourceIsHDR = trc == AVCOL_TRC_SMPTE2084 || trc == AVCOL_TRC_ARIB_STD_B67
+                || videoProcessingPlan?.ipt == true
             if sourceIsHDR {
                 renderer.setHDROutput(true)
                 EngineLog.emit(
@@ -1635,6 +1673,7 @@ final class SoftwarePlaybackHost {
         let stagedFrameRate = deinterlaceConfig.inverseTelecine
             ? deinterlaceConfig.sourceFrameRate.framesPerSecond.map { $0 * 0.8 }
             : AetherEngine.detectFrameRate(stream: vStream)
+        installIPTFrameTap(stream: vStream)
         let onFrame = upscaledFrameHandler(baseOnFrame, decoder: videoDecoder, frameRate: stagedFrameRate)
         Self.prepareForPlayback(videoDecoder)
 
@@ -2014,7 +2053,7 @@ final class SoftwarePlaybackHost {
         return EmbeddedSubtitleDecoder(stream: stream,
                                        sourceVideoWidth: w > 0 ? w : 1920,
                                        sourceVideoHeight: h > 0 ? h : 1080,
-                                       sourceIsPQ: vpar?.pointee.color_trc == AVCOL_TRC_SMPTE2084,
+                                       sourceIsPQ: vpar?.pointee.color_trc == AVCOL_TRC_SMPTE2084 || videoProcessingPlan?.ipt == true,
                                        preserveASSMarkup: preserveASSMarkupForSubtitleTap,
                                        teletextPage: teletextPageForSubtitleTap)
     }

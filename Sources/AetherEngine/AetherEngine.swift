@@ -5949,7 +5949,15 @@ public final class AetherEngine: ObservableObject {
         defer { preflightGate?.cancel() }
         switch Self.loadDisplayCriteriaAction(engineWritesCriteria: options.engineWritesDisplayCriteria, audioOnlyPath: false) {
         case .applyFresh:
-            let codecTag: FourCharCode? = detectedDVProfile ? 0x64766831 : nil
+            // A Profile 5 title the picture processing may play as HDR10 (a display that takes HDR10 but not
+            // Dolby Vision, `effectiveFormat` `.hdr10`) asks the panel for HDR10, not for Dolby Vision.
+            #if DualLayerDolbyVision
+            let playsProfile5AsHDR10 = options.videoProcessing != nil && effectiveFormat == .hdr10
+                && detectedCodecID == AV_CODEC_ID_HEVC && (correctedDVProfile ?? detectedDVProfileNum) == 5
+            #else
+            let playsProfile5AsHDR10 = false
+            #endif
+            let codecTag: FourCharCode? = detectedDVProfile && !playsProfile5AsHDR10 ? 0x64766831 : nil
             switch displayCriteria.apply(
                 format: effectiveFormat,
                 frameRate: snappedRate,
@@ -6560,6 +6568,42 @@ public final class AetherEngine: ObservableObject {
                processingOn: options.videoProcessing != nil, effectiveFormat: effectiveFormat) {
             try await settlePanelRouting(ownsProbe: true)
         }
+        let processingDisplayTakesHDR10 = Self.videoProcessingDisplayTakesHDR10(
+            effectiveFormat: effectiveFormat, panelRoutingSettled: panelRoutingSettled,
+            routingPanelHDR: routingPanelHDR)
+        // A Dolby Vision Profile 5 source on a display that takes HDR10 but not Dolby Vision: the one first
+        // RPU the route needs, read from the probe the session reuses. Nothing is read for any other source.
+        #if DualLayerDolbyVision
+        var dolbyVisionIPT: FrameIPTParams?
+        let isDolbyVisionProfile5 = options.videoProcessing != nil && probeOpened
+            && detectedCodecID == AV_CODEC_ID_HEVC && (correctedDVProfile ?? detectedDVProfileNum) == 5
+        if isDolbyVisionProfile5, processingDisplayTakesHDR10, effectiveFormat != .dolbyVision,
+           !options.isLive, probe.isSourceSeekable {
+            let vIdx = probe.videoStreamIndex
+            let read = await BlockingWork.detached(priority: .userInitiated) { [probe] () -> DolbyVisionIPTParams? in
+                let params = DolbyVisionRecordAudit.probeFirstIPTParams(demuxer: probe, streamIndex: vIdx)
+                // The session reuses this demuxer: parameters read from a position that cannot be
+                // restored are worth nothing, so a rewind that stalls leaves them unknown (plays native).
+                guard probe.seekBounded(to: 0, timeout: Self.probeRewindSeekTimeout) else {
+                    EngineLog.emit(
+                        "[AetherEngine] Profile 5 RPU probe could not rewind the source within "
+                        + "\(Int(Self.probeRewindSeekTimeout)) s; the first RPU is treated as unreadable",
+                        category: .engine)
+                    return nil
+                }
+                return params
+            }.value
+            if loadGeneration != gen {
+                probe.markClosed()
+                BlockingWork.detached { [probe] in probe.close() }
+                try checkLoadCurrent(gen)
+            }
+            dolbyVisionIPT = read.map { FrameIPTParams($0) }
+        }
+        #else
+        let dolbyVisionIPT: FrameIPTParams? = nil
+        let isDolbyVisionProfile5 = false
+        #endif
         let processingDecision = options.videoProcessing == nil
             ? VideoProcessingRouteDecision.notTaken(.preferenceOff)
             : videoProcessingRouteDecision(
@@ -6568,9 +6612,9 @@ public final class AetherEngine: ObservableObject {
                 dvProfile: Self.videoProcessingDolbyVisionProfile(
                     dvProfile: detectedDVProfileNum, baseLayerCompatID: detectedDVBLCompatIDNum,
                     effectiveFormat: effectiveFormat),
-                displayTakesHDR10: Self.videoProcessingDisplayTakesHDR10(
-                    effectiveFormat: effectiveFormat, panelRoutingSettled: panelRoutingSettled,
-                    routingPanelHDR: routingPanelHDR),
+                displayTakesHDR10: processingDisplayTakesHDR10,
+                displayTakesDolbyVision: effectiveFormat == .dolbyVision,
+                isDolbyVisionProfile5: isDolbyVisionProfile5, dolbyVisionIPT: dolbyVisionIPT,
                 wirelessAirPlayRoute: wirelessAirPlayRoute,
                 demuxedAudioLive: SessionOptionCorrection.isDemuxedAudioLive(
                     isLive: options.isLive,
@@ -6605,7 +6649,8 @@ public final class AetherEngine: ObservableObject {
                // carry. Its base layer is plain HEVC and decodes correctly.
                dvProfile: correctedDVProfile ?? dvConfig.profile,
                dvBlCompatID: dvConfig.blCompatID,
-               presentsDolbyVisionBaseLayer: presentsDolbyVisionBaseLayer) {
+               presentsDolbyVisionBaseLayer: presentsDolbyVisionBaseLayer,
+               reconstructsDolbyVisionProfile5: sourceVideoProcessingPlan?.ipt == true) {
             probe.markClosed()
             BlockingWork.detached { [probe] in probe.close() }
             let profileLabel = detectedCodecID == AV_CODEC_ID_AV1 ? "10.0" : "5"

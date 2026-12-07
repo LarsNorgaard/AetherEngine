@@ -23,6 +23,25 @@ struct VideoProcessingPlan: Equatable, Sendable {
     }
 }
 
+/// One frame's Dolby Vision Profile 5 parameters, as `FrameToneMapper.begin` takes them. Opaque so the
+/// signatures compile with the `DualLayerDolbyVision` trait off, where `DolbyVisionIPTParams` does not
+/// exist; only a build with the trait can make one from real parameters. It sits here, not beside the
+/// tone mapper, because the route decision reads it and that file is not built for the simulator.
+struct FrameIPTParams: @unchecked Sendable {
+    let payload: Any
+    /// The brightest the source gets, in nit (`DolbyVisionIPTParams.sourcePeakNits`), for the route decision.
+    let sourcePeakNits: Double
+
+    init(payload: Any, sourcePeakNits: Double) {
+        self.payload = payload
+        self.sourcePeakNits = sourcePeakNits
+    }
+
+    #if DualLayerDolbyVision
+    init(_ params: DolbyVisionIPTParams) { self.init(payload: params, sourcePeakNits: params.sourcePeakNits) }
+    #endif
+}
+
 /// Whether a load takes the picture processing route (#957), and if not, why. Pure so every exit is
 /// unit-testable; the load asks it once and logs `logLine`.
 enum VideoProcessingRouteDecision: Equatable {
@@ -54,12 +73,42 @@ enum VideoProcessingRouteDecision: Equatable {
         options: VideoProcessingOptions?, osSupportsStage: Bool, isPQ: Bool, isDolbyVision: Bool,
         carriesHDR10Plus: Bool, displayTakesHDR10: Bool, declared: HDR10StaticMetadata?,
         width: Int, height: Int, isFourTwoZero: Bool, wirelessAirPlayRoute: Bool, demuxedAudioLive: Bool,
+        isDolbyVisionProfile5: Bool = false, dolbyVisionIPT: FrameIPTParams? = nil,
+        displayTakesDolbyVision: Bool = false,
         stageFailedEarlier: (VideoProcessingPlan) -> Bool = { _ in false }
     ) -> VideoProcessingRouteDecision {
         guard let options else { return .notTaken(.preferenceOff) }
         guard osSupportsStage else { return .notTaken(.unsupportedOS) }
         // Dolby Vision first: a Profile 8.1 source is PQ too, and Apple's Dolby Vision is the better picture.
-        guard !isDolbyVision else { return .notTaken(.dolbyVision) }
+        // Profile 5 on a display that takes HDR10 but not Dolby Vision is the one exception: it has no
+        // base layer, so the engine reconstructs it itself (the load sets the flag only when it can).
+        if isDolbyVision {
+            guard isDolbyVisionProfile5 else { return .notTaken(.dolbyVision) }
+            guard !displayTakesDolbyVision else { return .notTaken(.dolbyVision) }
+            guard displayTakesHDR10 else { return .notTaken(.displayNotHDR10) }
+            // The load found no usable first RPU: nothing to say what the picture is, so it plays native.
+            guard let dolbyVisionIPT, dolbyVisionIPT.sourcePeakNits > 0 else { return .notTaken(.noStaticMetadata) }
+            let peak = dolbyVisionIPT.sourcePeakNits
+            let target = options.targetPeakNits
+            var curve: BT2390ToneCurve?
+            if peak > target {
+                guard let built = BT2390ToneCurve(sourcePeakNits: peak, targetPeakNits: target) else {
+                    return .notTaken(.targetTooLow(sourcePeakNits: peak, targetPeakNits: target))
+                }
+                curve = built
+            }
+            guard isFourTwoZero else { return .notTaken(.notFourTwoZero) }
+            guard width > 0, height > 0 else { return .notTaken(.geometryUnknown) }
+            guard !wirelessAirPlayRoute else { return .notTaken(.wirelessAirPlayRoute) }
+            guard !demuxedAudioLive else { return .notTaken(.demuxedAudioLive) }
+            // The stand-in for a frame's metadata: a Profile 5 stream declares no HDR10 values of its own.
+            let source = HDR10StaticMetadata(maxCLL: Int(peak.rounded()), maxFALL: 0,
+                                             masteringPeakNits: peak, masteringMinNits: 0.0001)
+            let plan = VideoProcessingPlan(width: width, height: height, source: source, sourcePeak: .mastering,
+                                           targetPeakNits: target, curve: curve, ipt: true)
+            guard !stageFailedEarlier(plan) else { return .notTaken(.stageFailedEarlier) }
+            return .taken(plan)
+        }
         guard isPQ else { return .notTaken(.notHDR10) }
         guard !carriesHDR10Plus else { return .notTaken(.hdr10Plus) }
         guard displayTakesHDR10 else { return .notTaken(.displayNotHDR10) }

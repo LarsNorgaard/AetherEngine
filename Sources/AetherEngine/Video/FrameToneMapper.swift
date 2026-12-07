@@ -405,17 +405,6 @@ final class FrameToneMapper: @unchecked Sendable {
     }
 }
 
-/// One frame's Dolby Vision Profile 5 parameters, as `FrameToneMapper.begin` takes them. Opaque so the
-/// signature compiles with the `DualLayerDolbyVision` trait off, where `DolbyVisionIPTParams` does not
-/// exist; only a build with the trait can make one.
-struct FrameIPTParams: @unchecked Sendable {
-    let payload: Any
-
-    #if DualLayerDolbyVision
-    init(_ params: DolbyVisionIPTParams) { payload = params }
-    #endif
-}
-
 enum FrameToneMapperError: Error, CustomStringConvertible {
     case noMetalDevice
 

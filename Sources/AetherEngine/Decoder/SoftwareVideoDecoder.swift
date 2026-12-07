@@ -280,6 +280,23 @@ final class SoftwareVideoDecoder: VideoDecodingPipeline, @unchecked Sendable {
     /// from one that is not.
     private var loggedSendFailure = false
 
+    #if DualLayerDolbyVision
+    /// Set by the host before open for a Dolby Vision Profile 5 plan: sees every accepted packet before it is
+    /// sent (frames are matched to their RPU by PTS) and is reset by every flush. Such a session is not
+    /// deinterlaced: Profile 5 is progressive, and the deinterlacer restamps frames in its own time base,
+    /// which the tap's keys would miss.
+    var iptFrameTap: DolbyVisionIPTFrameTap?
+    #endif
+
+    /// Whether the deinterlacer is left out of this session (a Profile 5 plan, see `iptFrameTap`).
+    private var skipsDeinterlacing: Bool {
+        #if DualLayerDolbyVision
+        return iptFrameTap != nil
+        #else
+        return false
+        #endif
+    }
+
     /// Configured before open, only for the AVI MPEG-4 software-cache route. Observation metadata
     /// never supplies frame timestamps; the established reorder/repair algorithm is unchanged.
     var onCacheTiming: (@Sendable (UInt64, Int64, Int64) -> Void)?
@@ -441,6 +458,10 @@ final class SoftwareVideoDecoder: VideoDecodingPipeline, @unchecked Sendable {
         // happens first and the send never runs.
         if let epoch, epoch != _feedEpoch { lock.unlock(); return }
         guard let ctx = codecContext else { lock.unlock(); return }
+        #if DualLayerDolbyVision
+        // Under the lock, after the epoch check: a packet a flush retired never reaches the tap.
+        iptFrameTap?.notePacket(UnsafePointer(packet), timeBase: timeBase)
+        #endif
         var sendStart = DispatchTime.now().uptimeNanoseconds
         var sendRet = avcodec_send_packet(ctx, packet)
         if deinterlacer.isActive { deinterlaceTiming.addDecode(ms: Self.elapsedMs(since: sendStart)) }
@@ -538,7 +559,7 @@ final class SoftwareVideoDecoder: VideoDecodingPipeline, @unchecked Sendable {
                 }
             }
 
-            let isInterlaced = (f.pointee.flags & (1 << 3)) != 0  // AV_FRAME_FLAG_INTERLACED
+            let isInterlaced = !skipsDeinterlacing && (f.pointee.flags & (1 << 3)) != 0  // AV_FRAME_FLAG_INTERLACED
             if isInterlaced || deinterlacer.isActive { deinterlaceTiming.addDecode(ms: receiveMs) }
             // #853: decimate stamps its output from the graph's first frame plus one tick per frame, so a
             // source frame that never arrived would shift every later picture against the audio. Flush
@@ -813,6 +834,9 @@ final class SoftwareVideoDecoder: VideoDecodingPipeline, @unchecked Sendable {
         if resetFilterGraph { deinterlacer.teardown() }
         deinterlaceTiming.noteDiscontinuity()
         rpuTable.removeAll()
+        #if DualLayerDolbyVision
+        iptFrameTap?.reset()   // the next frames belong to other packets
+        #endif
         if let ctx = codecContext { avcodec_flush_buffers(ctx) }
         let pipeline = conversionPipeline
         lock.unlock()

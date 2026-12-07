@@ -37,7 +37,9 @@ extension AetherEngine {
 
     func videoProcessingRouteDecision(
         options: LoadOptions, videoStream: UnsafeMutablePointer<AVStream>?, dvProfile: Int?,
-        displayTakesHDR10: Bool, wirelessAirPlayRoute: Bool, demuxedAudioLive: Bool
+        displayTakesHDR10: Bool, displayTakesDolbyVision: Bool = false,
+        isDolbyVisionProfile5: Bool = false, dolbyVisionIPT: FrameIPTParams? = nil,
+        wirelessAirPlayRoute: Bool, demuxedAudioLive: Bool
     ) -> VideoProcessingRouteDecision {
         guard options.videoProcessing != nil else { return .notTaken(.preferenceOff) }
 
@@ -72,6 +74,8 @@ extension AetherEngine {
             displayTakesHDR10: displayTakesHDR10, declared: declared, width: width, height: height,
             isFourTwoZero: isFourTwoZero, wirelessAirPlayRoute: wirelessAirPlayRoute,
             demuxedAudioLive: demuxedAudioLive,
+            isDolbyVisionProfile5: isDolbyVisionProfile5, dolbyVisionIPT: dolbyVisionIPT,
+            displayTakesDolbyVision: displayTakesDolbyVision,
             stageFailedEarlier: { VideoProcessingFailureMemory.contains($0, frameRate: frameRate) })
     }
 

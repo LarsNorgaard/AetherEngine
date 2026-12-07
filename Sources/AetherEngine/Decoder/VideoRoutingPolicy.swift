@@ -306,8 +306,12 @@ enum VideoRoutingPolicy {
         codecID: AVCodecID,
         dvProfile: Int?,
         dvBlCompatID: Int?,
-        presentsDolbyVisionBaseLayer: Bool = false
+        presentsDolbyVisionBaseLayer: Bool = false,
+        reconstructsDolbyVisionProfile5: Bool = false
     ) -> Bool {
+        // A Profile 5 session the load took for the picture processing route reconstructs IPT-PQ-c2 itself
+        // (`DolbyVisionIPTInput`), so the software host represents it.
+        if reconstructsDolbyVisionProfile5 { return false }
         // The base-layer route exists for a record the VUI contradicts, and it is only taken when the
         // VUI names a YCbCr base (`dolbyVisionBaseLayerIsPresentable`), so the IPT class this guard
         // exists for never reaches it.
