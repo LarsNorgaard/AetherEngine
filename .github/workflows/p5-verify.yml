@@ -1,0 +1,59 @@
+name: P5 verify
+
+# Fork-only, one runner instead of CI's four. The hosted xcode-27 image is scarce, and four
+# parallel requests mostly sat queued until cancelled. Runs the all-traits build and tests
+# (the P5 code sits behind DualLayerDolbyVision), the default build, and the tvOS test build.
+on:
+  push:
+    branches: [dv-p5-ipt-tonemap]
+  workflow_dispatch:
+    inputs:
+      filter:
+        description: "swift test --filter (empty runs all)"
+        required: false
+        default: ""
+      tvos:
+        description: "Also build the tests for tvOS Simulator"
+        type: boolean
+        default: true
+
+concurrency:
+  group: p5-verify-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    runs-on: xcode-27
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/Library/Caches/org.swift.swiftpm/repositories
+          key: swiftpm-repos-${{ hashFiles('Package.resolved') }}
+          restore-keys: swiftpm-repos-
+
+      - name: swift build (default traits)
+        run: swift build
+
+      - name: swift build --build-tests (all traits)
+        run: swift build --enable-all-traits --build-tests --scratch-path .build-alltraits
+
+      - name: swift test (all traits)
+        run: |
+          if [ -n "${{ inputs.filter }}" ]; then
+            Scripts/ci-hang-watchdog.sh 10 swift test --enable-all-traits --scratch-path .build-alltraits --skip-build --filter "${{ inputs.filter }}"
+          else
+            Scripts/ci-hang-watchdog.sh 10 swift test --enable-all-traits --scratch-path .build-alltraits --skip-build
+          fi
+
+      - name: Build the tests for tvOS Simulator
+        if: ${{ github.event_name == 'push' || inputs.tvos }}
+        run: |
+          xcodebuild build-for-testing \
+            -scheme AetherEngineTests \
+            -destination 'generic/platform=tvOS Simulator' \
+            -derivedDataPath .build/xcode-tvos \
+            EXCLUDED_ARCHS=x86_64 \
+            CODE_SIGNING_ALLOWED=NO
