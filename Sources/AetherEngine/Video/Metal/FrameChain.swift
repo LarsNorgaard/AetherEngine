@@ -44,8 +44,18 @@ final class FrameChain {
     /// One kernel from the input planes to the output planes, no RGB texture.
     let isRoundTripOnly: Bool
     /// The tone map the round-trip kernel runs on each sample, when a stage fuses one into it.
-    private let roundTripToneMap: FrameChainToneMapParams?
+    private var roundTripToneMap: FrameChainToneMapParams?
     private var outputPools: [OSType: CVPixelBufferPool] = [:]
+
+    /// Replaces the tone map's params for the encodes that follow (a Dolby Vision scene's own curve). Only
+    /// a chain that has a tone map takes it: the kernel variant is fixed at init, so this changes the numbers,
+    /// never whether the map runs. Call it from the thread that serialises `encode` (the tone mapper holds its
+    /// lock across both), once per frame. A frame already encoded is unaffected: both paths bind the params
+    /// with `setBytes`, which copies them into the command buffer when called.
+    func setToneMap(_ params: FrameChainToneMapParams) {
+        if roundTripToneMap != nil { roundTripToneMap = params }
+        for case let stage as ToneMapStage in stages { stage.setParams(params) }
+    }
 
     /// The formats the chain reads and writes: 8 and 10-bit bi-planar 4:2:0, video and full range.
     static let supportedFormats: Set<OSType> = [
@@ -378,6 +388,9 @@ final class ToneMapStage: FrameChainStage {
     }
 
     var fusedToneMap: FrameChainToneMapParams? { params }
+
+    /// The params the next `encode` binds; see `FrameChain.setToneMap`.
+    func setParams(_ new: FrameChainToneMapParams) { params = new }
 
     func prepare(io: MetalFrameIO, kernels: FrameChainKernels, input: (Int, Int), finalTarget: (Int, Int)?) throws -> (Int, Int) {
         self.io = io

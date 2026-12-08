@@ -2534,8 +2534,15 @@ public struct VideoProcessingOptions: Sendable, Equatable {
     /// not tone map a second time. A title whose source peak is at or below it is not processed.
     public var targetPeakNits: Double
 
-    public init(targetPeakNits: Double) {
+    /// For a Dolby Vision Profile 5 title the engine reconstructs for an HDR10 display: map each scene from
+    /// its own peak (the RPU's Level 1 `max_pq`) instead of the whole title's. A scene at or below
+    /// `targetPeakNits` then passes unchanged, and a brighter one is compressed only as much as it needs.
+    /// false maps every frame from the title's peak. No effect on other sources.
+    public var followsDolbyVisionLevel1: Bool = true
+
+    public init(targetPeakNits: Double, followsDolbyVisionLevel1: Bool = true) {
         self.targetPeakNits = targetPeakNits
+        self.followsDolbyVisionLevel1 = followsDolbyVisionLevel1
     }
 }
 
@@ -2553,6 +2560,8 @@ public struct VideoProcessingStatus: Sendable, Equatable {
     /// The source peak the tone map starts from, in nit.
     public let sourcePeakNits: Double
     /// Which value set `sourcePeakNits`: the mastering display's peak, or MaxCLL when it is lower.
+    /// `.dolbyVisionL1` means each scene maps from its own Level 1 peak; `sourcePeakNits` is then the
+    /// title's peak, the most any scene can start from. The status does not change from scene to scene.
     public let sourcePeak: ToneMapSourcePeak
     /// The peak the picture is mapped to (`VideoProcessingOptions.targetPeakNits`).
     public let targetPeakNits: Double

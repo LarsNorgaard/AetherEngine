@@ -83,6 +83,14 @@ struct BT2390ToneCurve: Equatable, Sendable {
         let p = pow(min(max(e, 0), 1), 1 / m2)
         return 10_000 * pow(max(p - c1, 0) / (c2 - c3 * p), 1 / m1)
     }
+
+    /// The peak of one Dolby Vision scene in nit: its Level 1 `max_pq` (0...1) through the PQ EOTF, never
+    /// above the title's peak. The title peak is the one the static plan already proved reachable, and a
+    /// Level 1 above it is mastering noise. `titlePeakNits` when the RPU has no Level 1 or it says 0.
+    static func scenePeakNits(l1MaxPQ: Double?, titlePeakNits: Double) -> Double {
+        guard let l1MaxPQ, l1MaxPQ.isFinite, l1MaxPQ > 0 else { return titlePeakNits }
+        return min(max(nits(pq: l1MaxPQ), 0), titlePeakNits)
+    }
 }
 
 /// Which of the source's values set the peak the curve maps from.
@@ -91,6 +99,9 @@ public enum ToneMapSourcePeak: String, Equatable, Sendable {
     case mastering
     /// MaxCLL, the brightest pixel in the title, when it is below the mastering peak.
     case maxCLL
+    /// Dolby Vision Level 1: each scene's own peak from the RPU, never above the title's peak
+    /// (`BT2390ToneCurve.scenePeakNits`). `VideoProcessingStatus.sourcePeakNits` is then the title's peak.
+    case dolbyVisionL1
 
     /// MaxCLL when it is known (above 0) and below the mastering peak, else the mastering peak. Nil when
     /// the source gives neither.
@@ -122,6 +133,30 @@ struct FrameChainToneMapParams: Equatable {
     var c2: Float
     var c3: Float
 
+    /// The params that leave every value as it is: the knee sits above any PQ value, and `frameChainToneMap`
+    /// returns `e` for `e < kneePQ` (the roll-off it computes beside it is discarded). 16 is far above the
+    /// 1.0 of PQ and above what the PQ OETF gives for any RGB the reconstruction can produce, and it is
+    /// finite, so a fast-math compile cannot read the compare as against infinity. The scale and the cubic
+    /// are 0 so the unused roll-off stays finite.
+    static let identity = FrameChainToneMapParams(kneePQ: 16, xScale: 0, xOffset: 0, c0: 0, c1: 0, c2: 0, c3: 0)
+
+    private init(kneePQ: Float, xScale: Float, xOffset: Float, c0: Float, c1: Float, c2: Float, c3: Float) {
+        self.kneePQ = kneePQ
+        self.xScale = xScale
+        self.xOffset = xOffset
+        self.c0 = c0
+        self.c1 = c1
+        self.c2 = c2
+        self.c3 = c3
+    }
+
+    /// `frameChainToneMap` for one component, as the shader evaluates it in Float: the CPU mirror.
+    func apply(_ e: Float) -> Float {
+        let x = min(max(e * xScale - xOffset, 0), 1)
+        let p = ((c3 * x + c2) * x + c1) * x + c0
+        return e < kneePQ ? e : p
+    }
+
     init(_ curve: BT2390ToneCurve) {
         let ks = curve.kneeStart, peak = curve.sourcePeakPQ, m = curve.maxLum
         let rollOff = 1 - ks
@@ -133,5 +168,57 @@ struct FrameChainToneMapParams: Equatable {
         c1 = Float(rollOff * peak)
         c2 = Float((-3 * ks - 2 * rollOff + 3 * m) * peak)
         c3 = Float((2 * ks + rollOff - 2 * m) * peak)
+    }
+}
+
+/// Which tone map params a Dolby Vision Profile 5 frame gets (follows Level 1), pure so it is testable without
+/// a GPU. With `followsLevel1` the scene's peak (`BT2390ToneCurve.scenePeakNits`) picks the params: above the
+/// target, the curve from that peak; at or below it, `FrameChainToneMapParams.identity`, so a dim scene passes
+/// untouched. Without it, the title's curve every frame. The params are rebuilt only when the Level 1 peak
+/// changes from the last frame (a shot lasts many frames), so a steady scene allocates and computes nothing.
+struct SceneToneMapSelector {
+    struct Selection: Equatable {
+        var params: FrameChainToneMapParams
+        /// The scene's peak in nit (the title's when Level 1 is off or missing).
+        var scenePeakNits: Double
+        /// False when the scene is at or below the target and passes unchanged.
+        var toneMaps: Bool
+    }
+
+    let titlePeakNits: Double
+    let targetPeakNits: Double
+    let followsLevel1: Bool
+    private let titleSelection: Selection
+    private var cachedL1: Double?
+    private var cached: Selection?
+
+    /// `curve` is the plan's static curve: its source peak is the title's.
+    init(curve: BT2390ToneCurve, followsLevel1: Bool) {
+        titlePeakNits = curve.sourcePeakNits
+        targetPeakNits = curve.targetPeakNits
+        self.followsLevel1 = followsLevel1
+        titleSelection = Selection(params: FrameChainToneMapParams(curve), scenePeakNits: curve.sourcePeakNits,
+                                   toneMaps: true)
+    }
+
+    /// The params for a frame whose RPU has this Level 1 `max_pq` (nil: none). `changed` is true when the
+    /// selection differs from the one before it (the first frame included), for the log.
+    mutating func select(l1MaxPQ: Double?) -> (selection: Selection, changed: Bool) {
+        guard followsLevel1 else { return (titleSelection, false) }
+        if let cached, cachedL1 == l1MaxPQ { return (cached, false) }
+        let peak = BT2390ToneCurve.scenePeakNits(l1MaxPQ: l1MaxPQ, titlePeakNits: titlePeakNits)
+        let selection: Selection
+        if peak > targetPeakNits {
+            // Never nil: the title's curve exists and a lower scene peak only raises the target's share of it.
+            let params = BT2390ToneCurve(sourcePeakNits: peak, targetPeakNits: targetPeakNits)
+                .map { FrameChainToneMapParams($0) } ?? titleSelection.params
+            selection = Selection(params: params, scenePeakNits: peak, toneMaps: true)
+        } else {
+            selection = Selection(params: .identity, scenePeakNits: peak, toneMaps: false)
+        }
+        let changed = cached != selection
+        cachedL1 = l1MaxPQ
+        cached = selection
+        return (selection, changed)
     }
 }

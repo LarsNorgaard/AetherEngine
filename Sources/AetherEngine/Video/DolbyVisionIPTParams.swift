@@ -28,6 +28,9 @@ struct DolbyVisionIPTParams: Sendable, Equatable {
     var maxCLL: Int?
     /// `bl_bit_depth` (10 for every real Profile 5).
     var blBitDepth: Int
+    /// The shot's brightest PQ value, `dm_data.level1.max_pq` / 4095; nil when the RPU has no Level 1 block.
+    /// It follows the scene, where `sourceMaxPQ` and `maxCLL` describe the whole title.
+    var l1MaxPQ: Double?
 
     /// BT.2020 LMS to linear RGB (the constant of `DolbyVisionStillConverter.lms2rgb`, copied because that
     /// converter sits behind another trait).
@@ -89,6 +92,9 @@ struct DolbyVisionIPTParams: Sendable, Equatable {
             if cll > 0 { maxCLL = cll }
         }
 
+        var l1MaxPQ: Double?
+        if let l1 = d.dm_data.level1?.pointee { l1MaxPQ = Double(l1.max_pq) / 4095.0 }
+
         return DolbyVisionIPTParams(
             reshaping: reshaping,
             yccToRGB: ycc,
@@ -97,7 +103,8 @@ struct DolbyVisionIPTParams: Sendable, Equatable {
             sourceMinPQ: Double(d.source_min_pq) / 4095.0,
             sourceMaxPQ: Double(d.source_max_pq) / 4095.0,
             maxCLL: maxCLL,
-            blBitDepth: blBitDepth)
+            blBitDepth: blBitDepth,
+            l1MaxPQ: l1MaxPQ)
     }
 
     // MARK: Reconstruction

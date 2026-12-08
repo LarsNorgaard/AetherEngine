@@ -747,6 +747,15 @@ It is the CPU reference a GPU kernel has to match. It applies no tone map. An RP
 
 The session then runs on the software host. Each frame is reconstructed to PQ BT.2020 on the GPU with its own RPU, tone mapped to `targetPeakNits` when the peak is above it, and shown as HDR10. The video is decoded by VideoToolbox (`HardwareVideoDecoder`, never libavcodec), and the RPU of each packet is read as the packet goes in. Interlace handling is off for this session, because Profile 5 is progressive.
 
+**Per-scene peak (Level 1).** The tone curve starts from the title's peak (L6 MaxCLL, else `source_max_pq`). With `VideoProcessingOptions.followsDolbyVisionLevel1` on (the default), each frame instead starts from the peak of its own scene, the RPU's Level 1 `max_pq`:
+
+- A scene whose peak is at or below `targetPeakNits` passes unchanged (identity params, same kernel).
+- A brighter scene gets the BT.2390 curve for its own peak, so it is compressed only as much as it needs.
+- The title's peak is the ceiling, and an RPU without Level 1 uses it.
+- The params change only when Level 1 changes between frames. The declared HDR10 metadata and `VideoProcessingStatus` stay the title's (`sourcePeak` is `.dolbyVisionL1`), so nothing repaints at a scene cut. The log has `[VideoProcessing] scene peak ...` lines, at most 30 per title.
+
+Set it to false to map every frame from the title's peak.
+
 **Kept native.**
 
 - A display that takes Dolby Vision always keeps Apple's Dolby Vision (`[VideoProcessing] not taken (Dolby Vision source)`).

@@ -10,6 +10,15 @@ the public-API contract.
 
 ## [Unreleased]
 
+### Added
+
+- **Dolby Vision Profile 5 to HDR10 follows each scene's own peak.** The tone curve was fixed for the whole
+  title, so a dim scene was rolled off as if it were the brightest one. The engine now reads the RPU's Level 1
+  `max_pq` per frame: a scene at or below the display's peak passes unchanged, and a brighter one is mapped from
+  its own peak. The title's peak stays the ceiling, and the published `VideoProcessingStatus` does not change
+  from scene to scene (`sourcePeak` is the new `.dolbyVisionL1`). `VideoProcessingOptions.followsDolbyVisionLevel1`
+  (default true) turns it off.
+
 ### Fixed
 
 - **Dolby Vision Profile 5 with in-band parameter sets now takes the HDR10 route.** A Profile 5 MKV whose `hvcC` has no VPS/SPS/PPS arrays (they sit in the stream) was unclassifiable to the strict hardware verdict, so the load logged `not taken (VideoToolbox does not hardware-decode this stream)` and played native, though VideoToolbox opens it. The load now completes the record from the head of the stream first, as it already did for Profile 7, and the software host does the same on a freshly opened demuxer (reload, seek restart).

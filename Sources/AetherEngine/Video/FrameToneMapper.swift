@@ -103,6 +103,11 @@ final class FrameToneMapper: @unchecked Sendable {
     /// The `DolbyVisionIPTInput` of an IPT plan's chain (typed loosely: the class exists only with the trait).
     private var iptInput: AnyObject?
     private var droppedWithoutParametersNoted = false
+    /// An IPT plan that follows Level 1: which params each frame gets. Nil for any other plan.
+    private var sceneSelector: SceneToneMapSelector?
+    private var sceneLinesLogged = 0
+    /// Scene lines logged per title; a title with many shots would otherwise fill the log.
+    static let sceneLines = 30
     private var recentMs: [Double] = []
     private var recentGpuMs: [Double] = []
     private var recentEncodeMs: [Double] = []
@@ -252,6 +257,12 @@ final class FrameToneMapper: @unchecked Sendable {
             let built = try iptChain(width: picture.width, height: picture.height)
             // Right before this frame's encode, after the pipeline gave it its slot: one set per encode.
             built.input.setParams(params)
+            if var selector = sceneSelector {
+                let (selection, changed) = selector.select(l1MaxPQ: params.l1MaxPQ)
+                sceneSelector = selector
+                built.chain.setToneMap(selection.params)
+                if changed { logScene(selection, l1MaxPQ: params.l1MaxPQ) }
+            }
             return try encodeFrame(input, picture: picture, chain: built.chain, status: built.status,
                                    startedAt: startedAt)
         } catch {
@@ -266,8 +277,16 @@ final class FrameToneMapper: @unchecked Sendable {
     }
 
     #if DualLayerDolbyVision
-    /// The IPT chain at this size, built when the size changed. It has no per-frame curve: the plan's
-    /// declaration is the source.
+    private func logScene(_ selection: SceneToneMapSelector.Selection, l1MaxPQ: Double?) {
+        guard sceneLinesLogged < Self.sceneLines else { return }
+        sceneLinesLogged += 1
+        EngineLog.emit(String(format: "[VideoProcessing] scene peak %g nit (L1 max %.4f PQ)%@",
+                              selection.scenePeakNits, l1MaxPQ ?? 0, selection.toneMaps ? "" : " , no tone map"),
+                       category: .swPlayback)
+    }
+
+    /// The IPT chain at this size, built when the size changed. Its curve is the plan's; a plan that follows
+    /// Level 1 swaps the params per frame (`beginIPT`), the kernel and the declared output stay as built.
     private func iptChain(width: Int, height: Int) throws
         -> (chain: FrameChain, input: DolbyVisionIPTInput, status: VideoProcessingStatus) {
         let status = VideoProcessingStatus(plan: plan)
@@ -286,14 +305,18 @@ final class FrameToneMapper: @unchecked Sendable {
         let built = try FrameChain(device: device, queue: queue, sourceWidth: width, sourceHeight: height,
                                    targetWidth: width, targetHeight: height, stages: [stage], input: input)
         let rebuilt = chain != nil
+        if sceneSelector == nil, plan.followsLevel1, let curve = plan.curve {
+            sceneSelector = SceneToneMapSelector(curve: curve, followsLevel1: true)
+        }
         chain = built
         iptInput = input
         chainSize = (width, height)
         excludeNextFromTiming = true
-        EngineLog.emit(String(format: "[VideoProcessing] chain %@ for %dx%d: Dolby Vision Profile 5 to PQ, %@, %@",
+        EngineLog.emit(String(format: "[VideoProcessing] chain %@ for %dx%d: Dolby Vision Profile 5 to PQ, %@%@, %@",
                               rebuilt ? "rebuilt" : "built", width, height,
                               plan.curve.map { String(format: "tone map %g nit to %g nit", $0.sourcePeakNits,
                                                       $0.targetPeakNits) } ?? "no tone map",
+                              plan.followsLevel1 ? " following Dolby Vision L1" : "",
                               built.isRoundTripOnly ? "one kernel" : "two passes"),
                        category: .swPlayback)
         return (built, input, status)

@@ -15,6 +15,9 @@ struct VideoProcessingPlan: Equatable, Sendable {
     var curve: BT2390ToneCurve?
     /// True for a Dolby Vision Profile 5 source: IPT-PQ-c2 frames are reconstructed to PQ before the curve.
     var ipt = false
+    /// For an `ipt` plan with a curve: each frame maps from its own Dolby Vision Level 1 peak, the curve's
+    /// source peak being the most any frame can have (`VideoProcessingOptions.followsDolbyVisionLevel1`).
+    var followsLevel1 = false
 
     /// The peak the tone map starts from, in nit: the curve's, else the one the source declares.
     var sourcePeakNits: Double {
@@ -109,8 +112,12 @@ enum VideoProcessingRouteDecision: Equatable {
             // The stand-in for a frame's metadata: a Profile 5 stream declares no HDR10 values of its own.
             let source = HDR10StaticMetadata(maxCLL: Int(peak.rounded()), maxFALL: 0,
                                              masteringPeakNits: peak, masteringMinNits: 0.0001)
-            let plan = VideoProcessingPlan(width: width, height: height, source: source, sourcePeak: .mastering,
-                                           targetPeakNits: target, curve: curve, ipt: true)
+            // A plan with no curve has nothing to follow: the whole title is at or below the target.
+            let follows = options.followsDolbyVisionLevel1 && curve != nil
+            let plan = VideoProcessingPlan(width: width, height: height, source: source,
+                                           sourcePeak: follows ? .dolbyVisionL1 : .mastering,
+                                           targetPeakNits: target, curve: curve, ipt: true,
+                                           followsLevel1: follows)
             guard !stageFailedEarlier(plan) else { return .notTaken(.stageFailedEarlier) }
             return .taken(plan)
         }
