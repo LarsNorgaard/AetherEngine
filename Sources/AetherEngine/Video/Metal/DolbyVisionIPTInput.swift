@@ -14,11 +14,15 @@ struct DoviIPTMatrices {
     var lmsToRGB0 = SIMD4<Float>(repeating: 0)
     var lmsToRGB1 = SIMD4<Float>(repeating: 0)
     var lmsToRGB2 = SIMD4<Float>(repeating: 0)
+    /// The neutral offset in xyz; w is the VDR clamp, `vdr_max / ((bl_max + 1) * vdr_scale)`, a per-frame value
+    /// the kernel would otherwise divide out per sample.
     var yccOffset = SIMD4<Float>(repeating: 0)
+    /// x, y, z: 1 when the I, Ct or Cp curve is read from the reshaping table.
+    var lutFlags = SIMD4<UInt32>(repeating: 0)
 
     init() {}
 
-    init(_ params: DolbyVisionIPTParams) {
+    init(_ params: DolbyVisionIPTParams, lutFlags: SIMD4<UInt32> = SIMD4(repeating: 0)) {
         func row(_ m: simd_double3x3, _ r: Int) -> SIMD4<Float> {
             // simd matrices index [column][row]; the CPU reference multiplies `m * v`.
             SIMD4(Float(m[0][r]), Float(m[1][r]), Float(m[2][r]), 0)
@@ -31,7 +35,10 @@ struct DoviIPTMatrices {
         lmsToRGB1 = row(lms, 1)
         lmsToRGB2 = row(lms, 2)
         yccOffset = SIMD4(Float(params.yccToRGBOffset.x), Float(params.yccToRGBOffset.y),
-                          Float(params.yccToRGBOffset.z), 0)
+                          Float(params.yccToRGBOffset.z),
+                          Float(params.reshaping.vdrMax)
+                              / (Float(params.reshaping.blMax &+ 1) * Float(params.reshaping.vdrScale)))
+        self.lutFlags = lutFlags
     }
 }
 
@@ -63,6 +70,7 @@ final class DolbyVisionIPTInput: FrameChainInput, @unchecked Sendable {
     private let pipelines: Pipelines
     private let paramBuffers: [MTLBuffer]
     private let mmrBuffers: [MTLBuffer]
+    private let lutBuffers: [MTLBuffer]
     private let lock = NSLock()
     private var slot = 0
     private var pending: DolbyVisionIPTParams?
@@ -121,6 +129,47 @@ final class DolbyVisionIPTInput: FrameChainInput, @unchecked Sendable {
         }
         paramBuffers = try buffers(DoviMetalParams.serializedSize)
         mmrBuffers = try buffers(DoviFelComposer.mmrTableCount * MemoryLayout<Float>.size)
+        lutBuffers = try buffers(Self.lutCodes * 3 * MemoryLayout<Float>.size)
+    }
+
+    /// Entries per component in the reshaping table (10-bit codes).
+    static let lutCodes = 1024
+
+    /// Tabulates one component's polynomial reshaping curve for every 10-bit code, with the arithmetic of
+    /// `dovi_eval_curve` in the shader (`dovi_select_piece`, `dovi_eval_poly`), as `DoviFelComposer`'s luma
+    /// table does: the same piece pick, the same clamp, `float(coef) * 2^-shift` and the same fma order.
+    /// The divisor is `bl_max + 1`, a power of two, so the GPU's division is exact as well. The result is
+    /// the table the kernel reads in place of the evaluation. False (table not usable, the kernel evaluates
+    /// per sample) when a piece is MMR, when codes go past 1023, or when the pivot range is inverted.
+    static func fillReshapeLut(_ ptr: UnsafeMutablePointer<Float>, curve poly: DoviPolynomialParams,
+                               blMax: UInt32) -> Bool {
+        guard blMax <= UInt32(lutCodes - 1), !poly.usesMmr else { return false }
+        let pieces = DoviPolynomialParams.maxPieces
+        guard poly.pivots.count >= DoviPolynomialParams.maxPivots, poly.coef.count >= pieces,
+              poly.order.count >= pieces, poly.coefShift.count >= pieces,
+              poly.coef.allSatisfy({ $0.count >= 3 }) else { return false }
+        let norm = Float(blMax &+ 1)
+        guard poly.numPivots >= 2 else {
+            for code in 0..<lutCodes { ptr[code] = Float(code) / norm }
+            return true
+        }
+        let pivots = min(Int(poly.numPivots), DoviPolynomialParams.maxPivots)
+        let lastPiece = pivots - 2
+        let lo = Int(poly.pivots[0]), hi = Int(poly.pivots[pivots - 1])
+        guard lo <= hi else { return false }
+        for code in 0..<lutCodes {
+            var piece = 0
+            for i in 0...lastPiece where code >= Int(poly.pivots[i]) { piece = i }
+            let x = Float(min(max(code, lo), hi)) / norm
+            let inv = ldexpf(1, -Int32(truncatingIfNeeded: poly.coefShift[piece]))
+            let coef = poly.coef[piece]
+            var pred = Float(coef[0]) * inv
+            let order = poly.order[piece]
+            if order >= 1 { pred = fmaf(Float(coef[1]) * inv, x, pred) }
+            if order >= 2 { pred = fmaf(Float(coef[2]) * inv, x * x, pred) }
+            ptr[code] = pred
+        }
+        return true
     }
 
     /// Stores the next frame's parameters; the next `encode` uses them.
@@ -137,7 +186,7 @@ final class DolbyVisionIPTInput: FrameChainInput, @unchecked Sendable {
     }
 
     /// Takes the pending parameters, advances the slot and writes them into that slot's buffers. Binds
-    /// buffers 1 to 3. Throws when nothing is pending.
+    /// buffers 1 to 3 and 5. Throws when nothing is pending.
     private func bindFrame(_ encoder: MTLComputeCommandEncoder) throws {
         lock.lock()
         guard let params = pending else {
@@ -151,11 +200,18 @@ final class DolbyVisionIPTInput: FrameChainInput, @unchecked Sendable {
         params.reshaping.serialize(into: UnsafeMutableRawBufferPointer(start: p.contents(), count: p.length))
         DoviFelComposer.populateMmrTable(into: mmrBuffers[slot].contents().assumingMemoryBound(to: Float.self),
                                          params: params.reshaping)
+        let lut = lutBuffers[slot].contents().assumingMemoryBound(to: Float.self)
+        let r = params.reshaping
+        let lutFlags = SIMD4<UInt32>(
+            Self.fillReshapeLut(lut, curve: r.polyY, blMax: r.blMax) ? 1 : 0,
+            Self.fillReshapeLut(lut + Self.lutCodes, curve: r.polyCb, blMax: r.blMax) ? 1 : 0,
+            Self.fillReshapeLut(lut + 2 * Self.lutCodes, curve: r.polyCr, blMax: r.blMax) ? 1 : 0, 0)
         lock.unlock()
-        var m = DoviIPTMatrices(params)
+        var m = DoviIPTMatrices(params, lutFlags: lutFlags)
         encoder.setBuffer(p, offset: 0, index: 1)
         encoder.setBuffer(mmrBuffers[slot], offset: 0, index: 2)
         encoder.setBytes(&m, length: MemoryLayout<DoviIPTMatrices>.size, index: 3)
+        encoder.setBuffer(lutBuffers[slot], offset: 0, index: 5)
     }
 
     /// Encodes the kernel over the whole of `rgb`. The chain has bound its colour parameters at buffer 0

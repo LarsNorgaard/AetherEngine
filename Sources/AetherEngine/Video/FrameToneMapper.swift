@@ -104,6 +104,8 @@ final class FrameToneMapper: @unchecked Sendable {
     private var iptInput: AnyObject?
     private var droppedWithoutParametersNoted = false
     private var recentMs: [Double] = []
+    private var recentGpuMs: [Double] = []
+    private var recentEncodeMs: [Double] = []
     /// A Profile 5 plan's frame that built the chain holds the decode thread for the chain's setup, not for
     /// its work: it is left out of the timing window (other plans never set this).
     private var excludeNextFromTiming = false
@@ -154,7 +156,8 @@ final class FrameToneMapper: @unchecked Sendable {
         processLock.lock()
         defer { processLock.unlock() }
         guard !isDisabled else { return plan.ipt ? .drop : .passThrough }
-        if plan.ipt { return beginIPT(input, pts: pts, ipt: ipt) }
+        let startedAt = DispatchTime.now().uptimeNanoseconds
+        if plan.ipt { return beginIPT(input, pts: pts, ipt: ipt, startedAt: startedAt) }
         if carriesHDR10Plus {
             disable(reason: "HDR10+ metadata in the stream (the display would map the mapped picture again)",
                     cause: .hdr10Plus)
@@ -185,7 +188,8 @@ final class FrameToneMapper: @unchecked Sendable {
             guard let built = try chain(for: source, width: picture.width, height: picture.height) else {
                 return .passThrough
             }
-            return try encodeFrame(input, picture: picture, chain: built.chain, status: built.status)
+            return try encodeFrame(input, picture: picture, chain: built.chain, status: built.status,
+                                   startedAt: startedAt)
         } catch {
             recordFailure(error)
             return .passThrough
@@ -200,21 +204,25 @@ final class FrameToneMapper: @unchecked Sendable {
     }
 
     /// Encodes the frame (an IPT chain has its parameters set already) and hands the GPU work back.
+    /// `startedAt` (uptime ns) is when `begin` started; the CPU time up to the hand-back is the frame's
+    /// encode time in the timing line.
     private func encodeFrame(_ input: CVPixelBuffer, picture: FrameUpscaler.PictureRegion, chain: FrameChain,
-                             status: VideoProcessingStatus) throws -> PipelinedFrameStage.Begun {
+                             status: VideoProcessingStatus, startedAt: UInt64) throws -> PipelinedFrameStage.Begun {
         let (output, work) = try chain.encode(input, picture: picture)
         chain.attach(from: input, to: output)
         lastPassThroughNote = nil
+        let encodeMs = Double(DispatchTime.now().uptimeNanoseconds &- startedAt) / 1_000_000
         let delivered = UncheckedSendable(output)
         return .gpu(work) { [weak self] holdMs in
-            self?.complete(work, output: delivered.value, status: status, holdMs: holdMs)
+            self?.complete(work, output: delivered.value, status: status, holdMs: holdMs, encodeMs: encodeMs)
         }
     }
 
     /// An IPT plan's frame. Caller holds `processLock`. No HDR10+ rule and no PQ check: the frame is IPT
     /// coded and the chain's input kernel makes it PQ. A frame without parameters is dropped (the original
     /// is not a picture) and is no GPU failure.
-    private func beginIPT(_ input: CVPixelBuffer, pts: CMTime, ipt: FrameIPTParams?) -> PipelinedFrameStage.Begun {
+    private func beginIPT(_ input: CVPixelBuffer, pts: CMTime, ipt: FrameIPTParams?,
+                          startedAt: UInt64) -> PipelinedFrameStage.Begun {
         guard let ipt else {
             if !droppedWithoutParametersNoted {
                 droppedWithoutParametersNoted = true
@@ -244,7 +252,8 @@ final class FrameToneMapper: @unchecked Sendable {
             let built = try iptChain(width: picture.width, height: picture.height)
             // Right before this frame's encode, after the pipeline gave it its slot: one set per encode.
             built.input.setParams(params)
-            return try encodeFrame(input, picture: picture, chain: built.chain, status: built.status)
+            return try encodeFrame(input, picture: picture, chain: built.chain, status: built.status,
+                                   startedAt: startedAt)
         } catch {
             recordFailure(error)
             return .drop
@@ -292,16 +301,17 @@ final class FrameToneMapper: @unchecked Sendable {
     #endif
 
     private func complete(_ work: EncodedGPUWork, output: CVPixelBuffer, status: VideoProcessingStatus,
-                          holdMs: Double) -> CVPixelBuffer? {
+                          holdMs: Double, encodeMs: Double) -> CVPixelBuffer? {
         processLock.lock()
         defer { processLock.unlock() }
+        let gpuMs: Double
         do {
-            _ = try work.finish(forcedError: _forcedCommandBufferError)
+            gpuMs = try work.finish(forcedError: _forcedCommandBufferError)
         } catch {
             if !isDisabled { recordFailure(error) }
             return nil
         }
-        if !isDisabled { recordSuccess(holdMs, status: status) }
+        if !isDisabled { recordSuccess(holdMs, gpuMs: gpuMs, encodeMs: encodeMs, status: status) }
         return output
     }
 
@@ -336,14 +346,22 @@ final class FrameToneMapper: @unchecked Sendable {
         return (built, status)
     }
 
-    private func recordSuccess(_ ms: Double, status: VideoProcessingStatus) {
+    /// `ms` is the hold time (what the budget judges); `gpuMs` the command buffer's GPU time and `encodeMs`
+    /// the CPU time inside `begin`, which say where a slow hold time went.
+    private func recordSuccess(_ ms: Double, gpuMs: Double, encodeMs: Double, status: VideoProcessingStatus) {
         consecutiveFailures = 0
         let excludedFromTiming = excludeNextFromTiming
         excludeNextFromTiming = false
         if !excludedFromTiming {
             totalMs += ms
             recentMs.append(ms)
-            if recentMs.count > Self.budgetWindow { recentMs.removeFirst() }
+            recentGpuMs.append(gpuMs)
+            recentEncodeMs.append(encodeMs)
+            if recentMs.count > Self.budgetWindow {
+                recentMs.removeFirst()
+                recentGpuMs.removeFirst()
+                recentEncodeMs.removeFirst()
+            }
         }
         stateLock.lock()
         _stats.framesProcessed += 1
@@ -360,15 +378,18 @@ final class FrameToneMapper: @unchecked Sendable {
         if excludedFromTiming { return }
 
         let windowMean = recentMs.reduce(0, +) / Double(recentMs.count)
+        let split = String(format: "gpu %.2f ms, encode %.2f ms",
+                           recentGpuMs.reduce(0, +) / Double(recentGpuMs.count),
+                           recentEncodeMs.reduce(0, +) / Double(recentEncodeMs.count))
         if frames % Self.budgetWindow == 0, timingLinesLogged < Self.timingLines {
             timingLinesLogged += 1
-            EngineLog.emit(String(format: "[VideoProcessing] timing: %.2f ms mean over %d frames at %.1f ms interval",
-                                  windowMean, recentMs.count, frameInterval * 1000), category: .swPlayback)
+            EngineLog.emit(String(format: "[VideoProcessing] timing: %.2f ms mean over %d frames at %.1f ms interval (%@)",
+                                  windowMean, recentMs.count, frameInterval * 1000, split), category: .swPlayback)
         }
         let budgetMs = Self.budgetFraction * frameInterval * 1000
         if recentMs.count == Self.budgetWindow, windowMean > budgetMs {
-            disable(reason: String(format: "over budget, %.2f ms mean over %d frames against %.2f ms",
-                                   windowMean, Self.budgetWindow, budgetMs), cause: .overrun)
+            disable(reason: String(format: "over budget, %.2f ms mean over %d frames against %.2f ms (%@)",
+                                   windowMean, Self.budgetWindow, budgetMs, split), cause: .overrun)
         }
     }
 
