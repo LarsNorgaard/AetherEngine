@@ -139,4 +139,23 @@ struct VideoProcessingRouteTakesProfile5Tests {
         #expect(SessionOptionCorrection.videoProcessingRouteRefusal(
             isCustomSource: true, current: on, proposed: off) == nil)
     }
+
+    /// An in-band parameter set source (empty hvcC) is unclassifiable to the strict verdict, so the load
+    /// completes the probe's record before asking it. Only for a Profile 5 the route may take.
+    @Test func anInBandProfile5SourceHasItsRecordCompletedBeforeTheHardwareCheck() {
+        func completes(p5: Bool = true, hdr10: Bool = true, dv: Bool = false, opened: Bool = true,
+                       video: Bool = true, live: Bool = false, seekable: Bool = true) -> Bool {
+            AetherEngine.videoProcessingCompletesInBandRecord(
+                isDolbyVisionProfile5: p5, displayTakesHDR10: hdr10, effectiveFormatIsDolbyVision: dv,
+                probeOpened: opened, hasVideoStream: video, isLive: live, sourceSeekable: seekable)
+        }
+        #expect(completes())
+        #expect(!completes(p5: false))
+        #expect(!completes(hdr10: false))
+        #expect(!completes(dv: true))
+        #expect(!completes(opened: false))
+        #expect(!completes(video: false))
+        #expect(!completes(live: true))
+        #expect(!completes(seekable: false))
+    }
 }

@@ -61,6 +61,18 @@ extension AetherEngine {
             && capabilitiesObservable
     }
 
+    /// Whether the load completes the probe's hvcC from the stream head before the Profile 5 hardware check. A
+    /// Profile 5 source with in-band parameter sets (`hev1`, an empty hvcC) is unclassifiable to the strict
+    /// verdict and would stay native for that reason alone, the same hole Profile 7 FEL had. Only a source the
+    /// route may take, and only one the scan can read and rewind.
+    nonisolated static func videoProcessingCompletesInBandRecord(
+        isDolbyVisionProfile5: Bool, displayTakesHDR10: Bool, effectiveFormatIsDolbyVision: Bool,
+        probeOpened: Bool, hasVideoStream: Bool, isLive: Bool, sourceSeekable: Bool
+    ) -> Bool {
+        isDolbyVisionProfile5 && displayTakesHDR10 && !effectiveFormatIsDolbyVision
+            && probeOpened && hasVideoStream && !isLive && sourceSeekable
+    }
+
     /// The software host's own guard (every build of one, rebuilds included): a Profile 5 source whose host
     /// has no Profile 5 plan would show raw IPT, so the host is refused. `softwarePathCannotRepresent` with
     /// the session's state, which a reload judges the same way (`decodePathRefusal`).

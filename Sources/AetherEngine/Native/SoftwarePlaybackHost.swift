@@ -1516,12 +1516,13 @@ final class SoftwarePlaybackHost {
         // A Profile 7 FEL session on a freshly opened demuxer (the load's probe completes its own) still
         // has the empty hvcC of an in-band-parameter-set source: complete it, or the verdict below sends
         // the stream to libavcodec and the enhancement layer is never composed. No-op otherwise.
+        // A Profile 5 plan needs the same completion: HardwareVideoDecoder builds from the hvcC alone.
         if !isLive,
            Self.shouldUseDualLayerDecoder(
                dvProfile: configuredDVProfile ?? AetherEngine.dvProfile(stream: vStream),
                elType: elType,
                preferDualLayerDolbyVision: preferDualLayerDolbyVision,
-               dolbyVisionHandling: dolbyVisionHandling) {
+               dolbyVisionHandling: dolbyVisionHandling) || videoProcessingPlan?.ipt == true {
             // A split source's enhancement layer joins the video packets (a no-op once the load joined it).
             dem.enableDolbyVisionEnhancementLayerJoin()
             let vIdx = dem.videoStreamIndex
