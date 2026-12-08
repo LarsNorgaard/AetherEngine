@@ -40,29 +40,54 @@ struct DoviIPTMatrices {
 /// YCbCr to RGB kernel (`dovi_ipt_to_pq_rgb`). The result is what `DolbyVisionIPTParams.reconstructPQ`
 /// computes on the CPU, and the stages after it see an ordinary HDR10 picture.
 ///
-/// Per frame: `setParams` with that frame's RPU, then exactly one `encode`. `setParams` only stores the
+/// With `encodeRoundTrip` (what the chain uses when its stages allow it) the same reconstruction, the
+/// optional tone map and the YCbCr output run as one kernel (`dovi_ipt_round_trip`) and the RGB texture is
+/// never written: at 4K that texture trip cost ~11 ms per frame on an A12 (docs/measurements.md).
+///
+/// Per frame: `setParams` with that frame's RPU, then exactly one `encode` or `encodeRoundTrip`. `setParams` only stores the
 /// parameters; `encode` takes them (nothing is pending afterwards), advances to the next in-flight slot and
 /// writes them into that slot's buffers, so the slot rotates once per encoded frame. An `encode` with
 /// nothing pending throws: a frame without an RPU is never reconstructed with the previous frame's.
 @available(tvOS 26, iOS 26, macOS 26, visionOS 26, *)
 final class DolbyVisionIPTInput: FrameChainInput, @unchecked Sendable {
 
-    private static let cache = MetalPipelineCache<MTLComputePipelineState>()
+    /// The input's pipelines: the RGB-texture kernel and the fused round trip without and with the tone map.
+    private struct Pipelines {
+        let toRGB: MTLComputePipelineState
+        let roundTrip: MTLComputePipelineState
+        let roundTripToneMapped: MTLComputePipelineState
+    }
 
-    private let pipeline: MTLComputePipelineState
+    private static let cache = MetalPipelineCache<Pipelines>()
+
+    private let pipelines: Pipelines
     private let paramBuffers: [MTLBuffer]
     private let mmrBuffers: [MTLBuffer]
     private let lock = NSLock()
     private var slot = 0
     private var pending: DolbyVisionIPTParams?
 
-    private static func resolvePipeline(_ device: MTLDevice) throws -> MTLComputePipelineState {
+    private static func resolvePipelines(_ device: MTLDevice) throws -> Pipelines {
         try cache.resolve(device: device) {
             let library = try device.makeLibrary(source: DolbyVisionIPTShaderSource.source, options: nil)
-            guard let function = library.makeFunction(name: DolbyVisionIPTShaderSource.kernelName) else {
-                throw FrameChain.Failure("kernel \(DolbyVisionIPTShaderSource.kernelName) missing")
+            func pipeline(_ name: String, toneMap: Bool? = nil) throws -> MTLComputePipelineState {
+                let function: MTLFunction?
+                if let toneMap {
+                    // Function constant 1 is `toneMapsInRoundTrip`.
+                    let values = MTLFunctionConstantValues()
+                    var v = toneMap
+                    values.setConstantValue(&v, type: .bool, index: 1)
+                    function = try library.makeFunction(name: name, constantValues: values)
+                } else {
+                    function = library.makeFunction(name: name)
+                }
+                guard let function else { throw FrameChain.Failure("kernel \(name) missing") }
+                return try device.makeComputePipelineState(function: function)
             }
-            return try device.makeComputePipelineState(function: function)
+            let roundTrip = DolbyVisionIPTShaderSource.roundTripKernelName
+            return Pipelines(toRGB: try pipeline(DolbyVisionIPTShaderSource.kernelName),
+                             roundTrip: try pipeline(roundTrip, toneMap: false),
+                             roundTripToneMapped: try pipeline(roundTrip, toneMap: true))
         }
     }
 
@@ -73,7 +98,7 @@ final class DolbyVisionIPTInput: FrameChainInput, @unchecked Sendable {
     static func prewarmPipelines() -> Bool {
         guard let device = MTLCreateSystemDefaultDevice() else { return false }
         let start = CFAbsoluteTimeGetCurrent()
-        guard (try? resolvePipeline(device)) != nil, (try? FrameChainKernels.shared(for: device)) != nil
+        guard (try? resolvePipelines(device)) != nil, (try? FrameChainKernels.shared(for: device)) != nil
         else { return false }
         EngineLog.emit(String(format: "[VideoProcessing] Dolby Vision Profile 5 pipelines ready after %.1f ms (prewarm)",
                               (CFAbsoluteTimeGetCurrent() - start) * 1000), category: .swPlayback, level: .verbose)
@@ -85,7 +110,7 @@ final class DolbyVisionIPTInput: FrameChainInput, @unchecked Sendable {
     /// rewritten while the GPU still reads them.
     init(device: MTLDevice, slotCount: Int = 2) throws {
         guard slotCount >= 1 else { throw FrameChain.Failure("slot count \(slotCount)") }
-        pipeline = try Self.resolvePipeline(device)
+        pipelines = try Self.resolvePipelines(device)
         func buffers(_ length: Int) throws -> [MTLBuffer] {
             try (0..<slotCount).map { _ in
                 guard let b = device.makeBuffer(length: length, options: .storageModeShared) else {
@@ -111,10 +136,9 @@ final class DolbyVisionIPTInput: FrameChainInput, @unchecked Sendable {
         return pending != nil
     }
 
-    /// Encodes the kernel over the whole of `rgb`. The chain has bound its colour parameters at buffer 0
-    /// (the picture origin leads them). Throws when no `setParams` is pending, and consumes what is.
-    func encode(_ encoder: MTLComputeCommandEncoder, luma: MTLTexture, chroma: MTLTexture, rgb: MTLTexture,
-                io: MetalFrameIO) throws {
+    /// Takes the pending parameters, advances the slot and writes them into that slot's buffers. Binds
+    /// buffers 1 to 3. Throws when nothing is pending.
+    private func bindFrame(_ encoder: MTLComputeCommandEncoder) throws {
         lock.lock()
         guard let params = pending else {
             lock.unlock()
@@ -132,7 +156,31 @@ final class DolbyVisionIPTInput: FrameChainInput, @unchecked Sendable {
         encoder.setBuffer(p, offset: 0, index: 1)
         encoder.setBuffer(mmrBuffers[slot], offset: 0, index: 2)
         encoder.setBytes(&m, length: MemoryLayout<DoviIPTMatrices>.size, index: 3)
-        FrameChain.dispatch(encoder, pipeline, textures: [luma, chroma, rgb], grid: (rgb.width, rgb.height), io: io)
+    }
+
+    /// Encodes the kernel over the whole of `rgb`. The chain has bound its colour parameters at buffer 0
+    /// (the picture origin leads them). Throws when no `setParams` is pending, and consumes what is.
+    func encode(_ encoder: MTLComputeCommandEncoder, luma: MTLTexture, chroma: MTLTexture, rgb: MTLTexture,
+                io: MetalFrameIO) throws {
+        try bindFrame(encoder)
+        FrameChain.dispatch(encoder, pipelines.toRGB, textures: [luma, chroma, rgb], grid: (rgb.width, rgb.height), io: io)
+    }
+
+    var supportsRoundTrip: Bool { true }
+
+    /// The fused kernel over every 2x2 block of the output. Buffers: 0 the chain's colour parameters (already
+    /// bound), 1 to 3 as `encode`, 4 the tone map parameters when `toneMap` is given. Throws when no
+    /// `setParams` is pending, and consumes what is.
+    func encodeRoundTrip(_ encoder: MTLComputeCommandEncoder, luma: MTLTexture, chroma: MTLTexture,
+                         outLuma: MTLTexture, outChroma: MTLTexture, toneMap: FrameChainToneMapParams?,
+                         io: MetalFrameIO) throws {
+        try bindFrame(encoder)
+        if var toneMap {
+            encoder.setBytes(&toneMap, length: MemoryLayout<FrameChainToneMapParams>.size, index: 4)
+        }
+        FrameChain.dispatch(encoder, toneMap == nil ? pipelines.roundTrip : pipelines.roundTripToneMapped,
+                            textures: [luma, chroma, outLuma, outChroma],
+                            grid: (outLuma.width / 2, outLuma.height / 2), io: io)
     }
 }
 #endif

@@ -12,6 +12,10 @@ the public-API contract.
 
 ### Fixed
 
+- **Dolby Vision Profile 5 to HDR10 keeps up with 4K at 60 fps.** The conversion ran as two or three GPU
+  passes with a full-size RGB texture between them, which took about 30 ms per 4K60 frame on an Apple TV against
+  a 15 ms budget, so the stage switched itself off. The conversion, the tone map and the output now run as one
+  kernel with no RGB texture, and the picture is the same codes as before.
 - **Dolby Vision Profile 5 to HDR10 no longer crashes on the first frame.** The frame closure was MainActor
   isolated and ran on VideoToolbox's callback thread, so Swift's executor check stopped the app (7.79.0). It
   is now `@Sendable` and runs on the decoder thread as intended.

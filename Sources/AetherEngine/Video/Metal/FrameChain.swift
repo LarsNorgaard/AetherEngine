@@ -55,9 +55,11 @@ final class FrameChain {
 
     /// `fusesRoundTrip: false` keeps the two passes even where one kernel would do; for comparing the two.
     /// `io` is the chain's own texture cache and dispatch; nil makes one for `device`.
-    /// `input` replaces the chain's YCbCr to RGB kernel (a Dolby Vision Profile 5 picture is not YCbCr). With
-    /// one the chain never fuses the round trip, and its output is always 10-bit video-range BT.2020 PQ,
-    /// whatever the input buffer carried (`attach` writes the tags). The input buffer must be 10-bit.
+    /// `input` replaces the chain's YCbCr to RGB kernel (a Dolby Vision Profile 5 picture is not YCbCr). Its
+    /// output is always 10-bit video-range BT.2020 PQ, whatever the input buffer carried (`attach` writes the
+    /// tags). The input buffer must be 10-bit. The round trip is fused (input, optional tone map and output
+    /// in one kernel) when the input supports it (`FrameChainInput.supportsRoundTrip`) and the stages allow
+    /// it, exactly as without an input.
     init(device: MTLDevice, queue: MTLCommandQueue, sourceWidth: Int, sourceHeight: Int,
          targetWidth: Int, targetHeight: Int, stages: [any FrameChainStage], fusesRoundTrip: Bool = true,
          io: MetalFrameIO? = nil, input: (any FrameChainInput)? = nil) throws {
@@ -80,7 +82,7 @@ final class FrameChain {
         self.stages = stages
         inputKernel = input
         let toneMaps = stages.compactMap(\.fusedToneMap)
-        isRoundTripOnly = fusesRoundTrip && input == nil && toneMaps.count <= 1
+        isRoundTripOnly = fusesRoundTrip && (input?.supportsRoundTrip ?? true) && toneMaps.count <= 1
             && stages.allSatisfy { $0.isIdentity || $0.fusedToneMap != nil }
             && sourceWidth == targetWidth && sourceHeight == targetHeight
         roundTripToneMap = isRoundTripOnly ? toneMaps.first : nil
@@ -168,7 +170,8 @@ final class FrameChain {
         let lumaFormat: MTLPixelFormat = tenBit ? .r16Unorm : .r8Unorm
         let chromaFormat: MTLPixelFormat = tenBit ? .rg16Unorm : .rg8Unorm
         // The wide round trip sees luma and the output chroma as 4-sample texels (2 CbCr pairs for chroma).
-        let wide = rgb == nil && Self.roundTripIsWide(targetWidth: targetWidth, pictureX: picture.x)
+        // The input's fused kernel has no wide form, and its planes are r16Unorm and rg16Unorm.
+        let wide = rgb == nil && inputKernel == nil && Self.roundTripIsWide(targetWidth: targetWidth, pictureX: picture.x)
         let wideFormat: MTLPixelFormat = tenBit ? .rgba16Unorm : .rgba8Unorm
         let lease = io.lease()
         let iy = try planeTexture(input, plane: 0, format: wide ? wideFormat : lumaFormat, widthDivisor: wide ? 4 : 1, lease)
@@ -204,6 +207,14 @@ final class FrameChain {
                 enc.setBytes(&params, length: MemoryLayout<FrameChainColorParams>.size, index: 0)
                 Self.dispatch(enc, kernels.toYCbCr, textures: [current, oy, oc],
                               grid: (targetWidth / 2, targetHeight / 2), io: io)
+            }
+        } else if let inputKernel {
+            do {
+                try inputKernel.encodeRoundTrip(enc, luma: iy, chroma: ic, outLuma: oy, outChroma: oc,
+                                                toneMap: roundTripToneMap, io: io)
+            } catch {
+                enc.endEncoding()
+                throw Failure("input kernel failed", underlying: error)
             }
         } else {
             if var toneMap = roundTripToneMap {
@@ -282,6 +293,26 @@ protocol FrameChainInput: AnyObject {
     /// Throws when it cannot encode; the chain then ends the encoder and fails the frame.
     func encode(_ encoder: MTLComputeCommandEncoder, luma: MTLTexture, chroma: MTLTexture, rgb: MTLTexture,
                 io: MetalFrameIO) throws
+    /// True when `encodeRoundTrip` exists, so the chain may run input, tone map and output as one kernel.
+    var supportsRoundTrip: Bool { get }
+    /// The fused form of `encode` plus the chain's last steps: one thread per 2x2 block reads the input
+    /// planes, reconstructs the four samples as `encode` would (rounded to half, as the RGB texture holds
+    /// them), applies `toneMap` when given (again rounded to half) and writes the block into `outLuma` and
+    /// `outChroma` with the colour parameters at buffer 0. The planes are not wide: r16Unorm and rg16Unorm.
+    /// Takes the same per-frame state as `encode` and throws on the same conditions.
+    func encodeRoundTrip(_ encoder: MTLComputeCommandEncoder, luma: MTLTexture, chroma: MTLTexture,
+                         outLuma: MTLTexture, outChroma: MTLTexture, toneMap: FrameChainToneMapParams?,
+                         io: MetalFrameIO) throws
+}
+
+@available(tvOS 26, iOS 26, macOS 26, visionOS 26, *)
+extension FrameChainInput {
+    var supportsRoundTrip: Bool { false }
+    func encodeRoundTrip(_ encoder: MTLComputeCommandEncoder, luma: MTLTexture, chroma: MTLTexture,
+                         outLuma: MTLTexture, outChroma: MTLTexture, toneMap: FrameChainToneMapParams?,
+                         io: MetalFrameIO) throws {
+        throw FrameChain.Failure("input has no fused round trip")
+    }
 }
 
 /// One step of a `FrameChain`: RGB half-float texture in, RGB half-float texture out.
@@ -583,7 +614,12 @@ final class FrameChainKernels: @unchecked Sendable {
 }
 
 enum FrameChainShaderSource {
-    static let source = """
+    /// The colour parameters, the tone map and the 2x2 block writer: what a kernel needs to write a
+    /// bi-planar picture from RGB samples. Shared with `DolbyVisionIPTShaderSource`, which appends it to the
+    /// composer's library, so both libraries run one copy. Names here start with `frameChain` or
+    /// `chromaSiting`, except `quantize` and `toneMapsInRoundTrip` (function constant 1), which the
+    /// composer's source (every name `dovi_`) does not use.
+    static let helpers = """
     #include <metal_stdlib>
     using namespace metal;
 
@@ -608,6 +644,38 @@ enum FrameChainShaderSource {
         float3 p = fma(fma(fma(float3(t.c3), x, float3(t.c2)), x, float3(t.c1)), x, float3(t.c0));
         return select(p, e, e < t.kneePQ);
     }
+    // Set for the round-trip kernels that run a fused tone map; its parameters are at buffer 1. Each mapped
+    // sample is rounded to half, as the two passes store it, so both give the same picture.
+    constant bool toneMapsInRoundTrip [[function_constant(1)]];
+
+    inline float quantize(float v, float offset, float range, constant FrameChainColorParams &p) {
+        return clamp(rint(v * range + offset), 0.0, p.maxCode) / p.codeScale;
+    }
+
+    // The weight of block sample k in the block's CbCr (chromaSitingWeight), so the output keeps the siting
+    // its tag names.
+    inline float frameChainChromaWeight(constant FrameChainColorParams &p, uint k) {
+        return chromaSitingWeight(float2(p.sitingX, p.sitingY), k);
+    }
+
+    // Four RGB samples of one 2x2 block to their Y samples and the block's CbCr.
+    inline void frameChainWriteBlock(constant FrameChainColorParams &p, float3 rgb[4], uint2 block,
+                                     texture2d<float, access::write> yTex, texture2d<float, access::write> cTex) {
+        float3 w = float3(p.kr, 1.0 - p.kr - p.kb, p.kb);
+        float3 mean = float3(0.0);
+        for (uint k = 0; k < 4; k++) {
+            mean += rgb[k] * frameChainChromaWeight(p, k);
+            yTex.write(float4(quantize(dot(rgb[k], w), p.yOffset, p.yRange, p), 0.0, 0.0, 1.0),
+                       block * 2 + uint2(k & 1, k >> 1));
+        }
+        float y = dot(mean, w);
+        float cb = (mean.b - y) / (2.0 * (1.0 - p.kb));
+        float cr = (mean.r - y) / (2.0 * (1.0 - p.kr));
+        cTex.write(float4(quantize(cb, p.cOffset, p.cRange, p), quantize(cr, p.cOffset, p.cRange, p), 0.0, 1.0), block);
+    }
+    """
+
+    static let source = helpers + "\n" + """
     // The tone map as its own pass over the RGB texture, for a chain that keeps the two passes.
     kernel void frameChainToneMap(constant FrameChainToneMapParams &t [[buffer(1)]],
                                   texture2d<half, access::read> src [[texture(0)]],
@@ -616,10 +684,6 @@ enum FrameChainShaderSource {
         if (gid.x >= out.get_width() || gid.y >= out.get_height()) { return; }
         out.write(half4(half3(frameChainToneMap(float3(src.read(gid).rgb), t)), 1.0h), gid);
     }
-    // Set for the round-trip kernels that run a fused tone map; its parameters are at buffer 1. Each mapped
-    // sample is rounded to half, as the two passes store it, so both give the same picture.
-    constant bool toneMapsInRoundTrip [[function_constant(1)]];
-
     // The picture region starts at the origin (even). Chroma is sampled bilinearly at each luma sample, from
     // where the buffer's tag puts the chroma samples (ChromaSiting; untagged is left), in input coordinates.
     // Rounded to half, which is what the RGB texture holds.
@@ -646,32 +710,6 @@ enum FrameChainShaderSource {
                                 uint2 gid [[thread_position_in_grid]]) {
         if (gid.x >= outTex.get_width() || gid.y >= outTex.get_height()) { return; }
         outTex.write(half4(frameChainRGB(p, yTex, cTex, gid), 1.0h), gid);
-    }
-
-    inline float quantize(float v, float offset, float range, constant FrameChainColorParams &p) {
-        return clamp(rint(v * range + offset), 0.0, p.maxCode) / p.codeScale;
-    }
-
-    // The weight of block sample k in the block's CbCr (chromaSitingWeight), so the output keeps the siting
-    // its tag names.
-    inline float frameChainChromaWeight(constant FrameChainColorParams &p, uint k) {
-        return chromaSitingWeight(float2(p.sitingX, p.sitingY), k);
-    }
-
-    // Four RGB samples of one 2x2 block to their Y samples and the block's CbCr.
-    inline void frameChainWriteBlock(constant FrameChainColorParams &p, float3 rgb[4], uint2 block,
-                                     texture2d<float, access::write> yTex, texture2d<float, access::write> cTex) {
-        float3 w = float3(p.kr, 1.0 - p.kr - p.kb, p.kb);
-        float3 mean = float3(0.0);
-        for (uint k = 0; k < 4; k++) {
-            mean += rgb[k] * frameChainChromaWeight(p, k);
-            yTex.write(float4(quantize(dot(rgb[k], w), p.yOffset, p.yRange, p), 0.0, 0.0, 1.0),
-                       block * 2 + uint2(k & 1, k >> 1));
-        }
-        float y = dot(mean, w);
-        float cb = (mean.b - y) / (2.0 * (1.0 - p.kb));
-        float cr = (mean.r - y) / (2.0 * (1.0 - p.kr));
-        cTex.write(float4(quantize(cb, p.cOffset, p.cRange, p), quantize(cr, p.cOffset, p.cRange, p), 0.0, 1.0), block);
     }
 
     // The whole chain when no stage needs the RGB picture and the size stays: frameChainToRGB then

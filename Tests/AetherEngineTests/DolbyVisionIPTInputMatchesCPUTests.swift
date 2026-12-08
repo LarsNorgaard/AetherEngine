@@ -14,7 +14,7 @@ private enum IPTGate {
 }
 
 /// A Profile 5 picture (IPT in a full-range P010 buffer) through `FrameChain(input: DolbyVisionIPTInput)` and
-/// only `PassThroughStage` must give the PQ RGB the CPU reference computes for the same codes, read back
+/// only `PassThroughStage` (one fused kernel) must give the PQ RGB the CPU reference computes for the same codes, read back
 /// through the chain's own BT.2020 matrix.
 @Suite("Dolby Vision Profile 5 GPU input", .serialized, .offCooperativePoolOneLane, .timeLimit(.minutes(5)),
        .enabled(if: IPTGate.gpuAvailable))
@@ -84,7 +84,7 @@ struct DolbyVisionIPTInputMatchesCPUTests {
         let chain = try FrameChain(device: device, queue: queue, sourceWidth: Self.size, sourceHeight: Self.size,
                                    targetWidth: Self.size, targetHeight: Self.size, stages: [PassThroughStage()],
                                    input: ipt)
-        #expect(!chain.isRoundTripOnly)
+        #expect(chain.isRoundTripOnly)
         let input = try Self.makeInput()
         let region = FrameUpscaler.PictureRegion(x: 0, y: 0, width: Self.size, height: Self.size)
         let (out, _) = try chain.process(input, picture: region)

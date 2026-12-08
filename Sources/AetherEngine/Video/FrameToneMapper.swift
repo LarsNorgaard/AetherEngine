@@ -281,10 +281,11 @@ final class FrameToneMapper: @unchecked Sendable {
         iptInput = input
         chainSize = (width, height)
         excludeNextFromTiming = true
-        EngineLog.emit(String(format: "[VideoProcessing] chain %@ for %dx%d: Dolby Vision Profile 5 to PQ, %@",
+        EngineLog.emit(String(format: "[VideoProcessing] chain %@ for %dx%d: Dolby Vision Profile 5 to PQ, %@, %@",
                               rebuilt ? "rebuilt" : "built", width, height,
                               plan.curve.map { String(format: "tone map %g nit to %g nit", $0.sourcePeakNits,
-                                                      $0.targetPeakNits) } ?? "no tone map"),
+                                                      $0.targetPeakNits) } ?? "no tone map",
+                              built.isRoundTripOnly ? "one kernel" : "two passes"),
                        category: .swPlayback)
         return (built, input, status)
     }
