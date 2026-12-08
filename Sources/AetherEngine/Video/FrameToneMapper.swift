@@ -281,7 +281,7 @@ final class FrameToneMapper: @unchecked Sendable {
         guard sceneLinesLogged < Self.sceneLines else { return }
         sceneLinesLogged += 1
         EngineLog.emit(String(format: "[VideoProcessing] scene peak %g nit (L1 max %.4f PQ)%@",
-                              selection.scenePeakNits, l1MaxPQ ?? 0, selection.toneMaps ? "" : " , no tone map"),
+                              selection.scenePeakNits, l1MaxPQ ?? 0, selection.toneMaps ? "" : ", no tone map"),
                        category: .swPlayback)
     }
 
