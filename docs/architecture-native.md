@@ -62,6 +62,23 @@ This path handles the codecs AVPlayer's HLS-fMP4 pipeline reliably accepts:
 
 Interlaced H.264 goes to the software path, which can deinterlace it (#107). The exception is an AirPlay receiver that shows video: then it stays here, and field-coded frames are joined into one sample each (`H264FieldPairJoiner`, AE#1070). Atmos passthrough, the Dolby Vision (DV) HDMI handshake, and HDR10 / HDR10+ tone-mapping by the system all live on this path.
 
+### The transcode route
+
+With `LoadOptions.transcodesVideoForAirPlayReceiver` on and a video receiver on the wireless AirPlay route, this path also serves what it otherwise refuses: everything the routing sends to the software host for its codec or its interlace, and AV1 wherever it was routed. The software host draws into a local layer, so without this the receiver plays the sound of a picture it never gets.
+
+- **Where it sits.** `VideoTranscodeStage` stands between the Demuxer and the pump of `HLSSegmentProducer`, where `H264FieldPairJoiner` stands for field-coded H.264. Video packets go in as the source's codec and come out as the encoder's; everything downstream (the muxer, the cache, the playlists, the AirPlay hand-off) is the path's own.
+- **Decode.** `SoftwareVideoDecoder`, the decoder of the software host, with the host's `deinterlaceMode` and `deinterlaceFieldRate`: the GPU deinterlacer at field rate puts out one frame a field, the software one one a frame. Inverse telecine stays off on this route.
+- **Encode.** `VideoTranscoder`, one hardware `VTCompressionSession` for the session, shared by every producer so they all emit samples for one `init.mp4`. HEVC Main, Main10 for a 10-bit or HDR source with its colour tags and HDR10 static metadata, H.264 High as the rung below for SDR. No frame reordering, so `dts == pts`.
+- **Segments.** Any frame can be a keyframe, so the plan is the uniform 4 s grid and the stage forces a keyframe on the first frame that reaches each boundary. It decides that with a copy of the producer's own `VODSegmentCutter`, fed the timestamps the producer will see.
+- **Seeks.** A restart seeks to the keyframe before its target, decodes up to it, and encodes from the target on; the first frame out is a keyframe.
+- **Encoder.** Not in real time: the producer runs ahead of the playhead, and a real-time encoder may drop the frame forced as a segment's keyframe. Whether the hardware encoder takes the source is asked with the exact configuration the session will open, and only while a receiver holds the route.
+- **Encoder loss.** The system invalidates the compression session when the app goes to the background (measured on an iPhone 18 Pro Max, iOS 27.2.1) or loses its media services. `VideoTranscoder` builds a new one with the same configuration record and goes on from a keyframe. The invalidation arrives either as the submit's status or only in the frame's handler (macOS 27.2.1 takes every frame with noErr and fails each one there), and both trigger the rebuild.
+- **Bounds.** The stage is pulled by the pump, which parks at the forward window like any producer, so the encoder runs as far ahead of the playhead as a remux does and then idles. At most `VideoTranscoder.maxFramesInFlight` decoded frames wait on the encoder.
+- **What is absent.** The I-frame rendition and the scrub stills read the source's own keyframes, so a transcoded session has neither.
+- **Which codec.** Nothing reports what a receiver decodes. `AirPlayTranscodeDecision` offers HEVC, a watchdog remembers a receiver whose clock never ran on it, and the next decision offers that receiver H.264 (SDR only), then nothing. The watchdog is armed when a load or a rebuild settles on a receiver, paused or playing, and when a session that started on the device goes onto one by an item swap. It counts playback since the last seek or play, so a seek or a pause is never read as a refusal, and it gives no verdict on an item that failed on this side. A rebuild carries the codec on only while the route still applies; one the receiver has refused since goes to the software host instead. A first refusal lapses after ten minutes and a start on a codec takes its refusal away, so a receiver that was only slow is offered the codec again; a second refusal stays for the process.
+
+Not taken for a live or forward-only source, `preferredDecodePath = .software`, the dual-layer, stereo, upscale and picture-processing routes, a Dolby Vision source without a base layer, or a device without a hardware encoder for the format. Interlaced H.264 then keeps the AE#1070 route above.
+
 ```
 Source URL ──► Demuxer ──► [FelCurveLookahead] ──► HLSSegmentProducer ──► SegmentCache
                             (opt-in FEL fold)        (+ AudioBridge for          │
@@ -149,6 +166,8 @@ So the gate compares a packet on the plan's own axis (`PlanBoundaryAxis`, picked
   Audio is routed by boundary, not gated, so audio opens each segment instead. Every segment then begins mid-GOP, about one IRAP below its own first random-access point. AVPlayer does not notice while it decodes straight through the boundaries. The first time it has to start decoding at one, it fails with `CoreMediaErrorDomain -19602`. Where that happens depends on the encode, not on elapsed time (AE#561).
 
 `PlanBoundaryAxisTests` pins this with one HEVC stream muxed into both containers, where only the timestamps differ.
+
+**A folded index reached by playing on.** When damaged bytes take the keyframe at a boundary, the cutter keeps writing the segment before it up to the media after the hole, and the folded index never opens (#358). A request for it straight after its predecessor (`VideoSegmentProvider.foldReanchorContinuesRun`) does not rebuild it there. Re-aiming below the boundary would hand AVPlayer, in the middle of its run, media it had already queued. On an Apple TV the picture absorbed that, and the sound fell to dropouts, then silence. The engine instead seeks to the segment after the one the fold landed in, which starts on its own boundary. A host that does not take the skip (`onSkipPastDamage` unset, as in `aetherctl serve`) keeps the re-anchor. A seek onto a folded index starts a fresh run, so it keeps the re-anchor. See [Damaged stretches in a file](formats.md#damaged-stretches-in-a-file).
 
 ### AVC configuration changes
 
@@ -298,8 +317,11 @@ The reader's open window still drains after the pump parks, a few MB in the meas
 - Lazy native subtitle readers wait while a restart runs.
 - A native subtitle reader that fails mid-read (a transport error, not EOF) restarts under the same budget as the forward prefetcher (#231). Only a real EOF marks a whole-program store finished. When the budget runs out the store is marked failed and serves what it has, so a truncated file is never taken for a complete one.
 - The first producer of a resumed session anchors directly at the resume segment, instead of producing seg0 into an immediate teardown.
+- With nothing in the cache, a request at the producer's anchor or up to 2 segments past it waits for that producer (a cold start). A request below the anchor restarts at once, because a producer never writes below where it was anchored.
 
 **Holes in the cache.** Scrubbing leaves retained bands of segments with gaps between them, inside the cache's stored min/max index range. So an index inside that range is no proof the segment exists. A fetch inside the range waits (2 s) only when the active producer's forward march actually covers the requested index. Otherwise it restarts at once (#129).
+
+The march covers an index from the producer's base up to its write front plus `forwardWaitWindow` (8 segments). Before AE#1217 the window was counted from the base. A producer more than eight segments into its run then disowned the segment it was about to write whenever a retained band sat above it, and restarted itself every nine segments. Each restart was an 8 s `nativeScrub` the host saw as `isSeeking`, ending in a stalled seek. The transcode route met it on every seek back, because its producer is level with the player, but any route with a band above the march and a player that catches up with the front could.
 
 **A short forward jump waits only while the march is faster than a restart (#932, AE#1128).** A request 1 to 8 segments past the producer's front (`forwardWaitWindow`) can either wait for the running producer to get there or restart it at the target. `MarchRateTracker` measures how fast the producer seals segments, and the provider waits only while the march would arrive sooner than a restart costs (3 s until one has been measured in the session).
 
@@ -383,7 +405,10 @@ So a VOD serve still running at 2 s sends the response headers early: a `200` wi
 **If the item dies anyway.** `failedToPlayToEndTime` parks the item at rate 0 / `timeControlStatus == .paused`, with `item.status` often still `readyToPlay`. A recovery layer that respects pauses would read that as the viewer pausing and end the session for good. So:
 
 - The host counts end failures on the loopback path (`endFailureCount`).
-- A death counts once the item has shown its first frame (a non-zero `presentationSize`), not only after the first `.playing`. The window between the two is real: a host that waits for the display mode switch before calling `play()` can lose the HDMI link there, and before AE#1043 that death belonged to neither the startup watchdogs nor this escalation, so the session sat on a frozen frame forever. A death before the first frame stays with the startup watchdogs.
+- A death counts once the item has shown its first frame (a non-zero `presentationSize`), not only after the first `.playing`. The window between the two is real: a host that waits for the display mode switch before calling `play()` can lose the HDMI link there, and before AE#1043 that death belonged to neither the startup watchdogs nor this escalation, so the session sat on a frozen frame forever.
+- A death before the first frame does not count. Before AE#1151 it was only logged, so the session sat on a black screen and nothing reached the host. It now goes through the same deferred window: a player that starts playing clears it, one that reached a frame meanwhile counts here, and one still without a frame is decided as a startup failure (the media fallback, the software path, or `.error`), with the error the notification carried.
+- The `#35` readiness gate never holds such a death: its poll only sees `item.status == .failed`, and this death leaves the status at `readyToPlay`. While the gate runs, the decision waits for it, because the gate may still replace the item.
+- A repeat death of the same item joins the running window instead of restarting it, so a source that dies every few seconds is still decided.
 - The engine confirms the death through the same deferred window as the `.failed` KVO. It then reloads the item through the stage-2 chain (the engine's item-reload recovery) with the pause guard bypassed.
 - `ItemDeathReviveGate` caps this at 3 attempts per dead spot. Playback progress, or a user seek away, restores the budget.
 - The fresh item resumes only if the host's play intent says the viewer was playing. A paused title whose item dies (a tvOS screensaver taking the display is one way) is reloaded and stays paused.
@@ -403,6 +428,8 @@ Rule 2 is what keeps a resume. Before the first frame the rendered position is s
 When an item ends, native recovery first records the highest published clock value and how fresh it is, then awaits AVFoundation's off-main reading. A slow reading therefore cannot invalidate that proof of the end and replay an audio tail that already finished.
 
 Before applying the result, the host checks both the session generation and the seek generation. If a replacement or seek happened in between, that one owns the transport, and the old end notification is suppressed.
+
+Both end checks, the premature end and the tail park, judge AVPlayer's position on the display axis, which `duration` is on (AE#1177). A session that started mid-title can open on a keyframe above its start while AVPlayer still places that segment at its advertised time. AVPlayer's own clock then runs behind the display axis for the rest of the session, and a real end read raw looks early. The engine hands the host the fold the published clock takes (`nativeEndJudgeSeconds`). The recovery's re-seek stays on AVPlayer's axis. Measurement in [measurements.md](measurements.md#a-resumed-title-at-its-end-ae1177).
 
 ### Item diagnostics
 
@@ -624,12 +651,19 @@ The `Native/RemoteHLS*` types cover what is left for the engine: media selection
 
 ### HLS ingest into the loopback
 
-Some HLS sources AVPlayer cannot play directly, so the engine reads them itself and feeds the ordinary loopback pipeline. Both readers in `IO/HLSIngest/` are `IOReader`s (the byte-source protocol the demuxer reads from). They expose the playlist's MPEG-TS segments as one byte stream for the demuxer (`formatHint: "mpegts"`).
+Some HLS sources AVPlayer cannot play directly, so the engine reads them itself and feeds the ordinary loopback pipeline. Both readers in `IO/HLSIngest/` are `IOReader`s (the byte-source protocol the demuxer reads from). They expose the playlist's segments as one byte stream for the demuxer: MPEG-TS (`formatHint: "mpegts"`), or for a live `EXT-X-MAP` playlist the init section and its fMP4 segments, which the live reader reports as `"mp4"` and `Demuxer` opens as such whatever the hint.
 
 | Reader | What it does | When the engine routes onto it |
 | --- | --- | --- |
-| `HLSLiveIngestReader` | Picks the highest-bandwidth variant, polls the media playlist, prefetches segments and commits them in playlist order. A demuxed audio rendition gets a companion reader. AES-128 clear-key segments are decrypted on the way (`HLSSegmentDecryptor`); fMP4 segments (`EXT-X-MAP`) end the session with an `HLSIngestError`. | A known HLS playlist URL on the live path with `nativeRemoteHLS` off (AE#678). A bypass that built no video track for a master that advertises one, typically HEVC in MPEG-TS (#168); the verdict is remembered per master (#199), and `HLSCarriageProbe` can settle it early from the playlist and the first segment's PMT (AE#293), decrypting the head of an AES-128 segment first (AE#1089). |
+| `HLSLiveIngestReader` | Picks the highest-bandwidth variant, polls the media playlist, prefetches up to 4 segments in flight and commits them in playlist order over one ephemeral `URLSession` per tune (64 connections per host, private in-memory cookie store), shared by its companion audio reader and live reopen. A demuxed audio rendition gets a companion reader (started eagerly on uncapped or multi-slot origins). AES-128 clear-key segments are decrypted on the way (`HLSSegmentDecryptor`), with a tune-scoped key cache, speculative cold key overlap on uncapped origins, and serialized fetches on capped origins; fMP4 segments (`EXT-X-MAP`) go out behind their init section, each read ending at a segment end so the `mp4` demuxer's index stays bounded; a changed init ends the stream for the live reopen ([formats.md](formats.md#fmp4-segments-ext-x-map)). | A known HLS playlist URL on the live path with `nativeRemoteHLS` off (AE#678). A bypass that built no video track for a master that advertises one, typically HEVC in MPEG-TS (#168); the verdict is remembered per master (#199), and `HLSCarriageProbe` can settle it early from the playlist and the first segment's PMT (AE#293), decrypting the head of an AES-128 segment first (AE#1089). |
 | `HLSVODIngestReader` | One finite playlist. A seek restarts at the segment before the target, on an elapsed-time axis, and the demuxer's packet gate drops frames before the exact target. With `heldSourceConnection`, every request goes over one persistent HTTP/1.1 connection per origin (`PersistentHTTP1Transport`, AE#732). | A finite HEVC-in-MPEG-TS VOD, at load (AE#268). Any finite MPEG-TS playlist with `preferredDecodePath = .software`, which then decodes on the software host (AE#990). |
+
+Closing a companion reader cancels only its own AES-128 key waiters. The shared request stays
+alive for the main reader and releases its origin slot on cancellation of the last waiter.
+
+A waiter joins a shared key request in two steps: it reserves a place, then starts waiting. A
+companion that closes between the two steps stays cancelled, even when the request finishes before
+the waiter would have started (PR #1178).
 
 ### MPEG-DASH
 
@@ -661,6 +695,7 @@ Subtitles move through three stages: a tap harvests their packets, a store keeps
 - **Harvest.** EVERY embedded subtitle stream (text and bitmap) stays in the session demuxer's keep-set (the streams it does not discard). A tap on the host's existing source read harvests them. Each packet is observed and then dropped, never muxed.
 - **Store.** Harvested packets are kept compressed in a per-session `SubtitlePacketStore` (300 s trailing window, byte-capped per stream).
 - **Drain.** A drainer paced by the playhead decodes the selected stream near the playhead into the overlay.
+- **Drain pace.** The drainer runs every 0.5 s and decodes at most 256 packets per run (`subtitleDrainMaxPacketsPerTick`), always to the end of a timestamp, so the main actor never holds a whole dense window at once. A run the cap cut short starts the next one at once while its cursor is less than 10 s ahead of the playhead (`subtitleDrainCatchUpHorizonSeconds`, AE#1174). Without that, the cap was a ceiling of about 512 packets a second, and a typeset ASS passage at 60 events a frame needs about 1,440, so a host drawing ASS itself got the lines after their end time.
 - **PGS in MPEG-TS (Blu-ray).** PGS is the Blu-ray bitmap subtitle format; one subtitle image is a display set. In MPEG-TS a display set arrives split across several PES packets (PCS|WDS|PDS|ODS|END, some without a PTS of their own). The store reassembles those chunks into one self-contained entry at the PCS presentation PTS before keeping it, so the drainer always decodes complete display sets. Matroska already carries one complete set per packet and is stored as-is.
 - **Instant selection.** Enabling any embedded track is instant: the selection backfills synchronously from the store, with no positioning seek and no recovery machinery, even on remote disc images.
 - **Seeks and restarts.** The tap re-attaches with the producer across seeks and restarts.
@@ -927,11 +962,11 @@ The engine publishes the system Now-Playing card and answers the remote commands
 
 ## Source connections
 
-`AVIOReader` (`Demuxer/`) reads the engine's HTTP sources. Four mechanisms change how it treats an origin (the server a source comes from). The host contracts are in api.md.
+`AVIOReader` (`Demuxer/`) reads the engine's HTTP sources. Five mechanisms change how it treats an origin (the server a source comes from). The host contracts are in api.md.
 
 - **One request budget per origin.** `OriginRequestBudget` counts requests, not TCP connections, across every path a reader fetches on: the pump's ranges, detour blocks (out-of-order reads, for example an index at the end of the file), size probes and the side readers.
 
-  A limit comes from the host (`maxConcurrentSourceRequests`) or is learned when the origin answers 429, 503 or 509 (#377). Speculative paths (prewarm, the still ladder) take a slot only when one is free right now.
+  A limit comes from the host (`maxConcurrentSourceRequests`) or is learned when the origin answers 429, 503 or 509 (#377). Speculative paths (prewarm, the still ladder) take a slot only when one is free right now. Parked slot and pacer waits wake at once when a caller cancels or closes a reader (`AbortSignal`), and multi-slot caps partition across active live HLS video and companion audio pipelines on a shared origin.
 - **Held source connection** ([`heldSourceConnection`](api.md#heldsourceconnection), AE#377). The default reader ends its connection once its read-ahead window is full, and sends a new request every 8 to 16 MB the player consumes.
 
   Some origins punish repeated requests. Against those, `HeldSourceConnection` asks once and pulls over a `URLSessionStreamTask`, with the engine's own HTTP/1.1 framing. On the HLS VOD ingest the same option uses one persistent HTTP/1.1 connection per origin (see [HLS ingest](#hls-ingest-into-the-loopback)).
@@ -941,6 +976,7 @@ The engine publishes the system Now-Playing card and answers the remote commands
 - **Prewarm** ([Warming a source](api.md#warming-a-source-before-it-is-loaded), #551). Prewarm fetches a source's first bytes before the host loads it, so the start is faster. `AetherEngine.prewarm(url:httpHeaders:byteBudget:)` is static and needs no engine.
 
   `SourcePrewarmFetcher` issues one ranged GET from byte zero, plus a tail request only where `SourcePrewarmPlan` says the open will look there. `SourcePrewarmStore` keeps the bytes in memory, keyed by URL and headers, and the next `load()` of that URL takes them.
+- **Detour block budget** ([`detourBlockBudgetSeconds`](api.md#detourblockbudgetseconds)). A detour block waits at most 4 s before the reader gives up on it and reconnects at that offset (#93). A host whose origin serves only the blocks it already holds at once can lower that wait for one load. `DemuxerOpenProfile` carries it to the playback reader and every reopen.
 
 These apply to the software host too: it reads through the same `AVIOReader`.
 
@@ -951,7 +987,7 @@ These apply to the software host too: it reads through the same `AVIOReader`.
 - The bypass always mounts the AE#495 relay for such a load (`prepareRemoteHLSStandIn`), and `HLSOriginRelay` passes every media playlist it serves through `RemoteHLSTimelineGap.prefixed`. Masters stay as they are.
 - The prefix is `#EXT-X-GAP` entries of at most the target duration (a fractional one is floored) that add up to the origin to the millisecond, placed after the playlist's header tags and `EXT-X-MAP`. It adds no discontinuity and keeps `MEDIA-SEQUENCE`, so each refresh of a growing `EVENT` playlist gets the same prefix, including the first one that lists no segment yet. A forward `EXT-X-START` moves by the origin, and `EXT-X-VERSION` is raised to 8, the version that defines `EXT-X-GAP`.
 - The #316 whole-program subtitle rendition is one entry of `origin + program`, since its cues are item time already.
-- A seek below the origin never reaches AVPlayer (`timelineGapTarget`); one within 0.05 s of it lands on it (`timelineSeekLanding`), and a growing stream (duration 0) is not clamped to 0. `TimelineGapObserver` watches `timeJumpedNotification` for jumps the engine did not make and reports a scrub once, 0.3 s after its last jump. Both publish `timelineGapSeek`, and neither snaps back.
+- A seek below the origin never reaches AVPlayer (`timelineGapTarget`), and during `.loading` it is refused before the #178 stash, since the origin is a load option and needs no settled session; one within 0.05 s of it lands on it (`timelineSeekLanding`), and a growing stream (duration 0) is not clamped to 0. `TimelineGapObserver` watches `timeJumpedNotification` for jumps the engine did not make and reports a scrub once, 0.3 s after its last jump. Both publish `timelineGapSeek`, and neither snaps back.
 - A playlist AVPlayer opened while it still grew keeps no duration for the item's life, even after `EXT-X-ENDLIST` (measured on macOS 27). Only `seekableTimeRanges` grows. So `duration` reads `origin + stream` only for a load that found the playlist finished.
 - `HLSOriginRelay.stop()` sets a flag under the lock its fetches create tasks under, so a request still in flight when the relay stops fails with a 502 instead of creating a task on the invalidated session, which raises an uncaught exception.
 
@@ -969,7 +1005,7 @@ Disk retention is shared the same way, through `RetentionClaims`. Host contract:
 
 **Display criteria and the play gate.** On tvOS `DisplayCriteriaController` writes `AVDisplayManager.preferredDisplayCriteria` (dynamic range and frame rate) before the item loads, so the panel's mode switch runs in parallel with the start. Elsewhere it is a stub. `DisplayCriteriaOwner` says who writes for a load: the engine (the default), AVKit, or the host.
 
-After the session is built, a play gate (`waitForSwitch`) holds the start until a switch settles, on the native and the software path alike. `isAwaitingDisplaySwitch` is raised around that gate (AE#1000). `playbackPhase` reads `.loading` throughout, so this flag is how a host tells a panel wait from a source wait. Details: [api.md, Display criteria](api.md#display-criteria).
+After the session is built, a play gate (`waitForSwitch`) holds the start until a switch settles, on the native and the software path alike. When the engine wrote the criteria itself, elapsed load time since that write is credited against Stage 1's brief (200 ms) start grace while still running an immediate entry poll. `isAwaitingDisplaySwitch` is raised around that gate (AE#1000). `playbackPhase` reads `.loading` throughout, so this flag is how a host tells a panel wait from a source wait. Details: [api.md, Display criteria](api.md#display-criteria).
 
 Once a switch is known to have started, the gate ends on tvOS's mode-switch end notification, a rise in EDR headroom, or the system's in-progress flag clearing, whichever comes first, and otherwise at a cap. Before a start is seen, the flag alone does not end the wait, because it is unreliable right after a write.
 

@@ -27,6 +27,7 @@ extension AetherEngine {
             forName: UIApplication.didEnterBackgroundNotification,
             object: nil, queue: .main
         ) { [weak self] _ in
+            DeinterlaceFilter.appInBackground = true
             Task { @MainActor in
                 guard let self = self else { return }
                 self.noteDidEnterBackground()
@@ -52,9 +53,25 @@ extension AetherEngine {
                 if returnedFromBackground { Self.clearPanelRefusalOnForegroundReturn() }
                 self.backgroundActionOwed = false
                 self.noteVideoPresentationToHost()
+                // tvOS has no willEnterForeground observer here; this clears it there (AE#1217).
+                DeinterlaceFilter.appInBackground = false
             }
         }
         retainLifecycleObserver(fgObserver)
+
+        #if os(iOS)
+        // AE#1217: iOS reclaims the sockets of an app it suspends. The loopback server's listener then
+        // dies without a stop, and AVPlayer or an AirPlay receiver would be pointed at a dead port the
+        // moment the app is back. willEnterForeground comes before the external-playback edge.
+        let resumeObserver = nc.addObserver(
+            forName: UIApplication.willEnterForegroundNotification,
+            object: nil, queue: .main
+        ) { [weak self] _ in
+            DeinterlaceFilter.appInBackground = false
+            Task { @MainActor in self?.restoreServerAfterSuspension() }
+        }
+        retainLifecycleObserver(resumeObserver)
+        #endif
 
         // AE#597: mediaserverd can reset or be lost underneath a running process, and the platform
         // contract is that every audio and video object the process holds is invalid afterwards and
@@ -468,6 +485,7 @@ extension AetherEngine {
             category: .engine)
         let teardownStart = DispatchTime.now()
         stopInternal(resetDisplayCriteria: false, keepNativeHost: true, keepCustomReader: true)
+        closeLiveIngestForBackground()
         releaseSubtitleProxyForBackground()
         // Session torn down; host will reload + repause on foreground return.
         state = .paused
@@ -478,6 +496,13 @@ extension AetherEngine {
             + "\(String(format: "%.0f", teardownMs))ms; the audio session and the native host "
             + "shell stay",
             category: .engine)
+    }
+
+    /// Closes forward-only live ingest readers on background teardown while keeping `customReader`
+    /// attached so `isCustomSource`, `loadedURL`, and `customSourceIsSeekable` stay preserved (AE#526).
+    private func closeLiveIngestForBackground() {
+        (customReader as? LiveIngestSourceInfo)?.companionAudioReader?.close()
+        (customReader as? HLSLiveIngestReader)?.invalidateTransport()
     }
 
     /// AE#597: `stopInternal` does not touch the proxy, so without this its loopback socket rides
@@ -598,6 +623,7 @@ extension AetherEngine {
             EngineLog.emit("[AetherEngine] background grace assertion expired early, synchronous teardown (#127)", category: .engine)
             captureBackgroundTeardownSelection()   // #357, as in teardownVideoForBackground
             stopInternal(resetDisplayCriteria: false, keepNativeHost: true, keepCustomReader: true)
+            closeLiveIngestForBackground()
             releaseSubtitleProxyForBackground()
             state = .paused
         }
@@ -619,4 +645,15 @@ extension AetherEngine {
     }
     #endif
     #endif
+
+    /// AE#1217: bind the native session's port again if the suspension took it, or rebuild the session
+    /// when the port is gone for good. A live listener costs one getsockname.
+    @MainActor
+    func restoreServerAfterSuspension() {
+        guard playbackBackend == .native, let session = nativeVideoSession, loadedURL != nil else { return }
+        guard !session.ensureServerListening() else { return }
+        EngineLog.emit("[AetherEngine] the session's server lost its port in the suspension; reloading",
+                       category: .engine)
+        Task { try? await reloadAtCurrentPosition() }
+    }
 }

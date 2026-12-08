@@ -445,6 +445,24 @@ public enum DolbyVisionHandling: String, Sendable, Equatable, CaseIterable {
     /// A Profile 5 or AV1 Profile 10.0 whose VUI says nothing carries IPT-PQ-c2 and has no base layer to
     /// present, so it keeps its Dolby Vision route and the engine says so in the log.
     case baseLayerOnly
+    /// `.baseLayerOnly` for a Profile 7 source, `.automatic` for every other profile (AE#1157). The
+    /// choice a host offers as "Profile 7: HDR10 base layer" next to the FEL fold and the plain 8.1
+    /// conversion, without taking Dolby Vision away from 8.1, 8.4, 10.x or Profile 5 titles.
+    ///
+    /// The profile is the one the session routes as: a Profile 5 record whose own RPU reads Profile 7
+    /// (AE#532) counts as Profile 7. The load resolves it once the source is open, so it costs no
+    /// second open and no mode switch, and the `[AetherEngine] dolbyVisionHandling=` log line says
+    /// which way it went.
+    case baseLayerOnlyForProfile7
+
+    /// The handling a source of Dolby Vision profile `dvProfile` gets: `.automatic` or `.baseLayerOnly`,
+    /// never `.baseLayerOnlyForProfile7`. Every route decision reads this, not the option itself.
+    public func resolved(forDolbyVisionProfile dvProfile: Int?) -> DolbyVisionHandling {
+        switch self {
+        case .automatic, .baseLayerOnly: return self
+        case .baseLayerOnlyForProfile7: return dvProfile == 7 ? .baseLayerOnly : .automatic
+        }
+    }
 }
 
 /// What an untagged video stream is shown as. See `LoadOptions.untaggedVideoColor` (AE#1103).
@@ -455,6 +473,40 @@ public enum UntaggedVideoColor: Sendable, Equatable {
     case hdr10
     /// HLG, which is BT.2020 primaries, HLG transfer (ARIB STD-B67) and the BT.2020 non-constant-luminance matrix.
     case hlg
+}
+
+/// Clear-key CENC keys for an MP4 or fragmented MP4 source (ISO/IEC 23001-7). See
+/// `LoadOptions.decryption` (AE#1180).
+///
+/// Every key and key ID is 16 bytes. The initializer returns nil for any other length, and when no key
+/// is given at all. A key is a secret: `description`, `debugDescription` and the mirror say how many
+/// keys there are and never their bytes.
+public struct ClearKeyDecryption: Sendable, Equatable, CustomStringConvertible,
+                                  CustomDebugStringConvertible, CustomReflectable {
+    /// The key for every sample whose key ID is not in `keysByKeyID`.
+    public let defaultKey: Data?
+    /// Keys by the key ID the track's `tenc` box (or a sample's encryption info) names.
+    public let keysByKeyID: [Data: Data]
+
+    public init?(defaultKey: Data? = nil, keysByKeyID: [Data: Data] = [:]) {
+        guard defaultKey != nil || !keysByKeyID.isEmpty,
+              defaultKey.map({ $0.count == Self.byteCount }) ?? true,
+              keysByKeyID.allSatisfy({ $0.key.count == Self.byteCount && $0.value.count == Self.byteCount })
+        else { return nil }
+        self.defaultKey = defaultKey
+        self.keysByKeyID = keysByKeyID
+    }
+
+    /// The length of a CENC key and of a key ID.
+    static let byteCount = 16
+
+    public var description: String {
+        "ClearKeyDecryption(defaultKey: \(defaultKey == nil ? "none" : "set"), keyIDs: \(keysByKeyID.count))"
+    }
+
+    public var debugDescription: String { description }
+
+    public var customMirror: Mirror { Mirror(self, children: [], displayStyle: .struct) }
 }
 
 public struct LoadOptions: Sendable, Equatable {
@@ -472,6 +524,12 @@ public struct LoadOptions: Sendable, Equatable {
     public var displayCriteriaOwner: DisplayCriteriaOwner = .engine
     /// Extra HTTP headers for HEAD probe, Range chunks, side-demuxer fetches. On the loopback paths they are NOT forwarded to AVPlayer (it hits the local server); on `nativeRemoteHLS` they ride into the AVURLAsset so header-enforcing origins (IPTV Referer / User-Agent / Authorization) work (#119). Forwarded to `selectSidecarSubtitle` by default; pass explicit headers to override (#32). Default empty.
     public var httpHeaders: [String: String]
+    /// Clear-key CENC keys for an encrypted MP4 or fragmented MP4 source (AE#1180). The demuxer
+    /// decrypts every sample before either route sees it, so the native and the software path both get
+    /// clear media. Without keys, a source whose audio or video is encrypted fails the load with
+    /// `AetherEngineError.encryptedWithoutKey` instead of decoding ciphertext. Names the session.
+    /// Default nil.
+    public var decryption: ClearKeyDecryption? = nil
 
     /// Opt-in decoded-frame diagnostics for SDR native loopback playback. Default off.
     /// Samples an additional AVPlayerItemVideoOutput; reports output gaps, not physical display
@@ -548,6 +606,10 @@ public struct LoadOptions: Sendable, Equatable {
     /// `forceDolbyVisionOnNonDVDisplay`, which asks for the opposite. The software path decodes the base
     /// layer alone in any case, so there it only lifts the Profile 5 refusal (#176) for a record the VUI
     /// contradicts.
+    ///
+    /// `.baseLayerOnlyForProfile7` (AE#1157) is `.baseLayerOnly` for a Profile 7 source and `.automatic`
+    /// for every other one, decided once the source is open. It is the per-library form of the same
+    /// choice: "play my UHD Blu-ray rips as HDR10" without losing Dolby Vision on streaming-style 8.1.
     public var dolbyVisionHandling: DolbyVisionHandling
 
     /// What to show a video stream as when it carries no colour description at all (AE#1103). Some
@@ -848,6 +910,16 @@ public struct LoadOptions: Sendable, Equatable {
     /// live, sequential-only sources and disposable frame probes retain their own policies.
     public var sourceOpenPolicy: SourceOpenPolicy = .init()
 
+    /// The longest one detour block fetch waits before the reader reconnects at its offset, for this load's
+    /// readers only. nil keeps the engine's 4 s. It only shortens the wait; values below 0.05 s read as 0.05 s.
+    /// For an origin that serves the blocks it already holds at once and anything else behind its one
+    /// upstream connection (a local proxy). On a normal remote origin a cap under the time a 4 MB block
+    /// takes (about 1 s) sends every block to the reconnect. The tail prefetch keeps 4 s.
+    /// A non-finite value is stored as nil, since NaN would make two equal option sets compare unequal.
+    public var detourBlockBudgetSeconds: TimeInterval? = nil {
+        didSet { if let v = detourBlockBudgetSeconds, !v.isFinite { detourBlockBudgetSeconds = nil } }
+    }
+
     /// Extra wait after an eligible finalized window for `.fastZap` loopback live joins, in the hope of
     /// a deeper first window. Nil (default), zero, invalid or negative values serve as soon as the
     /// minimum media exists. A positive value waits up to that long and ends early once the next
@@ -922,6 +994,24 @@ public struct LoadOptions: Sendable, Equatable {
     /// arms, the guards keeping the lever out of the starved case as designed. Set `false` to keep
     /// AVPlayer's own policy for the join.
     public var liveJoinStartsImmediately: Bool = true
+
+    /// Seconds of buffer at which the engine itself ends a mid-stream rebuffer of a live session on the
+    /// AVPlayer paths (the native loopback and `nativeRemoteHLS`). Default nil: AVPlayer decides (AE#1168).
+    ///
+    /// Without it AVPlayer resumes on its own estimate of the delivery rate, which no API exposes, so
+    /// `rebufferProgress` carries no target there. Set, the engine calls `playImmediately(atRate:)` once
+    /// this much media stands contiguously ahead of the playhead, and publishes the value as
+    /// `rebufferProgress.targetSeconds`. A progress bar then never fills without playback resuming.
+    /// AVPlayer can still resume earlier by itself; the bar then ends short of full.
+    ///
+    /// The trade is the one `liveJoinStartsImmediately` makes for the join: a resume on a thinner
+    /// cushion stalls again sooner on a link that is still slow. About 2 s matches the software path,
+    /// which resumes at a 2 s audio lead. AVPlayer never buffers past its forward buffer (4 s on the
+    /// loopback), so a target closer than 1 s to that is lowered to 1 s under it, and a target above the
+    /// live cushion is never reached at all. Only after the session's first roll, never for
+    /// the join, a seek or a pause. Ignored for VOD, and on the software path, whose resume rule is its
+    /// own (`liveEdgeCushionSeconds` sets its cushion). Non-finite or non-positive values read as nil.
+    public var liveRebufferResumeSeconds: Double? = nil
 
     /// Join a live HLS ingest at the oldest segment its playlist lists instead of near the live edge.
     /// Default `false` (AE#1090).
@@ -1167,6 +1257,18 @@ public struct LoadOptions: Sendable, Equatable {
     /// Default false.
     public var readsContainerAttachmentsAtOpen: Bool = false
 
+    /// Start the deferred read of a Matroska source's attached files as soon as the first frame is up.
+    /// By default the second reader also waits until playback holds 15 s ahead
+    /// (`deferredAttachmentBufferSeconds`), and gives up waiting after 10 s. That keeps the read's bytes
+    /// away from the thinnest part of the startup. On a fast link the buffer gets there within a second
+    /// or so, but on a link near the stream's bitrate the fonts arrive up to 10 s after the first frame,
+    /// and every sign in those seconds is drawn in a fallback font and then redrawn. With this on, the
+    /// read starts right after the first frame and shares the link with the start of playback. The
+    /// first frame is not delayed, because the session's own open still passes over the attachments.
+    /// No effect where the engine reads at open (`readsContainerAttachmentsAtOpen` and the cases listed
+    /// there) or not at all (`skipsContainerAttachments`). Default false.
+    public var readsContainerAttachmentsAtFirstFrame: Bool = false
+
     /// Ordered audio-language preference (ISO 639-1 / 639-2 codes or English names, e.g. `["en", "de"]`). When non-empty and no explicit `audioSourceStreamIndex` is passed to `load`, the engine resolves the first-frame audio track from its single internal probe: the first track whose language matches an entry (preferences scanned in order, case-insensitive, ISO 639-1/2 B+T and English-name synonyms), falling back to the container default when none match. This lets a host honor a saved language preference on the first frame from one open, instead of probing separately or reloading via `selectAudioTrack` after load (#72). An explicit `audioSourceStreamIndex` still wins. Default empty.
     public var preferredAudioLanguages: [String]
 
@@ -1238,7 +1340,7 @@ public struct LoadOptions: Sendable, Equatable {
     ///
     /// One stopped session is kept per process, as long as the process lives, in the same disk budget
     /// it had while playing. It is reused only when the next `load()` names the exact same URL with
-    /// options that are equal apart from `sourceDiagnosticsContext` and `progressiveSegmentDelivery`, the engine derives the same
+    /// options that are equal apart from `sourceDiagnosticsContext`, `progressiveSegmentDelivery` and `autoplay`, the engine derives the same
     /// output (display, audio stream, Dolby Vision handling) and the source yields the same segment
     /// plan. Any other load deletes it, so does the end of the process, and so does a crash or kill
     /// after the next session's stale sweep (one hour). `AetherEngine.discardRetainedSessionCache()`
@@ -1251,12 +1353,16 @@ public struct LoadOptions: Sendable, Equatable {
     public var retainsSessionCacheAfterStop: Bool = false
 
     /// The options a parked session is matched on: everything but the diagnostics label, which every
-    /// load carries a fresh one of, and the fragment cadence (`progressiveSegmentDelivery`), which
-    /// changes how a segment reaches AVPlayer but not which bytes it holds.
+    /// load carries a fresh one of, the fragment cadence (`progressiveSegmentDelivery`), which
+    /// changes how a segment reaches AVPlayer but not which bytes it holds, and `autoplay`, which only
+    /// says whether the mount ends playing or paused. A host that restores paused after the
+    /// background and resumes with a playing start would otherwise never reuse its own segments
+    /// (AE#1143 retest).
     var normalizedForSessionParking: LoadOptions {
         var copy = self
         copy.sourceDiagnosticsContext = nil
         copy.progressiveSegmentDelivery = true
+        copy.autoplay = true
         return copy
     }
 
@@ -1332,6 +1438,11 @@ public struct LoadOptions: Sendable, Equatable {
     /// `InverseTelecineMode`.
     public var inverseTelecine: InverseTelecineMode = .auto
 
+    /// H.264 and HEVC that play on the software path decode through libavcodec's VideoToolbox hwaccel
+    /// instead of on the CPU. libavcodec keeps parsing the stream, so A53 captions, timestamps and the
+    /// deinterlacer work as before; a stream VideoToolbox refuses is decoded in software. Default false.
+    public var softwarePathHardwareDecode: Bool = false
+
     /// AE#461: which decode path this session runs on when the host needs to overrule the engine's
     /// own routing. `.automatic` (default) leaves the routing alone. `.software` serves the source
     /// through `SoftwarePlaybackHost` (libavcodec / dav1d) whatever the routing concluded, scoped to
@@ -1361,6 +1472,31 @@ public struct LoadOptions: Sendable, Equatable {
     /// On an `audioOnly` session `.software` sends a codec AVPlayer could play to the FFmpeg host
     /// (`AudioPlaybackHost`) instead of `AudioAVPlayerHost`.
     public var preferredDecodePath: DecodePath = .automatic
+
+    /// iOS: let a source an AirPlay video receiver cannot be handed as it is reach the receiver as a
+    /// transcode. Default `false`.
+    ///
+    /// The software host draws on this device, so a wireless receiver gets its sound alone
+    /// (`airPlayPictureStaysLocal`). With this on, while a wireless AirPlay output holds the route and
+    /// the host reports that it shows video (`setAirPlayReceiverShowsVideo(_:)`), such a source loads
+    /// on the native route instead: its video is decoded here, encoded by the hardware encoder (HEVC,
+    /// Main10 for a 10-bit or HDR source, H.264 for an SDR source the receiver refused as HEVC) and
+    /// served to AVPlayer like any native session, so the receiver shows it. That covers what the
+    /// routing sends to the software host for its codec (VP9, AV1 without a hardware decoder, MPEG-2,
+    /// VC-1, MPEG-4 Part 2 and the rest), interlaced H.264, which is deinterlaced here instead of
+    /// handed over combed (it replaces the AE#1070 route for a load with this on), and AV1 this device
+    /// decodes in hardware, because an Apple TV does not (AE#1144) and nothing reports what another
+    /// receiver decodes. Audio, subtitles, seeks and track switches are the native route's.
+    ///
+    /// Not taken for a live source, a forward-only source, a `preferredDecodePath = .software` load,
+    /// the dual-layer, upscale and picture-processing routes, a Dolby Vision source without a base
+    /// layer, or a device without a hardware encoder for the format; those keep today's behaviour and
+    /// the log names the reason. `videoTranscode` says when the route is in use.
+    ///
+    /// The session follows the receiver the way AE#1070's does: a URL source reloads at its position
+    /// when a video receiver takes or leaves the route, a custom source raises `airPlayRouteAwaitsLoad`
+    /// for the host to load it again. A tuning field: `reloadAtCurrentPosition(applying:)` carries it.
+    public var transcodesVideoForAirPlayReceiver: Bool = false
 
     /// Whether a native session AVPlayer refuses on its merits may be rebuilt on the software path
     /// (AE#561). Default `true`.
@@ -1406,6 +1542,7 @@ public struct LoadOptions: Sendable, Equatable {
         suppressDisplayCriteria: Bool = false,
         displayCriteriaOwner: DisplayCriteriaOwner = .engine,
         httpHeaders: [String: String] = [:],
+        decryption: ClearKeyDecryption? = nil,
         keepDvh1TagWithoutDV: Bool = false,
         forceDolbyVisionOnNonDVDisplay: Bool = false,
         preferHDR10PlusOverForcedDolbyVision: Bool = false,
@@ -1432,10 +1569,12 @@ public struct LoadOptions: Sendable, Equatable {
         liveBlockingReload: Bool? = nil,
         liveJoinProfile: LiveJoinProfile = .fastZap,
         sourceOpenPolicy: SourceOpenPolicy = .init(),
+        detourBlockBudgetSeconds: TimeInterval? = nil,
         liveStartupGraceSeconds: Double? = nil,
         liveStartupSingleSegmentMinimumSeconds: Double? = nil,
         liveEdgeCushionSeconds: Double? = nil,
         liveJoinStartsImmediately: Bool = true,
+        liveRebufferResumeSeconds: Double? = nil,
         liveJoinsAtPlaylistStart: Bool = false,
         clampsLiveResumeToWindow: Bool = true,
         nativeRemoteHLS: Bool = false,
@@ -1459,6 +1598,7 @@ public struct LoadOptions: Sendable, Equatable {
         maxAnalyzeDuration: Int64? = nil,
         skipsContainerAttachments: Bool = false,
         readsContainerAttachmentsAtOpen: Bool = false,
+        readsContainerAttachmentsAtFirstFrame: Bool = false,
         preferredAudioLanguages: [String] = [],
         preferredSubtitleLanguages: [String] = [],
         externalSubtitles: [ExternalSubtitleTrack] = [],
@@ -1479,6 +1619,7 @@ public struct LoadOptions: Sendable, Equatable {
         deinterlaceFieldRate: DeinterlaceFieldRate = .field,
         inverseTelecine: InverseTelecineMode = .auto,
         preferredDecodePath: DecodePath = .automatic,
+        transcodesVideoForAirPlayReceiver: Bool = false,
         escalatesToSoftwarePath: Bool = true,
         sharedOutputRole: SharedOutputRole = .primary,
         nativeVideoFrameDiagnostics: Bool = false,
@@ -1489,6 +1630,7 @@ public struct LoadOptions: Sendable, Equatable {
         self.suppressDisplayCriteria = suppressDisplayCriteria
         self.displayCriteriaOwner = displayCriteriaOwner
         self.httpHeaders = httpHeaders
+        self.decryption = decryption
         self.keepDvh1TagWithoutDV = keepDvh1TagWithoutDV
         self.forceDolbyVisionOnNonDVDisplay = forceDolbyVisionOnNonDVDisplay
         self.preferHDR10PlusOverForcedDolbyVision = preferHDR10PlusOverForcedDolbyVision
@@ -1515,10 +1657,12 @@ public struct LoadOptions: Sendable, Equatable {
         self.liveBlockingReload = liveBlockingReload
         self.liveJoinProfile = liveJoinProfile
         self.sourceOpenPolicy = sourceOpenPolicy
+        self.detourBlockBudgetSeconds = detourBlockBudgetSeconds.flatMap { $0.isFinite ? $0 : nil }
         self.liveStartupGraceSeconds = liveStartupGraceSeconds
         self.liveStartupSingleSegmentMinimumSeconds = liveStartupSingleSegmentMinimumSeconds
         self.liveEdgeCushionSeconds = liveEdgeCushionSeconds
         self.liveJoinStartsImmediately = liveJoinStartsImmediately
+        self.liveRebufferResumeSeconds = liveRebufferResumeSeconds
         self.liveJoinsAtPlaylistStart = liveJoinsAtPlaylistStart
         self.clampsLiveResumeToWindow = clampsLiveResumeToWindow
         self.nativeRemoteHLS = nativeRemoteHLS
@@ -1542,6 +1686,7 @@ public struct LoadOptions: Sendable, Equatable {
         self.maxAnalyzeDuration = maxAnalyzeDuration
         self.skipsContainerAttachments = skipsContainerAttachments
         self.readsContainerAttachmentsAtOpen = readsContainerAttachmentsAtOpen
+        self.readsContainerAttachmentsAtFirstFrame = readsContainerAttachmentsAtFirstFrame
         self.preferredAudioLanguages = preferredAudioLanguages
         self.preferredSubtitleLanguages = preferredSubtitleLanguages
         self.externalSubtitles = externalSubtitles
@@ -1563,6 +1708,7 @@ public struct LoadOptions: Sendable, Equatable {
         self.deinterlaceFieldRate = deinterlaceFieldRate
         self.inverseTelecine = inverseTelecine
         self.preferredDecodePath = preferredDecodePath
+        self.transcodesVideoForAirPlayReceiver = transcodesVideoForAirPlayReceiver
         self.escalatesToSoftwarePath = escalatesToSoftwarePath
         self.sharedOutputRole = sharedOutputRole
         self.nativeVideoFrameRecovery = nativeVideoFrameRecovery
@@ -1587,6 +1733,43 @@ public enum DolbyVisionConversion: Sendable, Equatable {
     /// discarded: a MEL carries next to nothing, and a FEL played on this route loses its refinement (a FEL
     /// on the software dual-layer route keeps it).
     case profile7ToProfile81
+}
+
+/// What the Profile 7 FEL curve fold does in the current session (`AetherEngine.dolbyVisionFoldState`, AE#1158).
+///
+/// Only `.active` changes the picture. Every other case serves the Profile 8.1 conversion with the stream's own
+/// mapping, which is what a FEL looks like without the fold.
+public enum DolbyVisionFoldState: Sendable, Equatable {
+    /// The engine was built without the `DolbyVisionFelCurves` trait.
+    case notBuilt
+    /// The enhancement layer is not a FEL (a MEL, or no RPU), so there is nothing to fold.
+    case notApplicable
+    /// The fold was not armed for this session. Decided before the source is read, so a MEL reads this too.
+    case off(OffReason)
+    /// A FEL's enhancement layer is folded into the luma curve of every scene.
+    case active
+    /// Armed, but standing aside until the next keyframe after the reason clears.
+    case paused(PauseReason)
+    /// The fold could not run (its base-layer decoder did not open, or no video stream to sample), so every
+    /// scene keeps the stream's mapping.
+    case failed
+
+    public enum OffReason: Sendable, Equatable {
+        /// `LoadOptions.foldsDolbyVisionFEL` is false.
+        case loadOption
+        /// A live source has no GOP to hold back.
+        case liveSource
+        /// The enhancement-route tap needs the enhancement layer intact.
+        case enhancementRouteTap
+        /// The session merges audio from a second source, a path the fold does not run on.
+        case separateAudioSource
+    }
+
+    public enum PauseReason: Sendable, Equatable {
+        /// The panel presents HDR without Dolby Vision, so the RPU, and with it the fold, never reaches the
+        /// picture (tvOS).
+        case displayWithoutDolbyVision
+    }
 }
 
 /// One-shot container + stream metadata from `AetherEngine.probe(url:options:)`. No HLS server, no decoders.
@@ -1624,6 +1807,13 @@ public struct SourceProbe: Sendable {
     /// (AE#1032). Empty for a source that is no disc. The same list a loaded session publishes as
     /// `discTitles`, so an id from here is valid for `load(..., discTitleID:)`.
     public let discTitles: [TitleInfo]
+    /// The disc title this probe opened, whose stream the tracks and `durationSeconds` describe: the
+    /// `discTitleID` passed to `probe`, or the main title (0) without one or for an id the disc does not
+    /// have (AE#1172). Nil for a source that is no disc.
+    public let selectedDiscTitleID: Int?
+    /// The chapters of `selectedDiscTitleID`, title-relative like a loaded session's `discChapters`.
+    /// Empty for a source that is no disc and for a title without chapter marks (AE#1172).
+    public let discChapters: [ChapterInfo]
     /// AE#658: pixel format, bit depth, colour description and profile of the video stream; nil when
     /// the source has no video.
     public let videoStreamFormat: VideoStreamFormat?
@@ -1672,6 +1862,8 @@ public struct SourceProbe: Sendable {
         dvBLCompatID: Int? = nil,
         containerFormat: String? = nil,
         discTitles: [TitleInfo] = [],
+        selectedDiscTitleID: Int? = nil,
+        discChapters: [ChapterInfo] = [],
         carriesHDR10PlusMetadata: Bool = false,
         carriesHDRVividMetadata: Bool = false,
         dolbyVisionEnhancementLayer: DolbyVisionEnhancementLayer? = nil,
@@ -1695,6 +1887,8 @@ public struct SourceProbe: Sendable {
         self.dvBLCompatID = dvBLCompatID
         self.containerFormat = containerFormat
         self.discTitles = discTitles
+        self.selectedDiscTitleID = selectedDiscTitleID
+        self.discChapters = discChapters
         self.carriesHDR10PlusMetadata = carriesHDR10PlusMetadata
         self.carriesHDRVividMetadata = carriesHDRVividMetadata
         self.dolbyVisionEnhancementLayer = dolbyVisionEnhancementLayer
