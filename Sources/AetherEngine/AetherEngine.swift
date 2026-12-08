@@ -6947,6 +6947,24 @@ public final class AetherEngine: ObservableObject {
             processingOn: options.videoProcessing != nil, probeOpened: probeOpened, isURLSource: isURLSource,
             isHEVC: detectedCodecID == AV_CODEC_ID_HEVC, profile: correctedDVProfile ?? detectedDVProfileNum,
             capabilitiesObservable: Self.perModeDisplayCapabilitiesObservable, routedSoftware: useSoftwarePath)
+        // An in-band parameter set source (empty hvcC) is completed from the stream head first, as for Profile 7:
+        // the strict verdict below cannot classify it, and HardwareVideoDecoder builds from the hvcC alone. The
+        // scan rewinds to 0, which is where the RPU probe reads from.
+        if Self.videoProcessingCompletesInBandRecord(
+            isDolbyVisionProfile5: isDolbyVisionProfile5, displayTakesHDR10: processingDisplayTakesHDR10,
+            effectiveFormatIsDolbyVision: effectiveFormat == .dolbyVision, probeOpened: probeOpened,
+            hasVideoStream: probe.videoStreamIndex >= 0, isLive: options.isLive,
+            sourceSeekable: probe.isSourceSeekable) {
+            let vIdx = probe.videoStreamIndex
+            await BlockingWork.detached(priority: .userInitiated) { [probe] in
+                _ = VideoConfigRecord.completeHEVCRecordFromInBandParameterSets(demuxer: probe, streamIndex: vIdx)
+            }.value
+            if loadGeneration != gen {
+                probe.markClosed()
+                BlockingWork.detached { [probe] in probe.close() }
+                try checkLoadCurrent(gen)
+            }
+        }
         if isDolbyVisionProfile5, processingDisplayTakesHDR10, effectiveFormat != .dolbyVision {
             hardwareDecodesHEVC = opensHardwareHEVC()
         }

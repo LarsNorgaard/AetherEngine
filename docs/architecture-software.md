@@ -405,6 +405,7 @@ With `LoadOptions.videoProcessing` (#957), `load()` asks `VideoProcessingRouteDe
 A Dolby Vision Profile 5 source has its own conditions instead of the metadata and curve rules above:
 
 - Taken as a `VideoProcessingPlan.ipt` plan (see [Profile 5 on an HDR10 display](formats.md#profile-5-on-an-hdr10-display)): URL source, HEVC that VideoToolbox hardware-decodes, a display that takes HDR10 but not Dolby Vision (only where that is observable, so not macOS), and a first RPU the load could read. Its peak comes from the RPU, not the container.
+- A source with in-band parameter sets (`hev1`, an empty `hvcC`) has its record completed from the stream head first, as for Profile 7, on the load's probe and again on a freshly opened demuxer in the software host (`videoProcessingCompletesInBandRecord`). Without it the strict hardware verdict cannot classify the stream and the route is never taken.
 
 A title whose processing gave up earlier in this process (`VideoProcessingFailureMemory`) is not taken again: at that frame rate or a faster one after an overrun or failures, at any rate after HDR10+.
 

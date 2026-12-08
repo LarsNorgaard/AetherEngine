@@ -12,6 +12,7 @@ the public-API contract.
 
 ### Fixed
 
+- **Dolby Vision Profile 5 with in-band parameter sets now takes the HDR10 route.** A Profile 5 MKV whose `hvcC` has no VPS/SPS/PPS arrays (they sit in the stream) was unclassifiable to the strict hardware verdict, so the load logged `not taken (VideoToolbox does not hardware-decode this stream)` and played native, though VideoToolbox opens it. The load now completes the record from the head of the stream first, as it already did for Profile 7, and the software host does the same on a freshly opened demuxer (reload, seek restart).
 - **Dolby Vision Profile 5 to HDR10 keeps up with 4K at 60 fps.** The conversion ran as two or three GPU
   passes with a full-size RGB texture between them, which took about 30 ms per 4K60 frame on an Apple TV against
   a 15 ms budget, so the stage switched itself off. The conversion, the tone map and the output now run as one
