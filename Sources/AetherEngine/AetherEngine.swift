@@ -6944,7 +6944,8 @@ public final class AetherEngine: ObservableObject {
         var isURLSource = false
         if case .url = source { isURLSource = true }
         let isDolbyVisionProfile5 = Self.videoProcessingMayTakeDolbyVisionProfile5(
-            processingOn: options.videoProcessing != nil, probeOpened: probeOpened, isURLSource: isURLSource,
+            processingOn: options.videoProcessing?.convertsDolbyVisionProfile5 == true, probeOpened: probeOpened,
+            isURLSource: isURLSource,
             isHEVC: detectedCodecID == AV_CODEC_ID_HEVC, profile: correctedDVProfile ?? detectedDVProfileNum,
             capabilitiesObservable: Self.perModeDisplayCapabilitiesObservable, routedSoftware: useSoftwarePath)
         // An in-band parameter set source (empty hvcC) is completed from the stream head first, as for Profile 7:
