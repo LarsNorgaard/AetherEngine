@@ -7,7 +7,8 @@ import Foundation
 ///
 /// It is the GPU twin of `DolbyVisionIPTParams.reconstructPQ`: the same reshaping (`dovi_eval_curve` from
 /// `DoviShaderSource`, linked in rather than copied), the same offset removal, `ycc_to_rgb`, PQ EOTF,
-/// `lms_to_rgb * rgb_to_lms` (folded into one matrix on the CPU) and PQ OETF, in float. No tone map.
+/// `lms_to_rgb * rgb_to_lms` (folded into one matrix on the CPU) and PQ OETF, in float, the two PQ curves read
+/// from tables (`DolbyVisionPQTables`). No tone map.
 enum DolbyVisionIPTShaderSource {
     static let kernelName = "dovi_ipt_to_pq_rgb"
     /// The fused round trip (`dovi_ipt_round_trip`): the same reconstruction, an optional tone map and the
@@ -24,7 +25,8 @@ enum DolbyVisionIPTShaderSource {
 
     /// Buffers: 0 the chain's colour parameters (only the picture origin is read, its first two words),
     /// 1 `DoviMetalParams`, 2 the MMR table (`DoviFelComposer.populateMmrTable`), 3 `DoviIPTMatrices`, 5 the
-    /// reshaping tables (3 x 1024 floats, `DolbyVisionIPTInput.fillReshapeLut`).
+    /// reshaping tables (3 x 1024 floats, `DolbyVisionIPTInput.fillReshapeLut`), 6 the PQ tables (4097 + 8193
+    /// floats, `DolbyVisionPQTables.makeTable`).
     /// Textures: 0 luma (r16Unorm), 1 chroma (rg16Unorm), 2 the chain's RGB texture (write).
     static let kernel = """
 /* ============================================================================
@@ -48,27 +50,30 @@ struct DoviIPTMatrices {
     uint4  lut_flags;     /* x, y, z: the I, Ct, Cp curve is read from `ipt_lut` (else evaluated per sample) */
 };
 
-// SMPTE ST 2084, mirrored from DolbyVisionIPTParams.pqEOTF: code 0...1 to linear light, 1.0 = 10000 nit.
-// Fast powr (exp2 of log2) instead of precise::pow: six of the twelve pows a sample takes were the biggest
-// cost of this kernel at 4K60. Zero is selected out, because powr(0, y) goes through log2(0) = -inf.
-static inline float dovi_ipt_pow(float x, float y) {
-    return select(0.0f, powr(x, y), x > 0.0f);
+// SMPTE ST 2084 as two constant tables (`DolbyVisionPQTables`, buffer 6, EOTF then OETF) read with a manual
+// linear interpolation. The curves are the ones in DolbyVisionIPTParams.pqEOTF / pqOETF. Device measurement
+// 2026-12-09 (Apple TV 4K A15, 3840x2160 at 60 fps, fused round trip with tone map): GPU time median 15.4 ms,
+// max 16.74 ms against a 16.7 ms frame interval, with the PQ pair the largest cost left: 3 EOTF + 3 OETF a
+// sample, each two powr (exp2 and log2), 24 transcendentals at 8.3 M samples. The EOTF table is 4096 steps over
+// the code 0...1; the OETF table is 8192 steps over log2 of linear light, -40 to 0.25, so it keeps its relative
+// precision into the shadows. Below 2^-40 the OETF returns its first entry (1.4e-5, a fiftieth of a code).
+#define DOVI_PQ_EOTF_N 4096
+#define DOVI_PQ_OETF_N 8192
+#define DOVI_PQ_OETF_LOG2_MIN (-40.0f)
+#define DOVI_PQ_OETF_LOG2_MAX (0.25f)
+
+static inline float dovi_ipt_pq_eotf_lut(float e, device const float* lut) {
+    float x = clamp(e, 0.0f, 1.0f) * float(DOVI_PQ_EOTF_N);
+    uint i = min(uint(x), uint(DOVI_PQ_EOTF_N - 1));
+    return mix(lut[i], lut[i + 1], x - float(i));
 }
 
-static inline float dovi_ipt_pq_eotf(float e) {
-    const float m1 = 0.1593017578125f, m2 = 78.84375f;
-    const float c1 = 0.8359375f, c2 = 18.8515625f, c3 = 18.6875f;
-    float ep = dovi_ipt_pow(max(e, 0.0f), 1.0f / m2);
-    float num = max(ep - c1, 0.0f);
-    float den = max(c2 - c3 * ep, 1e-6f);
-    return dovi_ipt_pow(num / den, 1.0f / m1);
-}
-
-static inline float dovi_ipt_pq_oetf(float l) {
-    const float m1 = 0.1593017578125f, m2 = 78.84375f;
-    const float c1 = 0.8359375f, c2 = 18.8515625f, c3 = 18.6875f;
-    float lm = dovi_ipt_pow(max(l, 0.0f), m1);
-    return dovi_ipt_pow((c1 + c2 * lm) / (1.0f + c3 * lm), m2);
+static inline float dovi_ipt_pq_oetf_lut(float l, device const float* lut) {
+    device const float* t = lut + (DOVI_PQ_EOTF_N + 1);
+    const float scale = float(DOVI_PQ_OETF_N) / (DOVI_PQ_OETF_LOG2_MAX - DOVI_PQ_OETF_LOG2_MIN);
+    float x = clamp((log2(max(l, 1e-30f)) - DOVI_PQ_OETF_LOG2_MIN) * scale, 0.0f, float(DOVI_PQ_OETF_N));
+    uint i = min(uint(x), uint(DOVI_PQ_OETF_N - 1));
+    return mix(t[i], t[i + 1], x - float(i));
 }
 
 // dovi_eval_mmr with every term in a scalar register: the shared one keeps `base[7]` and `t[7]` in local
@@ -131,7 +136,7 @@ static inline float dovi_ipt_eval_curve(
 // the composer's convention, so the prediction matches the CPU reference.
 static inline float3 dovi_ipt_pq_rgb(constant struct DoviMetalParams& params, device const float* mmr_table,
                                      device const float* ipt_lut, constant DoviIPTMatrices& m,
-                                     int code_i, int code_t, int code_p) {
+                                     device const float* pq_lut, int code_i, int code_t, int code_p) {
     uint norm_u = params.bl_max + 1u;
     float norm = float(norm_u);
     float y_norm = float(code_i) / norm;
@@ -170,10 +175,12 @@ static inline float3 dovi_ipt_pq_rgb(constant struct DoviMetalParams& params, de
 
     float3 sig = mapped - m.ycc_offset.xyz;
     float3 lms_pq = float3(dot(m.ycc_to_rgb0.xyz, sig), dot(m.ycc_to_rgb1.xyz, sig), dot(m.ycc_to_rgb2.xyz, sig));
-    float3 lin = float3(dovi_ipt_pq_eotf(lms_pq.x), dovi_ipt_pq_eotf(lms_pq.y), dovi_ipt_pq_eotf(lms_pq.z));
+    float3 lin = float3(dovi_ipt_pq_eotf_lut(lms_pq.x, pq_lut), dovi_ipt_pq_eotf_lut(lms_pq.y, pq_lut),
+                      dovi_ipt_pq_eotf_lut(lms_pq.z, pq_lut));
     float3 rgb_lin = float3(dot(m.lms_to_rgb0.xyz, lin), dot(m.lms_to_rgb1.xyz, lin), dot(m.lms_to_rgb2.xyz, lin));
     rgb_lin = max(rgb_lin, 0.0f);
-    float3 pq = float3(dovi_ipt_pq_oetf(rgb_lin.x), dovi_ipt_pq_oetf(rgb_lin.y), dovi_ipt_pq_oetf(rgb_lin.z));
+    float3 pq = float3(dovi_ipt_pq_oetf_lut(rgb_lin.x, pq_lut), dovi_ipt_pq_oetf_lut(rgb_lin.y, pq_lut),
+                      dovi_ipt_pq_oetf_lut(rgb_lin.z, pq_lut));
     return saturate(pq);
 }
 
@@ -188,6 +195,7 @@ kernel void dovi_ipt_to_pq_rgb(
     device const float*                    mmr_table [[buffer(2)]],
     constant DoviIPTMatrices&              m         [[buffer(3)]],
     device const float*                    ipt_lut   [[buffer(5)]],
+    device const float*                    pq_lut    [[buffer(6)]],
     texture2d<float, access::read>         luma_tex  [[texture(0)]],
     texture2d<float, access::read>         chroma_tex [[texture(1)]],
     texture2d<half, access::write>         rgb_tex   [[texture(2)]],
@@ -200,14 +208,14 @@ kernel void dovi_ipt_to_pq_rgb(
     uint2 pos = gid + uint2(origin.originX, origin.originY);
     int code_i = int(floor(luma_tex.read(pos).r * code_scale + 0.25f));
     float2 c = chroma_tex.read(pos >> 1u).rg * code_scale + 0.25f;
-    float3 pq = dovi_ipt_pq_rgb(params, mmr_table, ipt_lut, m, code_i, int(floor(c.x)), int(floor(c.y)));
+    float3 pq = dovi_ipt_pq_rgb(params, mmr_table, ipt_lut, m, pq_lut, code_i, int(floor(c.x)), int(floor(c.y)));
     rgb_tex.write(half4(half3(pq), 1.0h), gid);
 }
 """
 
     /// The fused kernel. Buffers: 0 the chain's `FrameChainColorParams` (origin, 10-bit video-range BT.2020
     /// output), 1 `DoviMetalParams`, 2 the MMR table, 3 `DoviIPTMatrices`, 4 `FrameChainToneMapParams` (only
-    /// with the tone map on), 5 the reshaping tables. Textures: 0 luma (r16Unorm), 1 chroma (rg16Unorm), 2 luma out (r16Unorm),
+    /// with the tone map on), 5 the reshaping tables, 6 the PQ tables. Textures: 0 luma (r16Unorm), 1 chroma (rg16Unorm), 2 luma out (r16Unorm),
     /// 3 chroma out (rg16Unorm).
     static let roundTripKernel = """
 /* One thread per 2x2 output block. Each sample is what dovi_ipt_to_pq_rgb computes, rounded to half (what
@@ -221,6 +229,7 @@ kernel void dovi_ipt_round_trip(
     constant DoviIPTMatrices&              m          [[buffer(3)]],
     constant FrameChainToneMapParams&      t          [[buffer(4), function_constant(toneMapsInRoundTrip)]],
     device const float*                    ipt_lut    [[buffer(5)]],
+    device const float*                    pq_lut     [[buffer(6)]],
     texture2d<float, access::read>         luma_tex   [[texture(0)]],
     texture2d<float, access::read>         chroma_tex [[texture(1)]],
     texture2d<float, access::write>        luma_out   [[texture(2)]],
@@ -239,7 +248,7 @@ kernel void dovi_ipt_round_trip(
     for (uint k = 0; k < 4; k++) {
         uint2 pos = gid * 2 + uint2(k & 1, k >> 1) + origin;
         int code_i = int(floor(luma_tex.read(pos).r * code_scale + 0.25f));
-        rgb[k] = float3(half3(dovi_ipt_pq_rgb(params, mmr_table, ipt_lut, m, code_i, code_t, code_p)));
+        rgb[k] = float3(half3(dovi_ipt_pq_rgb(params, mmr_table, ipt_lut, m, pq_lut, code_i, code_t, code_p)));
         if (toneMapsInRoundTrip) { rgb[k] = float3(half3(frameChainToneMap(rgb[k], t))); }
     }
     frameChainWriteBlock(p, rgb, gid, luma_out, chroma_out);
