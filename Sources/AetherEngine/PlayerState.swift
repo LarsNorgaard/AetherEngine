@@ -732,13 +732,23 @@ public struct LoadOptions: Sendable, Equatable {
     /// Default false. A tuning field like `upscalesLowResolutionVideo`.
     public var upscalesFullHDVideo: Bool = false
 
+    /// Experimental. With `upscalesFullHDVideo` also on, a 1080p source (the same sizes) is taken by the
+    /// automatic scaler, VideoToolbox super resolution, where the device offers a factor above 1 for its
+    /// size; otherwise Lanczos runs as before. Above 30 fps the ML pass runs alone and the display layer
+    /// scales its output the rest of the way, so a 1080p50 channel fits its frame interval. If the ML stage
+    /// overruns the frame interval or fails at runtime, the session falls back to Lanczos and says so in the
+    /// log (`[Upscale] ... degraded to Lanczos`). Ignored while `upscalesFullHDVideo` is off. Same costs and
+    /// exceptions as `upscalesFullHDVideo`. Default false. A tuning field like it.
+    public var upscalesFullHDWithSuperResolution: Bool = false
+
     /// Debanding of 8-bit SDR video (libplacebo's `pl_shader_deband` at its defaults, ported to Metal):
     /// smooths stair steps in skies, fog and dark gradients, and the blocks of a starved encode, and adds a
     /// little grain so the result does not re-band. `.off` (the default) leaves the source alone.
     /// `.lowBitrate` takes only a source whose video bits per pixel per frame are low for its codec (below
     /// 0.25 for H.264, MPEG-2, VC-1 and MPEG-4, below 0.13 for HEVC, VP9 and AV1; a 1080p24 H.264 WEB rip near
-    /// 10 Mbps is taken, a 1080p Blu-ray at 25 Mbps is not), and a source whose bitrate is unknown is left
-    /// alone. `.always` takes every eligible source, grain-rich ones included, which it would smooth.
+    /// 10 Mbps is taken, a 1080p Blu-ray at 25 Mbps is not). A source with no declared bitrate and no
+    /// `sourceVideoBitrateKbps` has it measured over its first 4 seconds of packets: frames pass through
+    /// until then and the stage turns on in place if the measurement says so. `.always` takes every eligible source, grain-rich ones included, which it would smooth.
     ///
     /// What it costs: a debanded title plays on `SoftwarePlaybackHost`, not AVPlayer, with the same limits
     /// as the upscale stages (no AVPlayer Picture in Picture, less over AirPlay, an E-AC-3 Atmos track plays
@@ -1582,6 +1592,7 @@ public struct LoadOptions: Sendable, Equatable {
         upscalesLowResolutionVideo: Bool = false,
         upscaleScaler: UpscaleScaler = .automatic,
         upscalesFullHDVideo: Bool = false,
+        upscalesFullHDWithSuperResolution: Bool = false,
         debanding: DebandMode = .off,
         sourceVideoBitrateKbps: Int? = nil,
         videoProcessing: VideoProcessingOptions? = nil,
@@ -1672,6 +1683,7 @@ public struct LoadOptions: Sendable, Equatable {
         self.upscalesLowResolutionVideo = upscalesLowResolutionVideo
         self.upscaleScaler = upscaleScaler
         self.upscalesFullHDVideo = upscalesFullHDVideo
+        self.upscalesFullHDWithSuperResolution = upscalesFullHDWithSuperResolution
         self.debanding = debanding
         self.sourceVideoBitrateKbps = sourceVideoBitrateKbps
         self.videoProcessing = videoProcessing

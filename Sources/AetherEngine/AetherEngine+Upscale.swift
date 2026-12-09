@@ -12,9 +12,13 @@ extension AetherEngine {
 
     /// `outputFrameRate` overrides the stream's rate where the frames come out at another one: under
     /// inverse telecine (#853) they arrive at 4/5 of it, and that is the per-frame budget the stage has.
+    /// `sourceInterlaced` is the load's verdict that the deinterlacer runs: with the per-field cadence
+    /// (`LoadOptions.deinterlaceFieldRate`) its frames come at twice the stream's rate, which is what
+    /// decides whether the ML pass runs alone (`UpscaleRouteDecision.mlOnlyAboveFrameRate`).
     func upscaleRouteDecision(
         options: LoadOptions, videoStream: UnsafeMutablePointer<AVStream>?, dvProfile: Int?,
-        wirelessAirPlayRoute: Bool, demuxedAudioLive: Bool, outputFrameRate: Double? = nil
+        wirelessAirPlayRoute: Bool, demuxedAudioLive: Bool, outputFrameRate: Double? = nil,
+        sourceInterlaced: Bool = false
     ) -> UpscaleRouteDecision {
         // Spares the off case the Metal device and the display read below.
         guard options.upscalesLowResolutionVideo || options.upscalesFullHDVideo else { return .notTaken(.preferenceOff) }
@@ -54,6 +58,10 @@ extension AetherEngine {
         }
 
         sourceUpscaleFrameRate = frameRate
+        let planFrameRate = outputFrameRate != nil ? frameRate : UpscaleRouteDecision.outputFrameRate(
+            declared: frameRate, interlaced: sourceInterlaced,
+            deinterlacesPerField: options.deinterlaceMode == .auto && options.deinterlaceFieldRate == .field)
+        sourceUpscaleOutputFrameRate = planFrameRate
         let display = DisplayPixelSize.current() ?? .zero
         func decide(_ scaler: UpscaleScaler, preference: Bool = options.upscalesLowResolutionVideo,
                     fullHD: Bool = options.upscalesFullHDVideo) -> UpscaleRouteDecision {
@@ -63,6 +71,7 @@ extension AetherEngine {
                 display: display,
                 wirelessAirPlayRoute: wirelessAirPlayRoute, demuxedAudioLive: demuxedAudioLive,
                 mlScaleFactors: mlScaleFactors, scaler: scaler, isTenBit420: isTenBit420, fullHD: fullHD,
+                fullHDSuperResolution: options.upscalesFullHDWithSuperResolution, frameRate: planFrameRate,
                 stageFailedEarlier: { UpscaleFailureMemory.contains($0, frameRate: frameRate) })
         }
         let decision = decide(options.upscaleScaler)

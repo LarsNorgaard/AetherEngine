@@ -205,6 +205,7 @@ final class FrameUpscaler: @unchecked Sendable {
         // Without MetalFX (tvOS before 27.2, or a GPU without it) the ML pass alone is the next best:
         // its output goes out at its own size and the display scales the rest.
         let mlOnly = Self.startsMLOnly(plan, metalFXAvailable: gpu.metalFXAvailable)
+        let mlOnlyByPlan = mlOnly && plan.mlOnly
         if plan.scaler == .lineArt,
            let overrun = LineArtCostMemory.overrun(covering: plan, frameInterval: frameInterval, rung: .restore) {
             lineArtRestores = false
@@ -213,7 +214,10 @@ final class FrameUpscaler: @unchecked Sendable {
                            category: .swPlayback)
         }
         let restores = lineArtRestores
-        if mlOnly {
+        if mlOnlyByPlan {
+            // By design (a frame rate MetalFX does not fit), so not a degraded rung.
+            EngineLog.emit("[Upscale] ML only, no MetalFX: the plan is for a high frame rate", category: .swPlayback)
+        } else if mlOnly {
             degraded = true
             _isDegraded = true
             EngineLog.emit("[Upscale] MetalFX unavailable on this device, starting ML only", category: .swPlayback)
@@ -231,8 +235,10 @@ final class FrameUpscaler: @unchecked Sendable {
     }
 
     /// An `.automatic` plan that needs MetalFX starts on its ML-only rung when MetalFX is not there.
+    /// So does one that is ML only by design (`UpscalePlan.mlOnly`, a frame rate above 30 fps).
     static func startsMLOnly(_ plan: UpscalePlan, metalFXAvailable: Bool) -> Bool {
-        plan.scaler == .automatic && plan.needsMetalFX && plan.mlScale != nil && !metalFXAvailable
+        guard plan.scaler == .automatic, plan.mlScale != nil else { return false }
+        return plan.mlOnly || (plan.needsMetalFX && !metalFXAvailable)
     }
 
     /// Bumped by every switch of stage, so a build that finishes after a newer one was started is dropped.
@@ -495,21 +501,23 @@ final class FrameUpscaler: @unchecked Sendable {
     private func rebuild(for input: CVPixelBuffer, width: Int, height: Int) -> Bool {
         // The options decide the scaler for the new size, unless an overrun already moved the stage down.
         if let sizePolicy, !fellBack {
-            guard let next = sizePolicy.scaler(width: width, height: height) else {
+            guard let next = sizePolicy.scaler(width: width, height: height, mlScaleFactors: Self.mlScaleFactors) else {
                 notePassThrough("no upscale option takes \(width)x\(height)")
                 return false
             }
             scaler = next
         }
-        guard UpscaleRouteDecision.sizeAllowed(width: width, height: height, scaler: scaler) else {
+        guard UpscaleRouteDecision.sizeAllowed(width: width, height: height, scaler: scaler,
+                                               fullHDSuperResolution: sizePolicy?.fullHDSuperResolution ?? false) else {
             notePassThrough("\(width)x\(height) is " + (scaler == .automatic ? "not below 1080p" : "larger than 1920x1080"))
             return false
         }
         let sar = Self.pixelAspectRatio(of: input)
         let display = CGSize(width: initialPlan.displayWidth, height: initialPlan.displayHeight)
-        guard let plan = UpscaleRouteDecision.makePlan(
+        guard let plan = UpscaleRouteDecision.makeScalerPlan(
                 source: SourceGeometry(width: width, height: height, sarNum: sar.0, sarDen: sar.1),
-                display: display, mlScaleFactors: Self.mlScaleFactors, scaler: scaler),
+                display: display, mlScaleFactors: Self.mlScaleFactors, scaler: scaler,
+                mlOnly: sizePolicy?.mlOnly ?? initialPlan.mlOnly),
               plan.targetWidth > width || plan.targetHeight > height,
               plan.scaler != .lanczos || plan.scalesUpOnly else {
             notePassThrough("\(width)x\(height) is not smaller than the display")
@@ -613,6 +621,9 @@ final class FrameUpscaler: @unchecked Sendable {
                 fallBackFromLineArt(over: over, window: windowMean, plan: stage.plan)
             } else if !degraded, stage.plan.mlScale != nil, stage.plan.needsMetalFX {
                 degrade(over: over, window: windowMean, stage: stage)
+            } else if stage.plan.mlOnly, fallBackToLanczos(from: stage, reason: "ML over budget, " + over,
+                                                           window: windowMean) {
+                // The ML pass alone did not fit either: Lanczos costs a third of line art and no network.
             } else {
                 disable(reason: "over budget, " + over)
             }
@@ -789,6 +800,13 @@ final class FrameUpscaler: @unchecked Sendable {
     /// delivered a frame here, the process stops offering ML factors (`MLRefusalMemory`). False when there
     /// is no MetalFX to fall back to, or it overran here before.
     private func fallBackFromMLFailure(_ error: Error) -> Bool {
+        // An ML-only plan (a high frame rate, or a 1080p source) has no MetalFX to fall back to, which
+        // would not fit its frame interval: Lanczos is the next rung.
+        if let stage, stage.plan.mlOnly {
+            if !mlPassSucceeded { MLRefusalMemory.record() }
+            return fallBackToLanczos(from: stage, reason: "ML pass failed \(consecutiveFailures) times in a row "
+                                     + "(last: \(error))", window: nil)
+        }
         guard let stage, stage.plan.scaler == .automatic, stage.plan.mlScale != nil, !degraded,
               gpu.metalFXAvailable else { return false }
         let plan = Self.metalFXOnlyPlan(stage.plan)
@@ -833,9 +851,56 @@ final class FrameUpscaler: @unchecked Sendable {
     static func metalFXOnlyPlan(_ plan: UpscalePlan) -> UpscalePlan {
         var p = plan
         p.mlScale = nil
+        p.mlOnly = false
         p.mlOutputWidth = plan.sourceWidth
         p.mlOutputHeight = plan.sourceHeight
         return p
+    }
+
+    /// The last rung of an ML-only stage: the same source to the same target with Lanczos-3 and no network,
+    /// built off this thread while frames pass through. Kept for the session (`fellBack`), so a later size
+    /// change stays on Lanczos. False when the plan cannot be made (a target smaller than the source).
+    private func fallBackToLanczos(from ran: Stage, reason: String, window: StageTimes?) -> Bool {
+        var lanczos = ran.fullPlan
+        lanczos.scaler = .lanczos
+        lanczos.mlScale = nil
+        lanczos.mlOnly = false
+        lanczos.mlOutputWidth = lanczos.targetWidth
+        lanczos.mlOutputHeight = lanczos.targetHeight
+        guard lanczos.scalesUpOnly else { return false }
+        EngineLog.emit("[Upscale] \(reason), degraded to Lanczos "
+                       + "\(lanczos.sourceWidth)x\(lanczos.sourceHeight) -> \(lanczos.targetWidth)x\(lanczos.targetHeight)"
+                       + (window.map { " (\($0.breakdown))" } ?? ""), category: .swPlayback)
+        scaler = .lanczos
+        fellBack = true
+        ran.release()
+        stage = nil
+        buildGeneration += 1
+        if let buildQueue {
+            buildAsync(lanczos, mlOnly: false, on: buildQueue, generation: buildGeneration)
+        } else {
+            do {
+                stage = try Stage(plan: lanczos, gpu: gpu)
+            } catch {
+                disable(reason: reason + "; Lanczos not built: \(error)")
+                return true
+            }
+        }
+        degraded = false
+        consecutiveFailures = 0
+        // The published plan changes here; the next frame is not a new first frame.
+        firstFrameSent = true
+        recentTimes.removeAll()
+        stageFrames = 0
+        timingLines = 0
+        stateLock.lock()
+        _isDegraded = true
+        _deliveredPlan = lanczos
+        let stats = _stats
+        let handler = _onEvent
+        stateLock.unlock()
+        handler?(.degraded(lanczos, reason: reason, stats: stats))
+        return true
     }
 
     private func disable(reason: String) {
@@ -997,6 +1062,8 @@ private final class GPU {
 @available(tvOS 26, iOS 26, macOS 26, visionOS 26, *)
 private final class Stage {
     private(set) var plan: UpscalePlan
+    /// The plan as it was made, before an ML-only rung cut its target down to the ML output.
+    let fullPlan: UpscalePlan
     private let gpu: GPU
     private let ml: MLScaler?
     /// The `.lineArt` plan's whole processing; nil otherwise.
@@ -1016,6 +1083,7 @@ private final class Stage {
     /// picks the line-art stage's top rung (restore pass and highlight clamp) for a `.lineArt` plan.
     init(plan: UpscalePlan, gpu: GPU, mlOnly: Bool = false, restores: Bool = true) throws {
         self.plan = plan
+        self.fullPlan = plan
         self.gpu = gpu
         if plan.scaler == .lanczos {
             ml = nil

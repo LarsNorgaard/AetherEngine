@@ -33,9 +33,13 @@ struct UpscalePlan: Hashable, Sendable {
     var displayWidth: Int
     var displayHeight: Int
     var scaler: UpscaleScaler = .automatic
+    /// The plan runs its ML pass alone, by design: the frame goes out at the ML output size and the display
+    /// layer scales the rest (`UpscaleRouteDecision.mlOnlyAboveFrameRate`). `targetWidth` and `targetHeight`
+    /// stay the display fit the plan was made for, which gives the pixel aspect of the ML output.
+    var mlOnly = false
 
     var needsMetalFX: Bool {
-        scaler == .automatic && (mlOutputWidth != targetWidth || mlOutputHeight != targetHeight)
+        scaler == .automatic && !mlOnly && (mlOutputWidth != targetWidth || mlOutputHeight != targetHeight)
     }
 
     /// No axis shrinks. Lanczos is built for upscaling only (`LanczosTaps`), and a stage that cannot be
@@ -49,22 +53,34 @@ struct UpscaleSizePolicy: Equatable, Sendable {
     var lowResolution: Bool
     var requested: UpscaleScaler
     var fullHD: Bool
+    /// `LoadOptions.upscalesFullHDWithSuperResolution`: a FullHD-class source gets the automatic scaler
+    /// where VT super resolution offers a factor for it, else Lanczos as before.
+    var fullHDSuperResolution: Bool
+    /// The frame rate is above `UpscaleRouteDecision.mlOnlyAboveFrameRate`: a plan with an ML pass runs it
+    /// alone. Decided at load from the output frame rate, and kept for every mid-stream size change.
+    var mlOnly: Bool
 
-    init(lowResolution: Bool, requested: UpscaleScaler, fullHD: Bool) {
+    init(lowResolution: Bool, requested: UpscaleScaler, fullHD: Bool,
+         fullHDSuperResolution: Bool = false, mlOnly: Bool = false) {
         self.lowResolution = lowResolution
         self.requested = requested
         self.fullHD = fullHD
+        self.fullHDSuperResolution = fullHDSuperResolution && fullHD
+        self.mlOnly = mlOnly
     }
 
-    init(_ options: LoadOptions) {
+    init(_ options: LoadOptions, mlOnly: Bool = false) {
         self.init(lowResolution: options.upscalesLowResolutionVideo, requested: options.upscaleScaler,
-                  fullHD: options.upscalesFullHDVideo)
+                  fullHD: options.upscalesFullHDVideo,
+                  fullHDSuperResolution: options.upscalesFullHDWithSuperResolution, mlOnly: mlOnly)
     }
 
     /// Line art where it is asked for and the size allows; else Lanczos for a 1080p source under
     /// `upscalesFullHDVideo` (it beats MetalFX on cropped 1080p the automatic route would also take); else
     /// the requested scaler where `upscalesLowResolutionVideo` covers the size; else nil. An unknown size
-    /// counts as covered, the geometry check refuses it.
+    /// counts as covered, the geometry check refuses it. This form cannot tell
+    /// `upscalesFullHDWithSuperResolution` from Lanczos, which needs the device's factors: use the
+    /// `mlScaleFactors` form to decide, and `covers` to ask whether a plan still stands.
     func scaler(width: Int, height: Int) -> UpscaleScaler? {
         let low = lowResolution && UpscaleRouteDecision.sizeAllowed(width: width, height: height, scaler: requested)
         if low, requested == .lineArt { return .lineArt }
@@ -72,11 +88,23 @@ struct UpscaleSizePolicy: Equatable, Sendable {
         return low ? requested : nil
     }
 
+    /// `scaler(width:height:)`, except that a 1080p source goes to the automatic scaler when
+    /// `upscalesFullHDWithSuperResolution` is on and `mlScaleFactors` offers a factor above 1 for the size.
+    func scaler(width: Int, height: Int, mlScaleFactors: (Int, Int) -> [Float]) -> UpscaleScaler? {
+        let base = scaler(width: width, height: height)
+        guard base == .lanczos, fullHDSuperResolution,
+              UpscaleRouteDecision.isFullHDClass(width: width, height: height) else { return base }
+        return mlScaleFactors(width, height).contains(where: { $0 > 1 }) ? .automatic : .lanczos
+    }
+
     /// Whether the options still ask for `plan`'s scaler on its source, for an in-session rebuild. A
-    /// Lanczos plan a line-art stage fell back to counts as line art's.
+    /// Lanczos plan a line-art stage fell back to counts as line art's, and with
+    /// `upscalesFullHDWithSuperResolution` on an automatic plan stands where Lanczos is the answer without
+    /// the device's factors.
     func covers(_ plan: UpscalePlan) -> Bool {
         let wanted = scaler(width: plan.sourceWidth, height: plan.sourceHeight)
-        return wanted == plan.scaler || (plan.scaler == .lanczos && wanted == .lineArt)
+        if wanted == plan.scaler || (plan.scaler == .lanczos && wanted == .lineArt) { return true }
+        return fullHDSuperResolution && wanted == .lanczos && plan.scaler == .automatic
     }
 }
 
@@ -114,13 +142,15 @@ enum UpscaleRouteDecision: Equatable {
         display: CGSize, wirelessAirPlayRoute: Bool, demuxedAudioLive: Bool,
         mlScaleFactors: (Int, Int) -> [Float],
         scaler requested: UpscaleScaler = .automatic, isTenBit420: Bool = false, fullHD: Bool = false,
+        fullHDSuperResolution: Bool = false, frameRate: Double? = nil,
         stageFailedEarlier: (UpscalePlan) -> Bool = { _ in false }
     ) -> UpscaleRouteDecision {
         guard preference || fullHD else { return .notTaken(.preferenceOff) }
         guard osSupportsStage else { return .notTaken(.unsupportedOS) }
         guard isSDR, !isDolbyVision else { return .notTaken(.hdrOrDolbyVision) }
-        let sized = UpscaleSizePolicy(lowResolution: preference, requested: requested, fullHD: fullHD)
-            .scaler(width: source.width, height: source.height)
+        let sized = UpscaleSizePolicy(lowResolution: preference, requested: requested, fullHD: fullHD,
+                                      fullHDSuperResolution: fullHDSuperResolution)
+            .scaler(width: source.width, height: source.height, mlScaleFactors: mlScaleFactors)
         switch sized ?? (preference ? requested : .lanczos) {
         case .automatic: guard isEightBit420 else { return .notTaken(.notEightBit420) }
         case .lineArt, .lanczos: guard isEightBit420 || isTenBit420 else { return .notTaken(.notFourTwoZero) }
@@ -129,13 +159,14 @@ enum UpscaleRouteDecision: Equatable {
         guard let scaler = sized else {
             return .notTaken(sizeRefusal(source, preference: preference, requested: requested, fullHD: fullHD))
         }
-        guard let plan = makePlan(source: source, display: display, mlScaleFactors: mlScaleFactors, scaler: scaler),
+        guard let plan = makeScalerPlan(source: source, display: display, mlScaleFactors: mlScaleFactors,
+                                        scaler: scaler, mlOnly: runsMLOnly(frameRate: frameRate)),
               plan.targetWidth > source.width || plan.targetHeight > source.height,
-              scaler != .lanczos || plan.scalesUpOnly
+              plan.scaler != .lanczos || plan.scalesUpOnly
         else { return .notTaken(.displayNotLarger) }
         // Without MetalFX an automatic plan needs its ML pass, which then runs alone (the display scales the
         // rest). The line-art stage is plain Metal compute.
-        if scaler == .automatic, !metalFXSupported, plan.needsMetalFX, plan.mlScale == nil {
+        if plan.scaler == .automatic, !metalFXSupported, plan.needsMetalFX, plan.mlScale == nil {
             return .notTaken(.metalFXUnsupported)
         }
         // Any wireless AirPlay route, not only a receiver that shows video: the stage moves a session the
@@ -187,18 +218,41 @@ enum UpscaleRouteDecision: Equatable {
 
     /// Below 1080p for `.automatic` (VT super resolution does not take 1080p); up to and including 1080p for
     /// `.lineArt`, whose 2x then fills a UHD display, and for `.lanczos`.
-    static func sizeAllowed(width: Int, height: Int, scaler: UpscaleScaler) -> Bool {
+    /// `fullHDSuperResolution` (`LoadOptions.upscalesFullHDWithSuperResolution`) lets `.automatic` take
+    /// 1080p too, the one place the size limit of VT super resolution is lifted.
+    static func sizeAllowed(width: Int, height: Int, scaler: UpscaleScaler,
+                            fullHDSuperResolution: Bool = false) -> Bool {
         switch scaler {
-        case .automatic: return width < 1920 && height < 1080
+        case .automatic:
+            return fullHDSuperResolution ? width <= 1920 && height <= 1080 : width < 1920 && height < 1080
         case .lineArt, .lanczos: return width <= 1920 && height <= 1080
         }
+    }
+
+    /// Above this frame rate (fps) an `.automatic` plan with an ML pass runs it alone. MetalFX from 720p to
+    /// 2160p takes 17 to 19 ms of GPU on an A15, which does not fit the 18 ms of a 50 fps frame, while the
+    /// ML pass takes about 6 to 7 ms and the display layer scales its output the rest of the way.
+    static let mlOnlyAboveFrameRate = 30.0
+
+    /// Whether a plan at `frameRate` runs its ML pass alone. An unknown rate keeps the ML + MetalFX plan.
+    static func runsMLOnly(frameRate: Double?) -> Bool {
+        guard let frameRate, frameRate.isFinite else { return false }
+        return frameRate > mlOnlyAboveFrameRate
+    }
+
+    /// The rate the stage's frames arrive at: the stream's rate, doubled where an interlaced source is
+    /// deinterlaced once per field (1080i25 comes out as 1080p50). The software deinterlacer works at frame
+    /// rate, so it does not double.
+    static func outputFrameRate(declared: Double?, interlaced: Bool, deinterlacesPerField: Bool) -> Double? {
+        guard let declared, declared.isFinite, declared > 0 else { return nil }
+        return interlaced && deinterlacesPerField ? declared * 2 : declared
     }
 
     /// The plan for `source` on `display`, or nil when either size is not positive. Also used to rebuild
     /// the plan when the decoded size changes mid-stream.
     static func makePlan(
         source: SourceGeometry, display: CGSize, mlScaleFactors: (Int, Int) -> [Float],
-        scaler: UpscaleScaler = .automatic
+        scaler: UpscaleScaler = .automatic, mlOnly: Bool = false
     ) -> UpscalePlan? {
         let displayW = Int(display.width.rounded(.down))
         let displayH = Int(display.height.rounded(.down))
@@ -247,7 +301,21 @@ enum UpscaleRouteDecision: Equatable {
         return UpscalePlan(
             sourceWidth: source.width, sourceHeight: source.height, mlScale: mlScale,
             mlOutputWidth: mlW, mlOutputHeight: mlH, targetWidth: targetW, targetHeight: targetH,
-            displayWidth: displayW, displayHeight: displayH)
+            displayWidth: displayW, displayHeight: displayH, mlOnly: mlOnly && mlScale != nil)
+    }
+
+    /// `makePlan`, except that an automatic plan for a FullHD-class source (which only
+    /// `upscalesFullHDWithSuperResolution` hands to the automatic scaler) that ends up without an ML pass
+    /// is made for Lanczos: MetalFX alone on 1080p is no better than it, and costs far more.
+    static func makeScalerPlan(
+        source: SourceGeometry, display: CGSize, mlScaleFactors: (Int, Int) -> [Float],
+        scaler: UpscaleScaler, mlOnly: Bool
+    ) -> UpscalePlan? {
+        let plan = makePlan(source: source, display: display, mlScaleFactors: mlScaleFactors, scaler: scaler,
+                            mlOnly: mlOnly)
+        guard let plan, plan.scaler == .automatic, plan.mlScale == nil,
+              isFullHDClass(width: source.width, height: source.height) else { return plan }
+        return makePlan(source: source, display: display, mlScaleFactors: mlScaleFactors, scaler: .lanczos)
     }
 
     private static func even(_ value: Int) -> Int { value & ~1 }
@@ -299,7 +367,10 @@ enum UpscaleRouteDecision: Equatable {
     }
 
     /// The one diagnostic line for a load, or nil when the preference is off.
-    var logLine: String? {
+    var logLine: String? { logLine(frameRate: nil) }
+
+    /// `logLine`, with the frame rate the plan was decided at, which an ML-only plan names.
+    func logLine(frameRate: Double?) -> String? {
         switch self {
         case .notTaken(.preferenceOff):
             return nil
@@ -313,6 +384,12 @@ enum UpscaleRouteDecision: Equatable {
         case let .taken(plan):
             let ml = plan.mlScale.map {
                 "ML \(String(format: "%g", $0))x to \(plan.mlOutputWidth)x\(plan.mlOutputHeight)"
+            }
+            if plan.mlOnly, let scale = plan.mlScale {
+                let rate = frameRate.map { String(format: "%g fps", $0) } ?? "high frame rate"
+                return "[Upscale] taken: \(plan.sourceWidth)x\(plan.sourceHeight) -> "
+                    + "\(plan.mlOutputWidth)x\(plan.mlOutputHeight) (ML \(String(format: "%g", scale))x only, "
+                    + "no MetalFX (\(rate)), the display scales the rest to \(plan.targetWidth)x\(plan.targetHeight))"
             }
             let stages = [ml, plan.needsMetalFX ? "MetalFX" : nil].compactMap { $0 }.joined(separator: ", then ")
             return "[Upscale] taken: \(plan.sourceWidth)x\(plan.sourceHeight) -> "

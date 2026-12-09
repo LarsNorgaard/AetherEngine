@@ -2448,8 +2448,14 @@ extension AetherEngine {
         host.preferDualLayerDolbyVision = loadedOptions.preferDualLayerDolbyVision
         host.upscalePlan = upscaleRebuild.plan
         host.debandPlan = debandPlanForRebuild
-        host.upscaleSizePolicy = UpscaleSizePolicy(loadedOptions)
+        host.upscaleSizePolicy = UpscaleSizePolicy(
+            loadedOptions, mlOnly: UpscaleRouteDecision.runsMLOnly(frameRate: sourceUpscaleOutputFrameRate))
         host.videoProcessingPlan = processingRebuild.plan
+        host.enhancementSwitches.enhancementsEnabled = pictureEnhancementsEnabled
+        host.onDebandBitrateMeasured = { [weak self, weak host] measurement in
+            guard let self, let host else { return }
+            self.handleMeasuredDebandBitrate(measurement, from: host)
+        }
         host.elType = elType ?? sourceElType
         host.objectAudioRendering = loadedOptions.objectAudioRendering
         host.rendersDTSXObjectAudio = loadedOptions.rendersDTSXObjectAudio

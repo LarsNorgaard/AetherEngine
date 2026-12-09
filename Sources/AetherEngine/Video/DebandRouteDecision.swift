@@ -40,8 +40,13 @@ struct DebandPlan: Equatable, Sendable {
     var height: Int
     var codec: DebandCodec
     var mode: DebandMode
-    /// Video bits per pixel per frame; nil when no bitrate or frame rate was known (`.always` only).
+    /// Video bits per pixel per frame; nil when no bitrate or frame rate was known (`.always` only), or
+    /// while `pendingMeasurement`.
     var bitsPerPixel: Double?
+    /// `.lowBitrate` with no bitrate from the stream, the container or the host: the software host
+    /// measures it from the first seconds of packets (`VideoBitrateEstimator`), frames pass through
+    /// undebanded until then, and the engine turns the stage on, or drops the plan, from the result.
+    var pendingMeasurement = false
 }
 
 /// Where a source's video bitrate comes from, in order: the video stream's own declared rate, the
@@ -100,7 +105,8 @@ enum DebandRouteDecision: Equatable {
         width: Int, height: Int, codec: DebandCodec,
         isSDR: Bool, isDolbyVision: Bool, isEightBit420: Bool,
         videoBitsPerSecond: Int64?, frameRate: Double?,
-        wirelessAirPlayRoute: Bool, demuxedAudioLive: Bool, stageFailedEarlier: Bool
+        wirelessAirPlayRoute: Bool, demuxedAudioLive: Bool, stageFailedEarlier: Bool,
+        measuresUnknownBitrate: Bool = false
     ) -> DebandRouteDecision {
         guard mode != .off else { return .notTaken(.preferenceOff) }
         guard osSupportsStage else { return .notTaken(.unsupportedOS) }
@@ -111,15 +117,33 @@ enum DebandRouteDecision: Equatable {
             frameRate.flatMap { DebandBitrate.bitsPerPixelPerFrame(bitsPerSecond: bits, width: width, height: height,
                                                                    frameRate: $0) }
         }
+        var pending = false
         if mode == .lowBitrate {
-            guard let videoBitsPerSecond, videoBitsPerSecond > 0 else { return .notTaken(.bitrateUnknown) }
-            guard let bpp else { return .notTaken(.frameRateUnknown) }
-            guard bpp < codec.bitsPerPixelThreshold else { return .notTaken(.bitrateHighEnough) }
+            if let videoBitsPerSecond, videoBitsPerSecond > 0 {
+                guard let bpp else { return .notTaken(.frameRateUnknown) }
+                guard bpp < codec.bitsPerPixelThreshold else { return .notTaken(.bitrateHighEnough) }
+            } else {
+                guard measuresUnknownBitrate else { return .notTaken(.bitrateUnknown) }
+                pending = true
+            }
         }
         guard !wirelessAirPlayRoute else { return .notTaken(.wirelessAirPlayRoute) }
         guard !demuxedAudioLive else { return .notTaken(.demuxedAudioLive) }
         guard !stageFailedEarlier else { return .notTaken(.stageFailedEarlier) }
-        return .taken(DebandPlan(width: width, height: height, codec: codec, mode: mode, bitsPerPixel: bpp))
+        return .taken(DebandPlan(width: width, height: height, codec: codec, mode: mode, bitsPerPixel: bpp,
+                                 pendingMeasurement: pending))
+    }
+
+    /// The decision for a `pendingMeasurement` plan once the software host measured the video bitrate: the
+    /// same bits-per-pixel rule as at load, on the measured rate. `frameRate` is the stream's declared rate,
+    /// else the measured packet rate. The checks the load already made (HDR, route, memory) are not asked
+    /// again.
+    static func decideMeasured(_ plan: DebandPlan, measuredBitsPerSecond: Int64, frameRate: Double?) -> DebandRouteDecision {
+        decide(
+            mode: plan.mode, osSupportsStage: true, width: plan.width, height: plan.height, codec: plan.codec,
+            isSDR: true, isDolbyVision: false, isEightBit420: true,
+            videoBitsPerSecond: measuredBitsPerSecond, frameRate: frameRate,
+            wirelessAirPlayRoute: false, demuxedAudioLive: false, stageFailedEarlier: false)
     }
 
     var plan: DebandPlan? {
@@ -134,6 +158,11 @@ enum DebandRouteDecision: Equatable {
             return nil
         case let .taken(plan):
             let size = "\(plan.width)x\(plan.height), codec \(plan.codec.rawValue)"
+            if plan.pendingMeasurement {
+                return "[Deband] taken: \(size), video bitrate unknown, measuring it over the first "
+                    + String(format: "%.1f", VideoBitrateEstimator.windowSeconds)
+                    + " s, frames pass through until then"
+            }
             switch (plan.mode, plan.bitsPerPixel) {
             case (.lowBitrate, let bpp?):
                 return "[Deband] taken: \(size), " + String(format: "%.2f", bpp)

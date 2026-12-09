@@ -793,6 +793,10 @@ public final class AetherEngine: ObservableObject {
     /// #846: the source frame rate the upscale decision read, which the failure memory is keyed with.
     var sourceUpscaleFrameRate: Double? = nil
 
+    /// The rate the upscale stage's frames arrive at: `sourceUpscaleFrameRate`, doubled where the
+    /// deinterlacer runs once per field. Above 30 fps a plan with an ML pass runs it alone.
+    var sourceUpscaleOutputFrameRate: Double? = nil
+
     /// #846: the routing would have played this session natively, and only the upscale route took it to software.
     var sourceSoftwareOnlyForUpscale = false
 
@@ -1474,6 +1478,25 @@ public final class AetherEngine: ObservableObject {
     /// `disabledReason` set if the stage switches itself off. nil when the stage is not running, and
     /// cleared with the session.
     @Published public internal(set) var activeUpscale: UpscaleStatus?
+
+    /// False while `setPictureEnhancementsEnabled(false)` holds the deband and upscale stages in
+    /// pass-through. Kept across loads of the same engine: it is the viewer's switch, not a session fact.
+    @Published public private(set) var pictureEnhancementsEnabled: Bool = true
+
+    /// Switches the deband and upscale stages off and on in place, without a reload (the stages are per
+    /// frame): off, frames pass through as decoded at the source size and the display scales them; on,
+    /// the stages take frames again. Only the stages the load built can come back, so enhancements a load
+    /// did not take (the option was off) need `reloadAtCurrentPosition(applying:)`. Picture processing
+    /// (HDR tone mapping) is not an enhancement and keeps running. Safe at any time on the main actor,
+    /// before a load included (the next software session starts in this state), and a no-op on a session
+    /// without stages.
+    public func setPictureEnhancementsEnabled(_ enabled: Bool) {
+        guard pictureEnhancementsEnabled != enabled else { return }
+        pictureEnhancementsEnabled = enabled
+        softwareHost?.enhancementSwitches.enhancementsEnabled = enabled
+        EngineLog.emit("[AetherEngine] picture enhancements \(enabled ? "on" : "off"): the deband and upscale "
+                       + "stages \(enabled ? "take" : "pass through") frames", category: .engine)
+    }
 
     /// What the picture processing (`LoadOptions.videoProcessing`, #957) is doing for the current session.
     /// Published on the first processed frame, not when the load decides the route, and again with
@@ -6929,8 +6952,9 @@ public final class AetherEngine: ObservableObject {
                 demuxedAudioLive: SessionOptionCorrection.isDemuxedAudioLive(
                     isLive: options.isLive,
                     hasCompanionAudioReader: (customReader as? LiveIngestSourceInfo)?.companionAudioReader != nil),
-                outputFrameRate: inverseTelecine ? presentationRate : nil)
-        if let line = upscaleDecision.logLine {
+                outputFrameRate: inverseTelecine ? presentationRate : nil,
+                sourceInterlaced: declaredInterlaceRoutesSoftware && !frameSampleRefutesInterlace)
+        if let line = upscaleDecision.logLine(frameRate: sourceUpscaleOutputFrameRate) {
             EngineLog.emit(line, category: .engine)
         }
         sourceUpscalePlan = upscaleDecision.plan
@@ -8727,6 +8751,7 @@ public final class AetherEngine: ObservableObject {
         sourceUpscaleDisabled = nil
         sourceSoftwareOnlyForUpscale = false
         sourceUpscaleFrameRate = nil
+        sourceUpscaleOutputFrameRate = nil
         sourceDebandPlan = nil
         sourceDebandDisabled = false
         sourceDebandFrameRate = nil

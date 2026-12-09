@@ -891,7 +891,9 @@ Everything here is off (or keeps its old behaviour) until you set it. The option
 LoadOptions(upscalesLowResolutionVideo: true)                        // SDR below 1080p, to the display's size
 LoadOptions(upscalesLowResolutionVideo: true, upscaleScaler: .lineArt) // animation only, also takes 1080p and 10-bit SDR
 LoadOptions(upscalesFullHDVideo: true)                               // SDR 1080p, Lanczos-3 to the display's size
+LoadOptions(upscalesFullHDVideo: true, upscalesFullHDWithSuperResolution: true) // experimental: 1080p through VT super resolution
 player.$activeUpscale   // UpscaleStatus?: what the stage is doing, nil while none runs
+player.setPictureEnhancementsEnabled(false)   // deband and upscale pass frames through, no reload
 ```
 
 SDR video below 1080p is scaled up to the display's native size, with VideoToolbox super resolution and MetalFX (#846).
@@ -905,7 +907,11 @@ SDR video below 1080p is scaled up to the display's native size, with VideoToolb
 - **It never stops playback.** A stage that falls behind degrades, then switches itself off. `$activeUpscale` then carries `degraded` or `disabledReason`.
 - **A failing VideoToolbox pass is dropped, not the stage.** Some devices (an A12 Apple TV on tvOS 27.2) report VideoToolbox super resolution and then refuse every frame. MetalFX alone then scales to the same size, and `$activeUpscale` shows `degraded` with `mlScale` nil.
 
-Details in [api.md › upscalesLowResolutionVideo](api.md#upscaleslowresolutionvideo), [upscalesFullHDVideo](api.md#upscalesfullhdvideo) and [upscaleScaler](api.md#upscalescaler).
+Above 30 fps (a 720p50 channel, a 1080i25 one deinterlaced to 50p) a plan with a VideoToolbox pass runs that pass alone and the display scales the rest, because MetalFX does not fit a 50 fps frame on an A15. `upscalesFullHDWithSuperResolution` is experimental: 1080p gets the same VideoToolbox pass where the device offers it, and falls back to Lanczos for the session if it overruns or fails.
+
+Live TV works too, through the software path: a plain MPEG-TS from a URL is taken, a live stream with demuxed audio is not. `setPictureEnhancementsEnabled(_:)` switches the deband and upscale stages off and on without a reload, which is the way to toggle them on a custom live source that cannot be reloaded; `reloadAtCurrentPosition(applying:)` does the rest for a URL source and rejoins a live one at the edge. A source with no declared bitrate has it measured over the first 4 seconds for `debanding: .lowBitrate`.
+
+Details in [api.md › upscalesLowResolutionVideo](api.md#upscaleslowresolutionvideo), [upscalesFullHDVideo](api.md#upscalesfullhdvideo), [upscalesFullHDWithSuperResolution](api.md#upscalesfullhdwithsuperresolution), [picture enhancements switch](api.md#picture-enhancements-switch) and [upscaleScaler](api.md#upscalescaler).
 
 ### Debanding low-bitrate video
 

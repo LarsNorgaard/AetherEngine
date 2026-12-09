@@ -51,7 +51,8 @@ extension AetherEngine {
             videoBitsPerSecond: bitsPerSecond, frameRate: frameRate,
             wirelessAirPlayRoute: wirelessAirPlayRoute, demuxedAudioLive: demuxedAudioLive,
             stageFailedEarlier: sourceDebandDisabled
-                || DebandFailureMemory.contains(width: width, height: height, frameRate: frameRate))
+                || DebandFailureMemory.contains(width: width, height: height, frameRate: frameRate),
+            measuresUnknownBitrate: true)
     }
 
     /// What an in-session rebuild hands the next software host: the plan the load decided, unless the
@@ -81,6 +82,26 @@ extension AetherEngine {
         }
         if stage.disabledReason != nil { latchDebandDisabled(plan: plan) }
         #endif
+    }
+
+    /// The software host measured the video bitrate of a session that had none (`DebandPlan.pendingMeasurement`):
+    /// decide again on it. A source that needs debanding gets the stage turned on without a reload; one
+    /// that does not drops the plan, so a rebuild of the session builds no stage.
+    func handleMeasuredDebandBitrate(_ measurement: VideoBitrateEstimator.Measurement, from host: SoftwarePlaybackHost) {
+        guard softwareHost === host, let pending = sourceDebandPlan, pending.pendingMeasurement else { return }
+        EngineLog.emit(String(format: "[Deband] measured video bitrate %d kbps over %.1f s",
+                              Int(measurement.kbps.rounded()), measurement.seconds), category: .engine)
+        let decision = DebandRouteDecision.decideMeasured(
+            pending, measuredBitsPerSecond: Int64((measurement.kbps * 1000).rounded()),
+            frameRate: sourceDebandFrameRate ?? measurement.framesPerSecond)
+        if let line = decision.logLine { EngineLog.emit(line, category: .engine) }
+        if let plan = decision.plan {
+            sourceDebandPlan = plan
+            host.openPendingDebandStage()
+        } else {
+            sourceDebandPlan = nil
+            host.dropPendingDebandStage()
+        }
     }
 
     private func latchDebandDisabled(plan: DebandPlan) {

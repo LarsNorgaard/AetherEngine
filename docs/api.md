@@ -494,7 +494,7 @@ Both refusals are thrown BEFORE any teardown, so a refused correction leaves the
 | `AetherEngineError.sessionNotReloadable(_:)` | there is no session, or the source is a custom `IOReader` that reported itself non-seekable and cannot be reopened at the current position. Its `SessionReloadRefusal` says which (`.noActiveSession` / `.customSourceNotSeekable`); a correction can also throw the cases below. |
 | `AetherEngineError.sessionNotReloadable(.softwarePathCannotRepresentSource)` | the correction moves a native session onto the software path, and the source's only signal is IPT-PQ-c2 (Dolby Vision HEVC Profile 5 or 20, AV1 Profile 10.0). The software decoders pass that on as YCbCr, so the picture would render green/purple. |
 | `AetherEngineError.sessionNotReloadable(.dualLayerRouteNeedsFreshLoad)` | the correction changes `preferDualLayerDolbyVision` (or `dolbyVisionHandling` or `dualLayerRoute` while the preference is on) on a custom `IOReader` Profile 7 session. The in-place rebuild keeps the route the session was loaded with; call `load()` again with the new option. |
-| `AetherEngineError.sessionNotReloadable(.upscaleRouteNeedsFreshLoad)` | the correction turns `upscalesLowResolutionVideo` or `upscalesFullHDVideo` on, or changes `upscaleScaler` while the former is on (AE#1039), for a custom `IOReader` session. Call `load()` again with the new option. See note 2. |
+| `AetherEngineError.sessionNotReloadable(.upscaleRouteNeedsFreshLoad)` | the correction turns `upscalesLowResolutionVideo`, `upscalesFullHDVideo` or `upscalesFullHDWithSuperResolution` on, or changes `upscaleScaler` while the former is on (AE#1039), for a custom `IOReader` session. Call `load()` again with the new option. See note 2. |
 | `AetherEngineError.sessionNotReloadable(.debandRouteNeedsFreshLoad)` | the correction turns `debanding` on, or switches it between `.lowBitrate` and `.always`, for a custom `IOReader` session. Call `load()` again with the new option. See note 2. |
 | `AetherEngineError.sessionNotReloadable(.videoProcessingRouteNeedsFreshLoad)` | the correction turns `videoProcessing` on, or changes its target while it is on, for a custom `IOReader` session (#957). Call `load()` again with the new option. See note 2. |
 | `AetherEngineError.sessionNotReloadable(.untaggedVideoColorNeedsFreshLoad)` | the correction changes `untaggedVideoColor` for a custom `IOReader` session (AE#1103). Call `load()` again with the new option. See note 2. |
@@ -2003,6 +2003,7 @@ If you need it, say so on the tracker instead of working around it.
 | `$softwarePiPSource` | `SoftwarePiPSource` for sample-buffer PiP on the software path. See [Picture in Picture on the software path](#picture-in-picture-on-the-software-path). |
 | `$softwareDisplaySize` | The rectangle the software path's picture is shown at: the coded size under the decoder's pixel aspect. It follows the stream (not latched), so a mid-stream resolution change reshapes it. nil on every other path. |
 | `$activeUpscale` | `UpscaleStatus?`: what the upscale stage (`LoadOptions.upscalesLowResolutionVideo`, #846, or `upscalesFullHDVideo`) does for this session. See [Upscale status](#upscale-status). |
+| `setPictureEnhancementsEnabled(_:)`, `$pictureEnhancementsEnabled` | Switches the deband and upscale stages to pass-through and back in place, without a reload, and publishes the state (`Bool`, default true). See [Picture enhancements switch](#picture-enhancements-switch). |
 | `$activeVideoProcessing` | `VideoProcessingStatus?`: what the picture processing (`LoadOptions.videoProcessing`, #957) does for this session. See [Picture processing status](#picture-processing-status). |
 | `sourceVideoWidth`, `sourceVideoHeight`, `sourceVideoPixelAspectRatio` | The source's CODED size, and the multiplier that turns it into the presented one (`width * ratio`), read once from the probe. See note 1. |
 | `pictureInPictureActive` | Host-set. Keeps the pipeline and the loopback server alive across a background transition, and keeps the software path decoding video for the window. |
@@ -2970,6 +2971,7 @@ Neither live startup option (`liveStartupGraceSeconds`, `liveStartupSingleSegmen
 | `escalatesToSoftwarePath` | `true` | Whether a failing native session may be rebuilt once on the software path (AE#561). `false` surfaces the failure as `.error` instead, for a host with its own fallback ladder (AE#629). Correctable. See the note below. |
 | `upscalesLowResolutionVideo` | false | Opt in to upscaling SDR video below 1080p to the display's native pixel size (#846). See [`upscalesLowResolutionVideo`](#upscaleslowresolutionvideo). |
 | `upscalesFullHDVideo` | false | Opt in to upscaling SDR 1080p video to the display with Lanczos-3. See [`upscalesFullHDVideo`](#upscalesfullhdvideo). |
+| `upscalesFullHDWithSuperResolution` | false | Experimental. With `upscalesFullHDVideo` on, 1080p gets VideoToolbox super resolution where the device offers it, Lanczos otherwise. See [`upscalesFullHDWithSuperResolution`](#upscalesfullhdwithsuperresolution). |
 | `upscaleScaler` | `.automatic` | The scaler that upscale stage runs. `.lineArt` is a 2x line-art network for animation that also takes 1080p and 10-bit SDR (AE#1039). See [`upscaleScaler`](#upscalescaler). |
 | `videoProcessing` | nil | A `VideoProcessingOptions`: tone map HDR10 titles brighter than the display to its peak (#957). nil is off. See [`videoProcessing`](#videoprocessing). |
 | `deinterlaceMode` | `.auto` | A `DeinterlaceMode` for the software path: the Metal / VideoToolbox graph with a CPU bwdif fallback, or `.software` to force the CPU path. |
@@ -3478,6 +3480,7 @@ The load logs one `[Upscale] taken: <source> -> <target> (<stages>)` / `[Upscale
 - **Switching off.** Repeated failures, or an overrun with nothing left to drop, switch it off for the session (logged once, and published through `$activeUpscale`).
   - A stage that switched itself off stays off for the rest of the session, also across in-session rebuilds (audio switch, background return), and `$activeUpscale` keeps its `disabledReason`.
   - Its plan (source, ML output and target size) is remembered for the process, together with the source frame rate. A later load with the same plan, at that rate or faster, logs `[Upscale] not taken (the stage disabled itself for this plan earlier in this process)`.
+- **High frame rates.** Above 30 fps (the stream's rate, doubled where an interlaced source is deinterlaced once per field: 1080i25 comes out as 1080p50) a plan with a VideoToolbox pass runs that pass alone, at the largest factor the device offers that does not exceed the display. MetalFX from 720p to 2160p takes 17 to 19 ms of GPU on an A15, which does not fit the 18 ms of a 50 fps frame, while the pass takes about 6 to 7 ms. The frame goes out at the ML output size, with the source's pixel aspect, and the display layer scales the rest. The load logs `[Upscale] taken: 1280x720 -> 2560x1440 (ML 2x only, no MetalFX (50 fps), the display scales the rest to 3840x2160)`. At 30 fps or less, and when the rate is unknown, the plan is the ML pass then MetalFX as before. With no factor on offer (or after `MLRefusalMemory`) the plan is MetalFX alone as before. Status: `UpscaleStatus.mlScale` is set, `degraded` is false and `targetSize` is the ML output. If the pass then overruns the frame interval, or fails three times in a row, the stage falls back to Lanczos for the rest of the session (see [`upscalesFullHDWithSuperResolution`](#upscalesfullhdwithsuperresolution)).
 - **Timing log.** For the first ten 48-frame windows of each stage, it logs a per-step timing line (`[Upscale] timing: total ... ms (copy, ml, edge, metal wall / gpu, attach) over 48 frames at ... ms interval`).
   - A host's Debug build compiles the engine without optimisation, and `copy` and `edge` are CPU steps, so they read higher there. `edge` on a 720p source reads about 5 ms on an Apple TV 4K (A15) in a Debug build and about 0.5 ms optimised (AE#1097). Judge a device's budget from a Release build.
 
@@ -3505,6 +3508,16 @@ Opt in to upscaling SDR 1080p video to the display's native pixel size, with Lan
 **How it behaves.** The same stage as the low-resolution one, with the same budget, logs and switch-off. The load logs `[Upscale] taken: 1920x1080 -> 3840x2160 (Lanczos)`, and `UpscaleStatus.scaler` is `.lanczos` with `mlScale` nil. A Lanczos stage that overruns has nothing below it and switches off.
 
 **Correcting it.** A tuning field like `upscalesLowResolutionVideo`, with the same rule on a custom `IOReader` source: turning it on there is refused with `SessionReloadRefusal.upscaleRouteNeedsFreshLoad`, turning it off is honoured in place.
+
+#### `upscalesFullHDWithSuperResolution`
+
+Experimental. `LoadOptions.upscalesFullHDWithSuperResolution: Bool`, default false. Ignored while `upscalesFullHDVideo` is off.
+
+With both on, a 1080p source (the sizes `upscalesFullHDVideo` takes) is taken by the automatic scaler, VideoToolbox super resolution, where `mlScaleFactors` offers a factor above 1 for its size and one fits the display. Otherwise Lanczos runs as before. `UpscaleScaler.automatic` stops at 1080p only for the other options; this one lifts the limit and nothing else does. The plan follows the high-frame-rate rule above: at 24 fps the ML pass is 2x to the display on a 1080p to 2160p source and MetalFX has nothing left to do; above 30 fps the ML pass runs alone.
+
+**Degrading.** An ML stage that sustains an overrun of the frame budget (90% of the frame interval over 48 frames), or fails three passes in a row, falls back to Lanczos for the rest of the session, built off the decode thread while frames pass through. It is logged as `[Upscale] ML over budget (...), degraded to Lanczos 1920x1080 -> 3840x2160` (or `ML pass failed 3 times in a row ...`) and published through `$activeUpscale` with `degraded` true, `scaler` `.lanczos` and `mlScale` nil. A pass that never delivered a frame also stops the process offering ML factors. The same ladder applies to an ML-only plan above 30 fps on a source below 1080p.
+
+**Not taken**, **correcting it** and the costs are those of `upscalesFullHDVideo`. Turning it on is refused on a custom `IOReader` source the same way.
 
 #### `upscaleScaler`
 
@@ -3549,7 +3562,7 @@ Which scaler the upscale stage runs while `upscalesLowResolutionVideo` is on (AE
 | Value | What it takes |
 | --- | --- |
 | `.off` (default) | Nothing. |
-| `.lowBitrate` | An 8-bit SDR source whose video bits per pixel per frame are low for its codec. A source with no known bitrate is left alone. |
+| `.lowBitrate` | An 8-bit SDR source whose video bits per pixel per frame are low for its codec. A source with no declared bitrate has it measured over its first 4 seconds of packets. |
 | `.always` | Every 8-bit SDR source the route accepts, whatever its bitrate. A grainy, high-bitrate source loses its grain. |
 
 `.lowBitrate` compares video bitrate divided by (width x height x frame rate) with a threshold per codec:
@@ -3561,6 +3574,8 @@ Which scaler the upscale stage runs while `upscalesLowResolutionVideo` is on (AE
 
 The numbers are tuned so that a 1080p24 H.264 WEB rip near 10 Mbps (0.20) is debanded and a 1080p Blu-ray at 25 Mbps or more (0.5) is not. The bitrate is the video stream's own declared rate, else the container's rate minus the audio streams' rates, else `LoadOptions.sourceVideoBitrateKbps` (a host that knows the rate from its server sets it).
 
+**A measured bitrate.** When none of the three gives a rate (a live MPEG-TS from a tuner declares none), `.lowBitrate` measures it. The software host sums the sizes of the video packets the demuxer delivers over the first 4 seconds of stream time (the span of their presentation times; a jump of more than 2 s restarts it) and divides. Until then frames pass through undebanded. When the measurement says the source is below the threshold, the stage is turned on in place, with its kernels compiled off the decode thread and no reload; otherwise the plan is dropped. The load logs `[Deband] taken: ..., video bitrate unknown, measuring it over the first 4.0 s, frames pass through until then`, then `[Deband] measured video bitrate 9480 kbps over 4.0 s` and the usual `taken` or `not taken (bitrate is high enough for its codec)` line. The frame rate in the comparison is the stream's declared rate, else the measured packet rate. A source that is measured has to be on the software path for the 4 s, so such a source leaves the native path even when the measurement then says it needs no debanding. `.always` never measures.
+
 **What it costs.**
 
 - The software path. A debanded title moves onto `SoftwarePlaybackHost`, with that path's rules: on tvOS E-AC-3 Atmos plays as a decoded bed, PiP goes through `softwarePiPSource`, no native subtitle renditions.
@@ -3568,7 +3583,7 @@ The numbers are tuned so that a 1080p24 H.264 WEB rip near 10 Mbps (0.20) is deb
 
 **What it does.** One iteration, threshold 3.0, radius 16, grain 4.0 (libplacebo's `PL_DEBAND_DEFAULTS`), per plane: luma at its size, CbCr at its own size, the radius in each plane's own samples. The grain is seeded per sample and per frame, so it does not hold still. The output has the input's pixel format and size. With an upscale option also on, debanding runs first and the upscale stage takes its output.
 
-**Not taken** for HDR (PQ, HLG), Dolby Vision, a source that is not 8-bit 4:2:0, an unknown size, a wireless AirPlay route, a demuxed-audio live stream, and (`.lowBitrate`) an unknown bitrate or frame rate or a bitrate that is high enough. The load logs one line:
+**Not taken** for HDR (PQ, HLG), Dolby Vision, a source that is not 8-bit 4:2:0, an unknown size, a wireless AirPlay route, a demuxed-audio live stream, and (`.lowBitrate`) a declared bitrate with an unknown frame rate, or a bitrate that is high enough (declared or measured). The load logs one line:
 
 - `[Deband] taken: 1920x1080, codec h264, 0.19 bpp (threshold 0.25), libplacebo defaults`
 - `[Deband] not taken (video bitrate unknown)` and the other reasons
@@ -3576,6 +3591,23 @@ The numbers are tuned so that a 1080p24 H.264 WEB rip near 10 Mbps (0.20) is deb
 **How it behaves.** The stage never stops playback. A frame it cannot process is delivered as decoded. Three failures in a row, or a sustained overrun of the frame budget in GPU time, switch it off for the session (`[Deband] disabled: ...`): the session stays on the software path and plays on without it, and later loads of a source at least as large and as fast do not take the route. A timing line (`[Deband] timing: ... ms mean per frame (GPU ... ms)`) is logged once per 48 frames, ten times.
 
 **Correcting it.** A tuning field, correctable through `reloadAtCurrentPosition(applying:)` on a URL source, which re-runs `load()` and decides the route again. On a custom `IOReader` source, turning it on, or switching between `.lowBitrate` and `.always`, is refused with `SessionReloadRefusal.debandRouteNeedsFreshLoad`; turning it off is honoured in place.
+
+#### Picture enhancements switch
+
+`setPictureEnhancementsEnabled(_ enabled: Bool)` on `AetherEngine`, with `@Published public private(set) var pictureEnhancementsEnabled: Bool` (default true). Switches the deband and upscale stages between running and pass-through, in place: no reload, no rebuild, no new load. Off, frames reach the renderer as decoded, at the source size, and the display layer scales them. On, the stages take frames again. The change takes effect on the next frame; frames already in a stage's pipeline are still delivered, in order.
+
+- **Safe at any time on the main actor**, before a load and during one included: the engine keeps the state, and every software host it builds starts in it. It is the viewer's switch, so it survives a new `load()` on the same engine.
+- **It only switches the stages the load built.** A load with an option off built no stage, and turning an option on takes `reloadAtCurrentPosition(applying:)` (a URL source, live included, rejoins at the live edge; a custom `IOReader` source is refused as above). On a custom live source, load with the options on and use this switch.
+- **Picture processing is not an enhancement.** HDR tone mapping keeps running.
+- The session stays on the software path while off. `$activeUpscale` keeps describing the stage, which is idle; read `$pictureEnhancementsEnabled` for whether it runs.
+
+#### Live sessions
+
+Upscaling and debanding work on a live session, a plain MPEG-TS from a URL included, through `SoftwarePlaybackHost`. The order is the deinterlacer (in the decoder), then deband, then upscale. What a live session does not get:
+
+- **A demuxed-audio live stream** (`isLive` with a companion audio reader: an HLS live variant whose audio is a separate rendition) is refused by every stage, as before. The software path has no side-audio merge, so the session would play silent. A live stream with muxed audio is not affected.
+- **A custom `IOReader` live source** keeps the route it was loaded with: `reloadAtCurrentPosition` is refused for a forward-only source (`customSourceNotSeekable`), and turning an option on is refused with `upscaleRouteNeedsFreshLoad` or `debandRouteNeedsFreshLoad`. Load it with the options on and switch with `setPictureEnhancementsEnabled`.
+- A stage that switches itself off on a live session stays on the software path with frames as decoded. It never returns to native.
 
 #### `sourceVideoBitrateKbps`
 

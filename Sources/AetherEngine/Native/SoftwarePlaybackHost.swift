@@ -241,6 +241,39 @@ final class SoftwarePlaybackHost {
     /// for the same reason as `frameUpscaler`.
     private(set) var frameDebander: AnyObject?
 
+    /// What the deband and upscale stages check per frame: the host-wide bypass
+    /// (`AetherEngine.setPictureEnhancementsEnabled`) and a deband plan's pending bitrate measurement.
+    nonisolated let enhancementSwitches = PictureEnhancementSwitches()
+
+    /// Measures the video bitrate from the demuxer's packets for a deband plan that has none
+    /// (`DebandPlan.pendingMeasurement`). Fed from `tapForRecording`, unarmed otherwise.
+    nonisolated let bitrateMeter = VideoBitrateMeter()
+
+    /// Called on the main actor once the meter has its measurement.
+    var onDebandBitrateMeasured: ((VideoBitrateEstimator.Measurement) -> Void)?
+
+    /// The measurement says the deband plan applies: the stage warms its kernels off the decode thread, then
+    /// takes frames. Later handlers of the session (a decoder replaced) build it already open.
+    func openPendingDebandStage() {
+        guard var plan = debandPlan, plan.pendingMeasurement else { return }
+        plan.pendingMeasurement = false
+        debandPlan = plan
+        let switches = enhancementSwitches
+        #if !targetEnvironment(simulator)
+        if #available(tvOS 26, iOS 26, macOS 26, visionOS 26, *), let stage = frameDebander as? FrameDebander {
+            stage.warmUp(on: FrameUpscaler.stageBuildQueue) { switches.debandBitrateSettled = true }
+            return
+        }
+        #endif
+        switches.debandBitrateSettled = true
+    }
+
+    /// The measurement says the source needs no debanding: the stage keeps passing frames through, and
+    /// handlers built later get no stage.
+    func dropPendingDebandStage() {
+        debandPlan = nil
+    }
+
     #if DualLayerDolbyVision
     /// A Dolby Vision Profile 5 plan's per-frame parameters: fed every video packet by the decoder (right
     /// before it decodes, `reset()` on every flush) and asked for by the frame handler. Nil for any other plan.
@@ -1470,7 +1503,11 @@ final class SoftwarePlaybackHost {
             let interval = frameRate.flatMap { $0.isFinite && $0 > 0 ? 1 / $0 : nil } ?? 1.0 / 25
             let stage = FrameDebander(plan: plan, frameInterval: interval)
             frameDebander = stage
-            let pipeline = makeFramePipeline(downstream) { @Sendable buffer, pts, _ in stage.begin(buffer, pts: pts) }
+            let switches = enhancementSwitches
+            let pipeline = makeFramePipeline(downstream) { @Sendable buffer, pts, _ in
+                guard switches.debandRuns else { return .passThrough }
+                return stage.begin(buffer, pts: pts)
+            }
             if let last = framePipeline {
                 last.upstream = pipeline
             } else {
@@ -1546,7 +1583,11 @@ final class SoftwarePlaybackHost {
                                             sizePolicy: upscaleSizePolicy)
             else { return handler }
             frameUpscaler = stage
-            let pipeline = makeFramePipeline(handler) { buffer, pts, _ in stage.begin(buffer, pts: pts) }
+            let switches = enhancementSwitches
+            let pipeline = makeFramePipeline(handler) { buffer, pts, _ in
+                guard switches.upscaleRuns else { return .passThrough }
+                return stage.begin(buffer, pts: pts)
+            }
             framePipeline = pipeline
             return pipeline.frameHandler
         }
@@ -1598,6 +1639,15 @@ final class SoftwarePlaybackHost {
         self.videoStreamIndex = dem.videoStreamIndex
         let vtb = vStream.pointee.time_base
         self.videoTimeBaseSeconds = vtb.den > 0 ? Double(vtb.num) / Double(vtb.den) : 0
+        // A deband plan without a bitrate waits for the meter: frames pass through until it reports.
+        if debandPlan?.pendingMeasurement == true {
+            enhancementSwitches.debandBitrateSettled = false
+            bitrateMeter.arm(streamIndex: dem.videoStreamIndex, timeBase: videoTimeBaseSeconds) { [weak self] measurement in
+                Task { @MainActor [weak self] in self?.onDebandBitrateMeasured?(measurement) }
+            }
+        } else {
+            enhancementSwitches.debandBitrateSettled = true
+        }
         if let codecpar = vStream.pointee.codecpar {
             videoYieldsStills = FrameDecodeContext.yieldsStill(
                 dolbyVisionNoBaseLayer: FrameDecodeContext.isDVNoBaseLayer(codecpar: codecpar))
@@ -5797,6 +5847,8 @@ extension SoftwarePlaybackHost: LiveRecordingHost {
 
     /// Demux thread. Non-blocking by the sink's contract.
     nonisolated func tapForRecording(_ packet: UnsafeMutablePointer<AVPacket>) {
+        bitrateMeter.observe(streamIndex: packet.pointee.stream_index, size: Int(packet.pointee.size),
+                             pts: packet.pointee.pts, dts: packet.pointee.dts)
         recordingSinkLock.lock()
         let sink = recordingSink
         recordingSinkLock.unlock()

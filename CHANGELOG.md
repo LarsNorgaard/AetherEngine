@@ -12,6 +12,17 @@ the public-API contract.
 
 ### Added
 
+- **Upscaling and debanding of live TV.** Four changes for a 720p50 or 1080i25 channel on an Apple TV 4K. Above 30 fps
+  a plan with a VideoToolbox super-resolution pass now runs that pass alone (MetalFX does not fit a 50 fps frame on an
+  A15) and the display scales the rest; the load logs `ML 2x only, no MetalFX (50 fps)`. The new, experimental
+  `LoadOptions.upscalesFullHDWithSuperResolution` gives 1080p the same pass and falls back to Lanczos for the session
+  if it overruns or fails (`[Upscale] ... degraded to Lanczos`). `debanding: .lowBitrate` now measures the video
+  bitrate over the first 4 seconds when the stream, the container and the host give none (a live MPEG-TS declares
+  none): frames pass through until then and the stage turns on in place (`[Deband] measured video bitrate N kbps`).
+  And `AetherEngine.setPictureEnhancementsEnabled(_:)` with `$pictureEnhancementsEnabled` switches the deband and
+  upscale stages off and on without a reload. A plain live MPEG-TS was never refused; a demuxed-audio live stream
+  still is (the software path has no side-audio merge).
+
 - **Debanding for low-bitrate 8-bit SDR video.** Streaming rips and TV recordings show stair steps in skies and
   dark gradients, and blocks in smooth areas. `LoadOptions.debanding` (`.off` by default, `.lowBitrate`, `.always`)
   runs libplacebo's debanding at its defaults, ported to Metal, on the decoded planes. `.lowBitrate` takes a source

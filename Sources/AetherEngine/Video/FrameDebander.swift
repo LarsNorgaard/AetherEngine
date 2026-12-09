@@ -167,6 +167,17 @@ final class FrameDebander: @unchecked Sendable {
         }
     }
 
+    /// Compiles the kernels on `queue` (a cached build is reused by `begin`), then calls `ready`, so a stage
+    /// turned on in the middle of playback does not compile them on the decoder's thread. A build that fails
+    /// calls `ready` too: `begin` then meets the same failure, which counts it and switches the stage off.
+    func warmUp(on queue: DispatchQueue, ready: @escaping @Sendable () -> Void) {
+        let boxed = UncheckedSendable(device)
+        queue.async {
+            if let device = boxed.value { _ = try? DebandKernels.shared(for: device) }
+            ready()
+        }
+    }
+
     private func builtKernels(_ device: MTLDevice) throws -> DebandKernels {
         if let kernels { return kernels }
         if let kernelFailure { throw kernelFailure }
