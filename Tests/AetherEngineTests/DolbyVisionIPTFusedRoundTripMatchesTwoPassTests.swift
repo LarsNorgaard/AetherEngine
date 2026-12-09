@@ -15,7 +15,9 @@ private enum FusedGate {
 
 /// A chain with `DolbyVisionIPTInput` and only pass-through stages or one tone map runs as one kernel
 /// (`dovi_ipt_round_trip`). It must give the same codes as the chain that keeps the RGB texture between
-/// the passes, because the fused kernel rounds each sample to half where that texture would.
+/// the passes, because the fused kernel rounds each sample to half where that texture would. With a tone map
+/// both map on the IPT intensity inside the input kernel; the two-pass chain skips the stage's own
+/// per-channel pass for an IPT input.
 @Suite("Dolby Vision Profile 5 one-kernel chain", .serialized, .offCooperativePoolOneLane, .timeLimit(.minutes(5)),
        .enabled(if: FusedGate.gpuAvailable))
 struct DolbyVisionIPTFusedRoundTripMatchesTwoPassTests {

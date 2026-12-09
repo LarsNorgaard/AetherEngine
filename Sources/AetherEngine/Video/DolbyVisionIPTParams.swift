@@ -112,14 +112,24 @@ struct DolbyVisionIPTParams: Sendable, Equatable {
     /// Base-layer codes (I, Ct, Cp, each 0...1 over the full code range) to PQ-coded BT.2020 RGB, 0...1.
     ///
     /// Reshape, remove the neutral offset, `ycc_to_rgb` (still PQ coded LMS), PQ EOTF, `lms_to_rgb * rgb_to_lms`
-    /// in linear light (1.0 = 10000 nit), negatives clipped, PQ OETF. No tone map: that is the caller's.
-    func reconstructPQ(_ code: SIMD3<Double>) -> SIMD3<Double> {
+    /// in linear light (1.0 = 10000 nit), negatives clipped, PQ OETF. Without `toneMap` there is none: that is
+    /// the caller's. With it, the GPU's mapping on intensity: the curve on I after the offset is removed, the
+    /// chroma components scaled by the same ratio (`FrameChainToneMapParams.mapIntensity`), and each PQ
+    /// channel limited to the curve's `ceiling` at the end.
+    func reconstructPQ(_ code: SIMD3<Double>, toneMap: FrameChainToneMapParams? = nil) -> SIMD3<Double> {
         let m = reshape(code)
-        let sig = m - yccToRGBOffset
+        var sig = m - yccToRGBOffset
+        if let toneMap {
+            let mapped = toneMap.mapIntensity(Float(sig.x))
+            sig = SIMD3(Double(mapped.intensity), sig.y * Double(mapped.chromaScale), sig.z * Double(mapped.chromaScale))
+        }
         let lmsPQ = yccToRGB * sig
         let lin = SIMD3(Self.pqEOTF(lmsPQ.x), Self.pqEOTF(lmsPQ.y), Self.pqEOTF(lmsPQ.z))
         let rgbLin = (Self.lmsToRGB * rgbToLMS) * lin
-        return SIMD3(Self.pqOETF(max(rgbLin.x, 0)), Self.pqOETF(max(rgbLin.y, 0)), Self.pqOETF(max(rgbLin.z, 0)))
+        let pq = SIMD3(Self.pqOETF(max(rgbLin.x, 0)), Self.pqOETF(max(rgbLin.y, 0)), Self.pqOETF(max(rgbLin.z, 0)))
+        guard let toneMap else { return pq }
+        let ceiling = Double(toneMap.ceiling)
+        return SIMD3(min(pq.x, ceiling), min(pq.y, ceiling), min(pq.z, ceiling))
     }
 
     /// The reshaping of all three components, normalised as the composer kernels do: a code `c` is

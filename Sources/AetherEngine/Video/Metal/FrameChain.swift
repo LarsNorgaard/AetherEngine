@@ -45,6 +45,10 @@ final class FrameChain {
     let isRoundTripOnly: Bool
     /// The tone map the round-trip kernel runs on each sample, when a stage fuses one into it.
     private var roundTripToneMap: FrameChainToneMapParams?
+    /// The tone map an input that maps on its own intensity (`FrameChainInput.toneMapsIntensity`) runs in the
+    /// two-pass chain. Its stage (`absorbedStage`) is then skipped: the per-channel pass would map twice.
+    private var inputToneMap: FrameChainToneMapParams?
+    private let absorbedStage: Int?
     private var outputPools: [OSType: CVPixelBufferPool] = [:]
 
     /// Replaces the tone map's params for the encodes that follow (a Dolby Vision scene's own curve). Only
@@ -54,6 +58,7 @@ final class FrameChain {
     /// with `setBytes`, which copies them into the command buffer when called.
     func setToneMap(_ params: FrameChainToneMapParams) {
         if roundTripToneMap != nil { roundTripToneMap = params }
+        if inputToneMap != nil { inputToneMap = params }
         for case let stage as ToneMapStage in stages { stage.setParams(params) }
     }
 
@@ -96,10 +101,20 @@ final class FrameChain {
             && stages.allSatisfy { $0.isIdentity || $0.fusedToneMap != nil }
             && sourceWidth == targetWidth && sourceHeight == targetHeight
         roundTripToneMap = isRoundTripOnly ? toneMaps.first : nil
+        // An input that maps tone itself takes the first tone map stage when only identity stages precede it.
+        var absorbed: Int?
+        if !isRoundTripOnly, input?.toneMapsIntensity == true {
+            for (i, stage) in stages.enumerated() {
+                if stage.fusedToneMap != nil { absorbed = i; break }
+                if !stage.isIdentity { break }
+            }
+        }
+        absorbedStage = absorbed
+        inputToneMap = absorbed.flatMap { stages[$0].fusedToneMap }
         rgb = isRoundTripOnly ? nil : try Self.texture(device, sourceWidth, sourceHeight)
         var size = (sourceWidth, sourceHeight)
         // The one kernel runs a fused stage's arithmetic itself: nothing to allocate.
-        for (i, stage) in stages.enumerated() where !isRoundTripOnly {
+        for (i, stage) in stages.enumerated() where !isRoundTripOnly && i != absorbed {
             let last = i == stages.count - 1
             size = try stage.prepare(io: io, kernels: kernels, input: size,
                                      finalTarget: last ? (targetWidth, targetHeight) : nil)
@@ -196,7 +211,7 @@ final class FrameChain {
         if let rgb {
             if let inputKernel {
                 do {
-                    try inputKernel.encode(enc, luma: iy, chroma: ic, rgb: rgb, io: io)
+                    try inputKernel.encode(enc, luma: iy, chroma: ic, rgb: rgb, toneMap: inputToneMap, io: io)
                 } catch {
                     enc.endEncoding()
                     throw Failure("input kernel failed", underlying: error)
@@ -206,7 +221,7 @@ final class FrameChain {
             }
             var current = rgb
             var written = false
-            for (i, stage) in stages.enumerated() {
+            for (i, stage) in stages.enumerated() where i != absorbedStage {
                 if i == stages.count - 1, stage.encodeFinal(enc, input: current, luma: oy, chroma: oc) {
                     written = true
                 } else {
@@ -301,8 +316,13 @@ protocol FrameChainInput: AnyObject {
     /// allocates anything, so a frame the input cannot take fails cleanly.
     var hasPendingParams: Bool { get }
     /// Throws when it cannot encode; the chain then ends the encoder and fails the frame.
+    /// `toneMap` is given only when `toneMapsIntensity`: the kernel then maps the picture as it writes `rgb`.
     func encode(_ encoder: MTLComputeCommandEncoder, luma: MTLTexture, chroma: MTLTexture, rgb: MTLTexture,
-                io: MetalFrameIO) throws
+                toneMap: FrameChainToneMapParams?, io: MetalFrameIO) throws
+    /// True when the input applies the chain's tone map itself, on the picture's intensity, in `encode` and
+    /// `encodeRoundTrip`. The chain then leaves the tone map stage's own per-channel pass out of the two-pass
+    /// chain. False for an input that leaves the tone map to its stage.
+    var toneMapsIntensity: Bool { get }
     /// True when `encodeRoundTrip` exists, so the chain may run input, tone map and output as one kernel.
     var supportsRoundTrip: Bool { get }
     /// The fused form of `encode` plus the chain's last steps: one thread per 2x2 block reads the input
@@ -317,6 +337,7 @@ protocol FrameChainInput: AnyObject {
 
 @available(tvOS 26, iOS 26, macOS 26, visionOS 26, *)
 extension FrameChainInput {
+    var toneMapsIntensity: Bool { false }
     var supportsRoundTrip: Bool { false }
     func encodeRoundTrip(_ encoder: MTLComputeCommandEncoder, luma: MTLTexture, chroma: MTLTexture,
                          outLuma: MTLTexture, outChroma: MTLTexture, toneMap: FrameChainToneMapParams?,
@@ -652,10 +673,21 @@ enum FrameChainShaderSource {
     struct FrameChainToneMapParams {
         float kneePQ; float xScale; float xOffset; float c0; float c1; float c2; float c3;
     };
-    inline float3 frameChainToneMap(float3 e, constant FrameChainToneMapParams &t) {
-        float3 x = saturate(fma(e, float3(t.xScale), float3(-t.xOffset)));
-        float3 p = fma(fma(fma(float3(t.c3), x, float3(t.c2)), x, float3(t.c1)), x, float3(t.c0));
+    // The scalar form is the curve; the float3 one applies it to each component, so the two cannot drift. The
+    // params come by value so a kernel whose buffer is function-constant guarded can pass a local copy.
+    inline float frameChainToneMapScalar(float e, FrameChainToneMapParams t) {
+        float x = saturate(fma(e, t.xScale, -t.xOffset));
+        float p = fma(fma(fma(t.c3, x, t.c2), x, t.c1), x, t.c0);
         return select(p, e, e < t.kneePQ);
+    }
+    inline float3 frameChainToneMap(float3 e, constant FrameChainToneMapParams &t) {
+        FrameChainToneMapParams q = t;
+        return float3(frameChainToneMapScalar(e.x, q), frameChainToneMapScalar(e.y, q), frameChainToneMapScalar(e.z, q));
+    }
+    // The largest value the curve gives (its roll-off at x = 1, c0 + c1 + c2 + c3). Params that leave every
+    // value as it is (knee above PQ's 1.0, `FrameChainToneMapParams.identity`) have no ceiling below 1.
+    inline float frameChainToneMapCeiling(FrameChainToneMapParams t) {
+        return t.kneePQ <= 1.0f ? (t.c0 + t.c1 + t.c2 + t.c3) : 1.0f;
     }
     // Set for the round-trip kernels that run a fused tone map; its parameters are at buffer 1. Each mapped
     // sample is rounded to half, as the two passes store it, so both give the same picture.

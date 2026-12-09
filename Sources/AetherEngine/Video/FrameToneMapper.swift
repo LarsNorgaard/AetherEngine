@@ -314,7 +314,7 @@ final class FrameToneMapper: @unchecked Sendable {
         excludeNextFromTiming = true
         EngineLog.emit(String(format: "[VideoProcessing] chain %@ for %dx%d: Dolby Vision Profile 5 to PQ, %@%@, %@",
                               rebuilt ? "rebuilt" : "built", width, height,
-                              plan.curve.map { String(format: "tone map %g nit to %g nit", $0.sourcePeakNits,
+                              plan.curve.map { String(format: "tone map %g nit to %g nit, on IPT intensity", $0.sourcePeakNits,
                                                       $0.targetPeakNits) } ?? "no tone map",
                               plan.followsLevel1 ? " following Dolby Vision L1" : "",
                               built.isRoundTripOnly ? "one kernel" : "two passes"),

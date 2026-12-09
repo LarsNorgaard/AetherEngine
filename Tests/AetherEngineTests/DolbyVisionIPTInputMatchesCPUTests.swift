@@ -67,24 +67,39 @@ struct DolbyVisionIPTInputMatchesCPUTests {
     }
 
     /// The reference's PQ RGB for one luma sample, saturated as the chain's RGB texture is.
-    private static func expectedRGB(_ p: DolbyVisionIPTParams, x: Int, y: Int) -> SIMD3<Double> {
+    private static func expectedRGB(_ p: DolbyVisionIPTParams, x: Int, y: Int,
+                                    toneMap: FrameChainToneMapParams? = nil) -> SIMD3<Double> {
         let c = codes(x: x, chromaRow: y / 2)
-        let rgb = p.reconstructPQ(SIMD3(Double(c.i) / 1023, Double(c.ct) / 1023, Double(c.cp) / 1023))
+        let rgb = p.reconstructPQ(SIMD3(Double(c.i) / 1023, Double(c.ct) / 1023, Double(c.cp) / 1023), toneMap: toneMap)
         return SIMD3(min(max(rgb.x, 0), 1), min(max(rgb.y, 0), 1), min(max(rgb.z, 0), 1))
     }
 
-    @Test("the GPU kernel matches the CPU reference to within two codes in luma and four in chroma")
+    /// Without the tone map, then with it on the IPT intensity, in the one-kernel chain and in the two-pass
+    /// one (the input maps in its own kernel and the tone map stage's per-channel pass is skipped). A low
+    /// target puts most of the ramp above the knee. The mapped picture gets one code more of slack, because
+    /// the curve's slope above the knee magnifies the error of the intensity.
+    @Test("the GPU kernel matches the CPU reference to within two codes in luma and four in chroma",
+          arguments: [(false, true), (true, true), (true, false)])
     @available(macOS 26, iOS 26, tvOS 26, visionOS 26, *)
-    func gpuMatchesCPU() throws {
+    func gpuMatchesCPU(toneMapped: Bool, fuses: Bool) throws {
         let params = try #require(DolbyVisionIPTFixture.params())
         let device = try #require(MTLCreateSystemDefaultDevice())
         let queue = try #require(device.makeCommandQueue())
         let ipt = try DolbyVisionIPTInput(device: device)
         ipt.setParams(params)
+        var toneMap: FrameChainToneMapParams?
+        var stage: any FrameChainStage = PassThroughStage()
+        if toneMapped {
+            let master = HDR10StaticMetadata(maxCLL: 1000, maxFALL: 400, masteringPeakNits: 1000, masteringMinNits: 0.005)
+            let curve = try #require(BT2390ToneCurve(sourcePeakNits: 1000, targetPeakNits: 200))
+            stage = ToneMapStage(curve: curve, source: master)
+            toneMap = FrameChainToneMapParams(curve)
+        }
         let chain = try FrameChain(device: device, queue: queue, sourceWidth: Self.size, sourceHeight: Self.size,
-                                   targetWidth: Self.size, targetHeight: Self.size, stages: [PassThroughStage()],
-                                   input: ipt)
-        #expect(chain.isRoundTripOnly)
+                                   targetWidth: Self.size, targetHeight: Self.size, stages: [stage],
+                                   fusesRoundTrip: fuses, input: ipt)
+        #expect(chain.isRoundTripOnly == fuses)
+        let slack = toneMapped ? 1.0 : 0.0
         let input = try Self.makeInput()
         let region = FrameUpscaler.PictureRegion(x: 0, y: 0, width: Self.size, height: Self.size)
         let (out, _) = try chain.process(input, picture: region)
@@ -103,7 +118,7 @@ struct DolbyVisionIPTInputMatchesCPUTests {
         var lumaWhere = "", chromaWhere = ""
         for y in 0..<Self.size {
             for x in 0..<Self.size {
-                let rgb = Self.expectedRGB(params, x: x, y: y)
+                let rgb = Self.expectedRGB(params, x: x, y: y, toneMap: toneMap)
                 let expected = Self.kr * rgb.x + kg * rgb.y + Self.kb * rgb.z
                 // Video range 10-bit: 876 codes of luma over 64...940.
                 let got = (Double(Self.sample(out, plane: 0, index: x, row: y)) - 64) / 876
@@ -117,8 +132,8 @@ struct DolbyVisionIPTInputMatchesCPUTests {
         // Untagged chroma sits on the left luma column, halfway between the block's rows.
         for cy in 0..<(Self.size / 2) {
             for cx in 0..<(Self.size / 2) {
-                let a = Self.expectedRGB(params, x: cx * 2, y: cy * 2)
-                let b = Self.expectedRGB(params, x: cx * 2, y: cy * 2 + 1)
+                let a = Self.expectedRGB(params, x: cx * 2, y: cy * 2, toneMap: toneMap)
+                let b = Self.expectedRGB(params, x: cx * 2, y: cy * 2 + 1, toneMap: toneMap)
                 let mean = (a + b) * 0.5
                 let y = Self.kr * mean.x + kg * mean.y + Self.kb * mean.z
                 let cb = (mean.z - y) / (2 * (1 - Self.kb))
@@ -134,8 +149,8 @@ struct DolbyVisionIPTInputMatchesCPUTests {
             }
         }
         print("[DolbyVisionIPTInputMatchesCPUTests] worst luma \(worstLuma * 1023)/1023, chroma \(worstChroma * 1023)/1023")
-        #expect(worstLuma < 2.0 / 1023, "luma \(worstLuma * 1023) codes at \(lumaWhere)")
-        #expect(worstChroma < 4.0 / 1023, "chroma \(worstChroma * 1023) codes at \(chromaWhere)")
+        #expect(worstLuma < (2.0 + slack) / 1023, "luma \(worstLuma * 1023) codes at \(lumaWhere)")
+        #expect(worstChroma < (4.0 + slack) / 1023, "chroma \(worstChroma * 1023) codes at \(chromaWhere)")
     }
 
     @Test("a chain with the input and no parameters throws, and parameters are used for one frame only")

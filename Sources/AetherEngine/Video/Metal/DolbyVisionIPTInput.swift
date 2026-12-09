@@ -61,6 +61,7 @@ final class DolbyVisionIPTInput: FrameChainInput, @unchecked Sendable {
     /// The input's pipelines: the RGB-texture kernel and the fused round trip without and with the tone map.
     private struct Pipelines {
         let toRGB: MTLComputePipelineState
+        let toRGBToneMapped: MTLComputePipelineState
         let roundTrip: MTLComputePipelineState
         let roundTripToneMapped: MTLComputePipelineState
     }
@@ -93,7 +94,9 @@ final class DolbyVisionIPTInput: FrameChainInput, @unchecked Sendable {
                 return try device.makeComputePipelineState(function: function)
             }
             let roundTrip = DolbyVisionIPTShaderSource.roundTripKernelName
-            return Pipelines(toRGB: try pipeline(DolbyVisionIPTShaderSource.kernelName),
+            let toRGB = DolbyVisionIPTShaderSource.kernelName
+            return Pipelines(toRGB: try pipeline(toRGB, toneMap: false),
+                             toRGBToneMapped: try pipeline(toRGB, toneMap: true),
                              roundTrip: try pipeline(roundTrip, toneMap: false),
                              roundTripToneMapped: try pipeline(roundTrip, toneMap: true))
         }
@@ -214,12 +217,19 @@ final class DolbyVisionIPTInput: FrameChainInput, @unchecked Sendable {
         encoder.setBuffer(lutBuffers[slot], offset: 0, index: 5)
     }
 
+    /// The tone map runs inside the kernels, on the intensity (see `DolbyVisionIPTShaderSource`).
+    var toneMapsIntensity: Bool { true }
+
     /// Encodes the kernel over the whole of `rgb`. The chain has bound its colour parameters at buffer 0
-    /// (the picture origin leads them). Throws when no `setParams` is pending, and consumes what is.
+    /// (the picture origin leads them). With `toneMap` the kernel maps the intensity and writes the result
+    /// (params at buffer 4). Throws when no `setParams` is pending, and consumes what is.
     func encode(_ encoder: MTLComputeCommandEncoder, luma: MTLTexture, chroma: MTLTexture, rgb: MTLTexture,
-                io: MetalFrameIO) throws {
+                toneMap: FrameChainToneMapParams?, io: MetalFrameIO) throws {
         try bindFrame(encoder)
-        FrameChain.dispatch(encoder, pipelines.toRGB, textures: [luma, chroma, rgb], grid: (rgb.width, rgb.height), io: io)
+        if var toneMap {
+            encoder.setBytes(&toneMap, length: MemoryLayout<FrameChainToneMapParams>.size, index: 4)
+        }
+        FrameChain.dispatch(encoder, toneMap == nil ? pipelines.toRGB : pipelines.toRGBToneMapped, textures: [luma, chroma, rgb], grid: (rgb.width, rgb.height), io: io)
     }
 
     var supportsRoundTrip: Bool { true }

@@ -157,6 +157,19 @@ struct FrameChainToneMapParams: Equatable {
         return e < kneePQ ? e : p
     }
 
+    /// The largest value the curve gives (its roll-off at x = 1), `frameChainToneMapCeiling` in the shader.
+    /// Params that leave every value as it is have none below PQ's 1.0.
+    var ceiling: Float { kneePQ <= 1 ? c0 + c1 + c2 + c3 : 1 }
+
+    /// The Profile 5 tone map on intensity, as `dovi_ipt_pq_rgb` evaluates it: the curve applied to the IPT
+    /// intensity `i` and the factor the two chroma components are scaled by (`min(i' / i, i / i')`, never
+    /// below 0, and 1 for `i <= 0`). Below the knee the intensity is unchanged and the factor exactly 1.
+    func mapIntensity(_ i: Float) -> (intensity: Float, chromaScale: Float) {
+        let mapped = apply(i)
+        let scale: Float = i > 0 ? max(min(mapped / i, i / mapped), 0) : 1
+        return (mapped, scale)
+    }
+
     init(_ curve: BT2390ToneCurve) {
         let ks = curve.kneeStart, peak = curve.sourcePeakPQ, m = curve.maxLum
         let rollOff = 1 - ks
