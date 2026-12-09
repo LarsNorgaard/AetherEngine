@@ -89,6 +89,7 @@ enum VideoProcessingRouteDecision: Equatable {
         // base layer, so the engine reconstructs it itself (the load sets the flag only when it can).
         if isDolbyVision {
             guard isDolbyVisionProfile5 else { return .notTaken(.dolbyVision) }
+            guard options.convertsDolbyVisionProfile5 else { return .notTaken(.dolbyVision) }
             guard !displayTakesDolbyVision else { return .notTaken(.dolbyVision) }
             guard displayTakesHDR10 else { return .notTaken(.displayNotHDR10) }
             // The host decodes it with VideoToolbox only: libavcodec would hand the IPT signal on as is too, but

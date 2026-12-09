@@ -3543,7 +3543,7 @@ Which scaler the upscale stage runs while `upscalesLowResolutionVideo` is on (AE
 
 #### `videoProcessing`
 
-Opt in to picture processing for HDR10 titles brighter than the display (#957). A `VideoProcessingOptions` with `targetPeakNits`, the display's peak luminance, and `followsDolbyVisionLevel1` (default true, Dolby Vision Profile 5 only: see [Profile 5 on an HDR10 display](formats.md#profile-5-on-an-hdr10-display)). nil (the default) is off.
+Opt in to picture processing for HDR10 titles brighter than the display (#957). A `VideoProcessingOptions` with `targetPeakNits`, the display's peak luminance, and `followsDolbyVisionLevel1` (default true, Dolby Vision Profile 5 only: see [Profile 5 on an HDR10 display](formats.md#profile-5-on-an-hdr10-display)) and `convertsDolbyVisionProfile5` (default true; false leaves a Profile 5 title to Apple's decoder on the native route and still tone maps HDR10). nil (the default) is off.
 
 **What it costs.** A processed title plays on `SoftwarePlaybackHost`, not AVPlayer:
 
@@ -3642,7 +3642,7 @@ So correcting it through `reloadAtCurrentPosition(applying:)` does nothing. Call
 | `AudioShapingState` | `.off`, `.applied`, `.unavailable`; see `$audioShapingState`. |
 | `UpscaleStatus` | `sourceSize` (the decoded size the stage receives), `mlScale` (the VideoToolbox super-resolution factor; nil when no VideoToolbox pass runs: MetalFX alone, line art or Lanczos), `targetSize` (the delivered size: the source's display aspect fitted into the display), `disabledReason` (set when the stage switched itself off mid-session), `degraded` (see note 3), `scaler` (the `UpscaleScaler` the stage runs). See `$activeUpscale`. |
 | `UpscaleScaler` | `.automatic`, `.lineArt` or `.lanczos`, the scaler `LoadOptions.upscaleScaler` selects (`.lanczos` is also what `upscalesFullHDVideo` runs). See [`upscaleScaler`](#upscalescaler). |
-| `VideoProcessingOptions` | `targetPeakNits`, the display's peak in nit; `followsDolbyVisionLevel1`, whether a Profile 5 title maps each scene from its own Level 1 peak. `LoadOptions.videoProcessing`; see [`videoProcessing`](#videoprocessing). |
+| `VideoProcessingOptions` | `targetPeakNits`, the display's peak in nit; `followsDolbyVisionLevel1`, whether a Profile 5 title maps each scene from its own Level 1 peak; `convertsDolbyVisionProfile5`, whether the engine converts a Profile 5 title at all. `LoadOptions.videoProcessing`; see [`videoProcessing`](#videoprocessing). |
 | `VideoProcessingStatus` | `stages` (`[VideoProcessingStage]`), `sourcePeakNits`, `sourcePeak` (a `ToneMapSourcePeak`), `targetPeakNits`, `convertsDolbyVisionProfile5` (true when Profile 5 frames are reconstructed to PQ first), `disabledReason` (set when the processing switched itself off mid-session). See [Picture processing status](#picture-processing-status). |
 | `VideoProcessingStage` | `.toneMap`, the BT.2390 tone map. |
 | `ToneMapSourcePeak` | `.mastering`, `.maxCLL` or `.dolbyVisionL1`: which of the source's values set the peak the tone map starts from. |

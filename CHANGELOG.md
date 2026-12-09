@@ -12,6 +12,10 @@ the public-API contract.
 
 ### Added
 
+- **A host can leave Dolby Vision Profile 5 to Apple's decoder while still tone mapping HDR10.** `videoProcessing` took
+  every Profile 5 title on an HDR10 display for the engine's own conversion, with no way to opt out of just that.
+  `VideoProcessingOptions.convertsDolbyVisionProfile5` (default true) false plays Profile 5 native, as without
+  `videoProcessing`; HDR10 titles are tone mapped as before.
 - **Dolby Vision Profile 5 to HDR10 follows each scene's own peak.** The tone curve was fixed for the whole
   title, so a dim scene was rolled off as if it were the brightest one. The engine now reads the RPU's Level 1
   `max_pq` per frame: a scene at or below the display's peak passes unchanged, and a brighter one is mapped from

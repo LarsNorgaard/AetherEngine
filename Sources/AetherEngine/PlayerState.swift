@@ -2540,9 +2540,16 @@ public struct VideoProcessingOptions: Sendable, Equatable {
     /// false maps every frame from the title's peak. No effect on other sources.
     public var followsDolbyVisionLevel1: Bool = true
 
-    public init(targetPeakNits: Double, followsDolbyVisionLevel1: Bool = true) {
+    /// Whether the engine itself converts a Dolby Vision Profile 5 title for an HDR10 display (the reconstruction
+    /// and tone map described by `followsDolbyVisionLevel1`). false leaves a Profile 5 title to Apple's decoder on
+    /// the native route, as without `videoProcessing`. HDR10 tone mapping is unaffected.
+    public var convertsDolbyVisionProfile5: Bool = true
+
+    public init(targetPeakNits: Double, followsDolbyVisionLevel1: Bool = true,
+                convertsDolbyVisionProfile5: Bool = true) {
         self.targetPeakNits = targetPeakNits
         self.followsDolbyVisionLevel1 = followsDolbyVisionLevel1
+        self.convertsDolbyVisionProfile5 = convertsDolbyVisionProfile5
     }
 }
 

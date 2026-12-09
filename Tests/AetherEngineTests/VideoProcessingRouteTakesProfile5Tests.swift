@@ -47,6 +47,24 @@ struct VideoProcessingRouteTakesProfile5Tests {
         #expect(plan.sourcePeakNits == 1000)
     }
 
+    @Test func profile5WithTheConversionOffIsLeftToAppleDecoder() {
+        let off = VideoProcessingOptions(targetPeakNits: 1000, convertsDolbyVisionProfile5: false)
+        #expect(Self.decide(options: off) == .notTaken(.dolbyVision))
+        #expect(Self.decide(options: off, params: nil) == .notTaken(.dolbyVision))
+        #expect(Self.decide().plan != nil)
+    }
+
+    @Test func anHDR10TitleIsStillToneMappedWithTheProfile5ConversionOff() {
+        let off = VideoProcessingOptions(targetPeakNits: 1000, convertsDolbyVisionProfile5: false)
+        let declared = HDR10StaticMetadata(maxCLL: 4000, maxFALL: 400, masteringPeakNits: 4000, masteringMinNits: 0.0001)
+        let decision = VideoProcessingRouteDecision.decide(
+            options: off, osSupportsStage: true, isPQ: true, isDolbyVision: false,
+            carriesHDR10Plus: false, displayTakesHDR10: true, declared: declared,
+            width: 3840, height: 2160, isFourTwoZero: true, wirelessAirPlayRoute: false, demuxedAudioLive: false)
+        #expect(decision.plan != nil)
+        #expect(decision.plan?.ipt == false)
+    }
+
     @Test func profile5OnADolbyVisionDisplayKeepsAppleDolbyVision() {
         #expect(Self.decide(displayTakesDolbyVision: true) == .notTaken(.dolbyVision))
     }

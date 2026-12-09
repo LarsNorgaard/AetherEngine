@@ -756,6 +756,8 @@ The session then runs on the software host. Each frame is reconstructed to PQ BT
 
 Set it to false to map every frame from the title's peak.
 
+**Leaving it to Apple.** `VideoProcessingOptions.convertsDolbyVisionProfile5` (default true) false skips this route for Profile 5: the title plays native, as without `videoProcessing`, and Apple's decoder handles it. HDR10 tone mapping stays on. A host uses it to let a user compare Apple's Dolby Vision against this conversion.
+
 **Kept native.**
 
 - A display that takes Dolby Vision always keeps Apple's Dolby Vision (`[VideoProcessing] not taken (Dolby Vision source)`).
