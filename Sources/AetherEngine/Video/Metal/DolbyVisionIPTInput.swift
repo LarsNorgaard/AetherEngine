@@ -71,8 +71,6 @@ final class DolbyVisionIPTInput: FrameChainInput, @unchecked Sendable {
     private let paramBuffers: [MTLBuffer]
     private let mmrBuffers: [MTLBuffer]
     private let lutBuffers: [MTLBuffer]
-    /// The PQ tables (`DolbyVisionPQTables`): constant, so one buffer for every slot, bound at buffer 6.
-    private let pqBuffer: MTLBuffer
     private let lock = NSLock()
     private var slot = 0
     private var pending: DolbyVisionIPTParams?
@@ -132,12 +130,6 @@ final class DolbyVisionIPTInput: FrameChainInput, @unchecked Sendable {
         paramBuffers = try buffers(DoviMetalParams.serializedSize)
         mmrBuffers = try buffers(DoviFelComposer.mmrTableCount * MemoryLayout<Float>.size)
         lutBuffers = try buffers(Self.lutCodes * 3 * MemoryLayout<Float>.size)
-        let pqTable = DolbyVisionPQTables.makeTable()
-        guard let pq = pqTable.withUnsafeBytes({ device.makeBuffer(bytes: $0.baseAddress!, length: $0.count,
-                                                                   options: .storageModeShared) }) else {
-            throw FrameChain.Failure("PQ table buffer not allocated")
-        }
-        pqBuffer = pq
     }
 
     /// Entries per component in the reshaping table (10-bit codes).
@@ -194,7 +186,7 @@ final class DolbyVisionIPTInput: FrameChainInput, @unchecked Sendable {
     }
 
     /// Takes the pending parameters, advances the slot and writes them into that slot's buffers. Binds
-    /// buffers 1 to 3, 5 and 6. Throws when nothing is pending.
+    /// buffers 1 to 3 and 5. Throws when nothing is pending.
     private func bindFrame(_ encoder: MTLComputeCommandEncoder) throws {
         lock.lock()
         guard let params = pending else {
@@ -220,7 +212,6 @@ final class DolbyVisionIPTInput: FrameChainInput, @unchecked Sendable {
         encoder.setBuffer(mmrBuffers[slot], offset: 0, index: 2)
         encoder.setBytes(&m, length: MemoryLayout<DoviIPTMatrices>.size, index: 3)
         encoder.setBuffer(lutBuffers[slot], offset: 0, index: 5)
-        encoder.setBuffer(pqBuffer, offset: 0, index: 6)
     }
 
     /// Encodes the kernel over the whole of `rgb`. The chain has bound its colour parameters at buffer 0
