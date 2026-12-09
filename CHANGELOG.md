@@ -15,7 +15,10 @@ the public-API contract.
 - **Dolby Vision Profile 5 is tone mapped on intensity, not per RGB channel.** The roll-off ran on each PQ channel
   after the conversion, which shifted hue and desaturated bright, saturated colours. It now runs on the IPT
   intensity before the conversion, and the chroma follows by the same ratio. Below the knee the picture is
-  unchanged. HDR10 and HLG tone mapping is as before.
+  unchanged.
+- **HDR10 is tone mapped on intensity too.** The roll-off ran on each PQ channel, which shifted hue and desaturated
+  bright, saturated colours. It now runs on the ICtCp intensity (BT.2100), the chroma follows by the same ratio and
+  each channel is limited to the curve's top. A picture below the knee in every channel is unchanged to the code.
 - **A host can leave Dolby Vision Profile 5 to Apple's decoder while still tone mapping HDR10.** `videoProcessing` took
   every Profile 5 title on an HDR10 display for the engine's own conversion, with no way to opt out of just that.
   `VideoProcessingOptions.convertsDolbyVisionProfile5` (default true) false plays Profile 5 native, as without

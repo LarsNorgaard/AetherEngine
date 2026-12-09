@@ -667,27 +667,74 @@ enum FrameChainShaderSource {
         float sitingX; float sitingY;
     };
 
-    // AE#957: BT2390ToneCurve.map on each PQ-coded component, its spline as one cubic (FrameChainToneMapParams).
-    // Both sides of the knee are computed and one is picked, so the cost does not depend on the picture.
-    // Below the knee the value comes back unchanged.
+    // AE#957: BT2390ToneCurve.map on the PQ-coded picture's ICtCp intensity, its spline as one cubic
+    // (FrameChainToneMapParams). Both sides of the knee are computed and one is picked, so the cost does not
+    // depend on the picture. A picture below the knee comes back unchanged.
     struct FrameChainToneMapParams {
         float kneePQ; float xScale; float xOffset; float c0; float c1; float c2; float c3;
     };
-    // The scalar form is the curve; the float3 one applies it to each component, so the two cannot drift. The
+    // The scalar form is the curve, which the intensity map below and the Profile 5 kernels apply to I. The
     // params come by value so a kernel whose buffer is function-constant guarded can pass a local copy.
     inline float frameChainToneMapScalar(float e, FrameChainToneMapParams t) {
         float x = saturate(fma(e, t.xScale, -t.xOffset));
         float p = fma(fma(fma(t.c3, x, t.c2), x, t.c1), x, t.c0);
         return select(p, e, e < t.kneePQ);
     }
-    inline float3 frameChainToneMap(float3 e, constant FrameChainToneMapParams &t) {
-        FrameChainToneMapParams q = t;
-        return float3(frameChainToneMapScalar(e.x, q), frameChainToneMapScalar(e.y, q), frameChainToneMapScalar(e.z, q));
-    }
     // The largest value the curve gives (its roll-off at x = 1, c0 + c1 + c2 + c3). Params that leave every
     // value as it is (knee above PQ's 1.0, `FrameChainToneMapParams.identity`) have no ceiling below 1.
     inline float frameChainToneMapCeiling(FrameChainToneMapParams t) {
         return t.kneePQ <= 1.0f ? (t.c0 + t.c1 + t.c2 + t.c3) : 1.0f;
+    }
+    // SMPTE ST 2084 for one component: PQ code 0...1 to linear light (1.0 = 10000 nit) and back. Fast powr
+    // (exp2 of log2) instead of pow; zero is selected out, because powr(0, y) goes through log2(0) = -inf.
+    inline float frameChainPow(float x, float y) {
+        return select(0.0f, powr(x, y), x > 0.0f);
+    }
+    inline float frameChainPQEOTF(float e) {
+        const float m1 = 0.1593017578125f, m2 = 78.84375f;
+        const float c1 = 0.8359375f, c2 = 18.8515625f, c3 = 18.6875f;
+        float ep = frameChainPow(max(e, 0.0f), 1.0f / m2);
+        float num = max(ep - c1, 0.0f);
+        float den = max(c2 - c3 * ep, 1e-6f);
+        return frameChainPow(num / den, 1.0f / m1);
+    }
+    inline float frameChainPQOETF(float l) {
+        const float m1 = 0.1593017578125f, m2 = 78.84375f;
+        const float c1 = 0.8359375f, c2 = 18.8515625f, c3 = 18.6875f;
+        float lm = frameChainPow(max(l, 0.0f), m1);
+        return frameChainPow((c1 + c2 * lm) / (1.0f + c3 * lm), m2);
+    }
+    // The tone map of a PQ-coded BT.2020 picture, on the ICtCp intensity (ITU-R BT.2100): the curve maps I and
+    // the two chroma components are scaled by the same ratio, min(I' / I, I / I'), so hue and saturation hold
+    // where a per-channel map would shift them. The forward matrices are BT.2100's (LMS rows over 4096, then
+    // ICtCp rows over 4096); the inverses are exact fractions of them, `ICtCpMatrices` in BT2390ToneCurve.swift.
+    // A picture entirely below the knee comes back as it was, without the conversion. A saturated colour whose
+    // intensity is under the knee while one channel is over it is only limited to the curve's ceiling.
+    inline float3 frameChainToneMap(float3 e, constant FrameChainToneMapParams &t) {
+        FrameChainToneMapParams q = t;
+        if (all(e < float3(q.kneePQ))) { return e; }
+        float3 lin = float3(frameChainPQEOTF(e.x), frameChainPQEOTF(e.y), frameChainPQEOTF(e.z));
+        float3 lms = float3(dot(float3(0.412109375f, 0.52392578125f, 0.06396484375f), lin),
+                            dot(float3(0.166748046875f, 0.720458984375f, 0.11279296875f), lin),
+                            dot(float3(0.024169921875f, 0.075439453125f, 0.900390625f), lin));
+        float3 lp = float3(frameChainPQOETF(lms.x), frameChainPQOETF(lms.y), frameChainPQOETF(lms.z));
+        float i = dot(float3(0.5f, 0.5f, 0.0f), lp);
+        float ct = dot(float3(1.61376953125f, -3.323486328125f, 1.709716796875f), lp);
+        float cp = dot(float3(4.378173828125f, -4.24560546875f, -0.132568359375f), lp);
+        float i2 = frameChainToneMapScalar(i, q);
+        float s = i > 0.0f ? max(min(i2 / i, i / i2), 0.0f) : 1.0f;
+        ct *= s;
+        cp *= s;
+        float3 lp2 = float3(i2 + 0.008609037038f * ct + 0.111029625003f * cp,
+                            i2 - 0.008609037038f * ct - 0.111029625003f * cp,
+                            i2 + 0.560031335711f * ct - 0.320627174987f * cp);
+        float3 lms2 = float3(frameChainPQEOTF(lp2.x), frameChainPQEOTF(lp2.y), frameChainPQEOTF(lp2.z));
+        float3 rgb = float3(dot(float3(3.436606694333f, -2.506452118656f, 0.069845424323f), lms2),
+                            dot(float3(-0.791329555599f, 1.983600451792f, -0.192270896193f), lms2),
+                            dot(float3(-0.025949899691f, -0.098913714712f, 1.124863614402f), lms2));
+        rgb = max(rgb, 0.0f);
+        float3 pq = saturate(float3(frameChainPQOETF(rgb.x), frameChainPQOETF(rgb.y), frameChainPQOETF(rgb.z)));
+        return min(pq, float3(frameChainToneMapCeiling(q)));
     }
     // Set for the round-trip kernels that run a fused tone map; its parameters are at buffer 1. Each mapped
     // sample is rounded to half, as the two passes store it, so both give the same picture.

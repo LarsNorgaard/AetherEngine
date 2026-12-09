@@ -170,6 +170,44 @@ struct FrameChainToneMapParams: Equatable {
         return (mapped, scale)
     }
 
+    /// The tone map of a PQ-coded BT.2020 RGB triple on its ICtCp intensity, as `frameChainToneMap` evaluates it
+    /// in the shader: below the knee in every channel the triple comes back as it is; otherwise I goes
+    /// through the curve, Ct and Cp are scaled by `mapIntensity`'s factor, and the result is converted back,
+    /// clamped to 0 in linear light, saturated and limited to `ceiling`.
+    func mapRGB(_ e: SIMD3<Float>) -> SIMD3<Float> {
+        if e.x < kneePQ && e.y < kneePQ && e.z < kneePQ { return e }
+        let lin = SIMD3(Self.pqEOTF(e.x), Self.pqEOTF(e.y), Self.pqEOTF(e.z))
+        let lms = ICtCpMatrices.rgbToLMS * lin
+        let lp = SIMD3(Self.pqOETF(lms.x), Self.pqOETF(lms.y), Self.pqOETF(lms.z))
+        let ictcp = ICtCpMatrices.lmsPQToICtCp * lp
+        let (i2, s) = mapIntensity(ictcp.x)
+        let back = ICtCpMatrices.ictcpToLMSPQ * SIMD3(i2, ictcp.y * s, ictcp.z * s)
+        let lms2 = SIMD3(Self.pqEOTF(back.x), Self.pqEOTF(back.y), Self.pqEOTF(back.z))
+        let rgb = ICtCpMatrices.lmsToRGB * lms2
+        let pq = SIMD3(Self.pqOETF(max(rgb.x, 0)), Self.pqOETF(max(rgb.y, 0)), Self.pqOETF(max(rgb.z, 0)))
+        let top = ceiling
+        return SIMD3(min(min(max(pq.x, 0), 1), top), min(min(max(pq.y, 0), 1), top), min(min(max(pq.z, 0), 1), top))
+    }
+
+    /// SMPTE ST 2084 for one component in Float, `frameChainPQEOTF` / `frameChainPQOETF` in the shader.
+    static func pqEOTF(_ e: Float) -> Float {
+        let m1: Float = 0.1593017578125, m2: Float = 78.84375
+        let c1: Float = 0.8359375, c2: Float = 18.8515625, c3: Float = 18.6875
+        let ep = e > 0 ? powf(e, 1 / m2) : 0
+        let num = max(ep - c1, 0)
+        let den = max(c2 - c3 * ep, 1e-6)
+        let x = num / den
+        return x > 0 ? powf(x, 1 / m1) : 0
+    }
+
+    static func pqOETF(_ l: Float) -> Float {
+        let m1: Float = 0.1593017578125, m2: Float = 78.84375
+        let c1: Float = 0.8359375, c2: Float = 18.8515625, c3: Float = 18.6875
+        let lm = l > 0 ? powf(l, m1) : 0
+        let x = (c1 + c2 * lm) / (1 + c3 * lm)
+        return x > 0 ? powf(x, m2) : 0
+    }
+
     init(_ curve: BT2390ToneCurve) {
         let ks = curve.kneeStart, peak = curve.sourcePeakPQ, m = curve.maxLum
         let rollOff = 1 - ks
@@ -234,4 +272,32 @@ struct SceneToneMapSelector {
         cached = selection
         return (selection, changed)
     }
+}
+
+/// The matrices `FrameChainToneMapParams.mapRGB` and the shader's `frameChainToneMap` convert with (ITU-R BT.2100
+/// table 7 and 9), as three rows each. The forward ones are the standard's integers over 4096, exact in Float.
+/// The inverses are the exact inverses of those: the cofactor matrix over the determinant, worked in rational
+/// arithmetic (det of RGB to LMS is 1562665/8388608, det of LMS' to ICtCp 129174029/16777216) and rounded to
+/// twelve digits, which the shader carries. `FrameChainToneMapOnICtCpIntensityTests` checks forward times
+/// inverse against the identity.
+enum ICtCpMatrices {
+    struct Matrix3 {
+        var r0: SIMD3<Float>, r1: SIMD3<Float>, r2: SIMD3<Float>
+        static func * (m: Matrix3, v: SIMD3<Float>) -> SIMD3<Float> {
+            SIMD3((m.r0 * v).sum(), (m.r1 * v).sum(), (m.r2 * v).sum())
+        }
+    }
+
+    static let rgbToLMS = Matrix3(r0: SIMD3(0.412109375, 0.52392578125, 0.06396484375),
+                                  r1: SIMD3(0.166748046875, 0.720458984375, 0.11279296875),
+                                  r2: SIMD3(0.024169921875, 0.075439453125, 0.900390625))
+    static let lmsToRGB = Matrix3(r0: SIMD3(3.436606694333, -2.506452118656, 0.069845424323),
+                                  r1: SIMD3(-0.791329555599, 1.983600451792, -0.192270896193),
+                                  r2: SIMD3(-0.025949899691, -0.098913714712, 1.124863614402))
+    static let lmsPQToICtCp = Matrix3(r0: SIMD3(0.5, 0.5, 0),
+                                      r1: SIMD3(1.61376953125, -3.323486328125, 1.709716796875),
+                                      r2: SIMD3(4.378173828125, -4.24560546875, -0.132568359375))
+    static let ictcpToLMSPQ = Matrix3(r0: SIMD3(1, 0.008609037038, 0.111029625003),
+                                      r1: SIMD3(1, -0.008609037038, -0.111029625003),
+                                      r2: SIMD3(1, 0.560031335711, -0.320627174987))
 }

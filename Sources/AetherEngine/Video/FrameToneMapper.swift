@@ -362,7 +362,7 @@ final class FrameToneMapper: @unchecked Sendable {
         chainSize = (width, height)
         chainSource = source
         EngineLog.emit(String(format: "[VideoProcessing] chain %@ for %dx%d: tone map %g nit (%@) to %g nit, "
-                              + "knee at %.0f nit, %@", rebuilt ? "rebuilt" : "built", width, height,
+                              + "knee at %.0f nit, on ICtCp intensity, %@", rebuilt ? "rebuilt" : "built", width, height,
                               curve.sourcePeakNits, peak.from.rawValue, target, curve.kneeNits,
                               built.isRoundTripOnly ? "one kernel" : "two passes"),
                        category: .swPlayback)
