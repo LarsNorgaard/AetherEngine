@@ -2447,6 +2447,7 @@ extension AetherEngine {
         host.dolbyVisionHandling = sessionDolbyVisionHandling
         host.preferDualLayerDolbyVision = loadedOptions.preferDualLayerDolbyVision
         host.upscalePlan = upscaleRebuild.plan
+        host.debandPlan = debandPlanForRebuild
         host.upscaleSizePolicy = UpscaleSizePolicy(loadedOptions)
         host.videoProcessingPlan = processingRebuild.plan
         host.elType = elType ?? sourceElType
@@ -2700,6 +2701,7 @@ extension AetherEngine {
         #endif
         if let status = upscaleRebuild.status { activeUpscale = status }
         wireUpscaleStatus(from: host)
+        wireDebandStatus(from: host)
         if let status = processingRebuild.status { activeVideoProcessing = status }
         wireVideoProcessingStatus(from: host)
         // The audio route is settled by `load`: an object-audio one keeps the HDMI link in Atmos.

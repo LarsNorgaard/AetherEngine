@@ -42,4 +42,13 @@ enum FrameChainOutputAttachments {
         CVBufferSetAttachment(output, kCVImageBufferContentLightLevelInfoKey,
                               values.contentLightLevel as CFData, .shouldPropagate)
     }
+
+    /// For a stage whose output has the input's size and layout (the deband stage): every attachment the
+    /// input carries goes over as it is, the clean aperture included.
+    static func carryAll(from input: CVPixelBuffer, to output: CVPixelBuffer) {
+        CVBufferRemoveAllAttachments(output)
+        if let attachments = CVBufferCopyAttachments(input, .shouldPropagate) {
+            CVBufferSetAttachments(output, attachments, .shouldPropagate)
+        }
+    }
 }

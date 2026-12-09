@@ -12,6 +12,12 @@ the public-API contract.
 
 ### Added
 
+- **Debanding for low-bitrate 8-bit SDR video.** Streaming rips and TV recordings show stair steps in skies and
+  dark gradients, and blocks in smooth areas. `LoadOptions.debanding` (`.off` by default, `.lowBitrate`, `.always`)
+  runs libplacebo's debanding at its defaults, ported to Metal, on the decoded planes. `.lowBitrate` takes a source
+  below 0.25 bits per pixel per frame (0.13 for HEVC, VP9 and AV1) and uses `sourceVideoBitrateKbps` when the
+  container declares no rate. It moves the title onto the software path, runs before any upscale stage, and never
+  touches HDR or Dolby Vision. The load logs `[Deband] taken` or `[Deband] not taken (reason)`.
 - **Dolby Vision Profile 5 is tone mapped on intensity, not per RGB channel.** The roll-off ran on each PQ channel
   after the conversion, which shifted hue and desaturated bright, saturated colours. It now runs on the IPT
   intensity before the conversion, and the chroma follows by the same ratio. Below the knee the picture is

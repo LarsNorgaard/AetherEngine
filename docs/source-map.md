@@ -68,6 +68,7 @@ Which file owns what, folder by folder. Paths are relative to `Sources/AetherEng
 | `AetherEngine+RetainedSessionCache.swift` | `discardRetainedSessionCache()` and `retainedSessionCacheBytes`, the host's handle on the kept segment cache (AE#1095). |
 | `AetherEngine+Prewarm.swift` | `prewarmDualLayerDolbyVision()` (compiles the FEL composer's shaders ahead of time) and `prewarm(url:...)`, the source warm (#551). |
 | `AetherEngine+Upscale.swift` | #846: the load's side of the upscale stage. Reads probe, display and device once per load; publishes the stage's status. |
+| `AetherEngine+Deband.swift` | The load's side of the deband stage: reads the probe once per load, builds the decision, and latches the stage off for the session when it fails. |
 | `AetherEngine+InverseTelecine.swift` | #853: the load's inverse telecine decision, taken before the display criteria; a rebuild reuses its session's decision. |
 | `AetherEngine+VideoProcessing.swift` | #957: the load's side of the picture processing (`LoadOptions.videoProcessing`). Reads the probe's stream once per load; publishes the stage's status and latches its disable. |
 | `AetherEngine+Recording.swift` | `startRecording(to:)` / stop: records the playing live stream from the connection the session already holds (AE#560). |
@@ -653,6 +654,9 @@ Notes:
 | `IFrameJPEGBuilder.swift` | AE#682: one keyframe as a Motion JPEG fragment, for sources whose own keyframes AVKit will not show. |
 | `IFramePayloadCache.swift` | AE#682: byte-capped on-disk cache of keyframe payloads read for the rendition. |
 | `FrameUpscaler.swift` | The per-frame upscale stage (#846): optional VT super resolution, then MetalFX, with overrun fallback. `UpscaleBenchmarkStage` builds the same stage for the benchmark. |
+| `FrameDebander.swift` | The per-frame deband stage: libplacebo's debanding as Metal kernels (`DebandShaderSource`) on the luma and CbCr planes of an 8-bit 4:2:0 frame, with failure and overrun switch-off. |
+| `DebandReference.swift` | The same debanding arithmetic on the CPU, with libplacebo's constants and source commit; the tests check the kernels' maths against it. |
+| `DebandRouteDecision.swift` | Whether a load debands: the codec bitrate thresholds, the bitrate sources, the plan and the process-wide failure memory. |
 | `PipelinedFrameStage.swift` | AE#957: runs a per-frame GPU stage with two frames in flight, delivered in decode order; `settle()` delivers them after a decoder flush; `.drop` frees a frame's slot without delivering it. Also runs the software decoder's 10-bit AV1 conversion. `EncodedGPUWork` is one frame's uncommitted command buffer. |
 | `FrameToneMapper.swift` | #957: the per-frame picture processing stage: a frame chain with the tone map, rebuilt for a frame's own metadata, with the overrun and HDR10+ switch-off; for a Profile 5 plan, the IPT input in place of the YCbCr conversion (`FrameIPTParams` carries a frame's parameters). |
 | `BT2390ToneCurve.swift` | AE#957: the BT.2390 tone curve from a source peak to a target peak on PQ values (the CPU reference), the PQ conversions, which source value sets the peak (`ToneMapSourcePeak`), and the curve's shader parameters. |

@@ -1,0 +1,90 @@
+import Foundation
+import AetherLibavformat
+import AetherLibavcodec
+import AetherLibavutil
+
+/// The load's side of the deband stage. The decision reads the probe once per load; the stage's own
+/// events decide what happens when it fails.
+extension AetherEngine {
+
+    /// `outputFrameRate` overrides the stream's rate where the frames come out at another one (inverse
+    /// telecine), as for the upscale decision. `audioBitsPerSecond` are the audio streams' declared rates,
+    /// which the container-rate fallback subtracts.
+    func debandRouteDecision(
+        options: LoadOptions, probe: Demuxer?, videoStream: UnsafeMutablePointer<AVStream>?,
+        audioBitsPerSecond: [Int64], dvProfile: Int?, wirelessAirPlayRoute: Bool, demuxedAudioLive: Bool,
+        outputFrameRate: Double? = nil
+    ) -> DebandRouteDecision {
+        // Spares the off case everything below.
+        guard options.debanding != .off else { return .notTaken(.preferenceOff) }
+
+        var width = 0, height = 0
+        var frameRate: Double?
+        var codec = DebandCodec.other
+        var isSDR = true
+        var isEightBit420 = true
+        var streamBitRate: Int64 = 0
+        if let stream = videoStream, let cp = stream.pointee.codecpar {
+            width = Int(cp.pointee.width)
+            height = Int(cp.pointee.height)
+            frameRate = outputFrameRate ?? Self.detectFrameRate(stream: stream)
+            codec = DebandCodec(codecID: cp.pointee.codec_id)
+            isSDR = UpscaleRouteDecision.isSDR(colorTransfer: cp.pointee.color_trc)
+            isEightBit420 = UpscaleRouteDecision.isEightBit420(
+                pixelFormat: cp.pointee.format, bitsPerRawSample: cp.pointee.bits_per_raw_sample)
+            streamBitRate = probe?.declaredBitrate(stream: stream) ?? 0
+        }
+        let bitsPerSecond = DebandBitrate.resolve(
+            videoStreamBitsPerSecond: streamBitRate, containerBitsPerSecond: probe?.bitRate ?? 0,
+            audioStreamBitsPerSecond: audioBitsPerSecond, hostHintKbps: options.sourceVideoBitrateKbps)
+
+        var osSupportsStage = false
+        if #available(tvOS 26, iOS 26, macOS 26, visionOS 26, *) {
+            // The stage is not built for the simulator, which therefore counts as a device without it.
+            #if !targetEnvironment(simulator)
+            osSupportsStage = true
+            #endif
+        }
+        return DebandRouteDecision.decide(
+            mode: options.debanding, osSupportsStage: osSupportsStage, width: width, height: height, codec: codec,
+            isSDR: isSDR, isDolbyVision: dvProfile != nil, isEightBit420: isEightBit420,
+            videoBitsPerSecond: bitsPerSecond, frameRate: frameRate,
+            wirelessAirPlayRoute: wirelessAirPlayRoute, demuxedAudioLive: demuxedAudioLive,
+            stageFailedEarlier: sourceDebandDisabled
+                || DebandFailureMemory.contains(width: width, height: height, frameRate: frameRate))
+    }
+
+    /// What an in-session rebuild hands the next software host: the plan the load decided, unless the
+    /// option was turned off since or the stage switched itself off.
+    var debandPlanForRebuild: DebandPlan? {
+        guard loadedOptions.debanding != .off, !sourceDebandDisabled else { return nil }
+        return sourceDebandPlan
+    }
+
+    /// Connects the stage `host`'s load built to the session. A failure latches the stage off for the
+    /// session (`sourceDebandDisabled`) and for the process (`DebandFailureMemory`); playback goes on, on
+    /// the software path it is already on, with the frames as decoded. What the stage did before the
+    /// handler existed (the first frame decodes under pause) is caught up.
+    func wireDebandStatus(from host: SoftwarePlaybackHost) {
+        #if !targetEnvironment(simulator)
+        guard #available(tvOS 26, iOS 26, macOS 26, visionOS 26, *),
+              let stage = host.frameDebander as? FrameDebander else { return }
+        // Weak both ways: the host owns the stage, which owns this handler (the plan is a copy).
+        let plan = stage.plan
+        stage.onEvent = { [weak self, weak host] event in
+            Task { @MainActor in
+                guard let self, let host, self.softwareHost === host else { return }
+                switch event {
+                case .disabled: self.latchDebandDisabled(plan: plan)
+                }
+            }
+        }
+        if stage.disabledReason != nil { latchDebandDisabled(plan: plan) }
+        #endif
+    }
+
+    private func latchDebandDisabled(plan: DebandPlan) {
+        sourceDebandDisabled = true
+        DebandFailureMemory.record(width: plan.width, height: plan.height, frameRate: sourceDebandFrameRate)
+    }
+}

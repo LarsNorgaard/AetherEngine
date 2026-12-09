@@ -796,6 +796,16 @@ public final class AetherEngine: ObservableObject {
     /// #846: the routing would have played this session natively, and only the upscale route took it to software.
     var sourceSoftwareOnlyForUpscale = false
 
+    /// The deband plan the load decided, carried to every software host this session builds.
+    var sourceDebandPlan: DebandPlan? = nil
+
+    /// Set when the session's deband stage disabled itself, so no later host of the session builds one again.
+    /// The session stays on the software path and plays on without the stage.
+    var sourceDebandDisabled = false
+
+    /// The source frame rate the deband decision read, which the failure memory is keyed with.
+    var sourceDebandFrameRate: Double? = nil
+
     /// #846: the load generation whose disabled stage still owes the return to the native path.
     /// #957: the picture processing owes it the same way (`nativeReturnOwedBy` names which).
     var upscaleNativeReturnOwed: UInt64? = nil
@@ -6926,6 +6936,30 @@ public final class AetherEngine: ObservableObject {
         sourceUpscalePlan = upscaleDecision.plan
         sourceSoftwareOnlyForUpscale = sourceUpscalePlan != nil && !useSoftwarePath
         if sourceUpscalePlan != nil { useSoftwarePath = true }
+        // Debanding, the same place and the same reason: it only ever adds the software path. It does not
+        // take a source the other stages hold back from the native path (HDR is excluded by its own check).
+        let debandDecision: DebandRouteDecision
+        if options.debanding == .off {
+            debandDecision = .notTaken(.preferenceOff)
+        } else {
+            let debandVideoStream = probeOpened ? probe.stream(at: probe.videoStreamIndex) : nil
+            debandDecision = debandRouteDecision(
+                options: options, probe: probeOpened ? probe : nil,
+                videoStream: debandVideoStream,
+                audioBitsPerSecond: probedAudioTracks.map { $0.bitrate },
+                dvProfile: detectedDVProfileNum,
+                wirelessAirPlayRoute: wirelessAirPlayRoute,
+                demuxedAudioLive: SessionOptionCorrection.isDemuxedAudioLive(
+                    isLive: options.isLive,
+                    hasCompanionAudioReader: (customReader as? LiveIngestSourceInfo)?.companionAudioReader != nil),
+                outputFrameRate: inverseTelecine ? presentationRate : nil)
+            sourceDebandFrameRate = debandVideoStream.flatMap { Self.detectFrameRate(stream: $0) }
+        }
+        if let line = debandDecision.logLine {
+            EngineLog.emit(line, category: .engine)
+        }
+        sourceDebandPlan = debandDecision.plan
+        if sourceDebandPlan != nil { useSoftwarePath = true }
         // #957: the same place and the same reason as the upscale route. The two never both take a source:
         // one wants SDR, the other HDR10. The route reads the settled panel, so a load that may take it
         // settles the panel here (AE#348's gate otherwise still runs beside a VOD load).
@@ -7040,7 +7074,7 @@ public final class AetherEngine: ObservableObject {
                 isSeekable: probe.isSourceSeekable,
                 hostAskedForSoftware: options.preferredDecodePath == .software,
                 softwareOnlyStage: dualLayerDecision.isTaken || multiviewCarriage || containerStereoType != nil
-                    || sourceUpscalePlan != nil || sourceVideoProcessingPlan != nil,
+                    || sourceUpscalePlan != nil || sourceDebandPlan != nil || sourceVideoProcessingPlan != nil,
                 softwareCannotRepresent: cannotRepresent)
             let decision = AirPlayTranscodeDecision.decide(
                 enabled: true, source: source,
@@ -7073,7 +7107,7 @@ public final class AetherEngine: ObservableObject {
         // interlaced stream as it is rather than no picture.
         if options.transcodesVideoForAirPlayReceiver, videoTranscodeCodec == nil, useSoftwarePath,
            options.preferredDecodePath != .software,
-           sourceUpscalePlan == nil, sourceVideoProcessingPlan == nil,
+           sourceUpscalePlan == nil, sourceDebandPlan == nil, sourceVideoProcessingPlan == nil,
            VideoRoutingPolicy.declaredInterlaceYieldsToAirPlayReceiver(
                declaredInterlaceRoutesSoftware: declaredInterlaceRoutesSoftware && !frameSampleRefutesInterlace,
                airPlayVideoReceiver: airPlayVideoReceiver) {
@@ -8693,6 +8727,9 @@ public final class AetherEngine: ObservableObject {
         sourceUpscaleDisabled = nil
         sourceSoftwareOnlyForUpscale = false
         sourceUpscaleFrameRate = nil
+        sourceDebandPlan = nil
+        sourceDebandDisabled = false
+        sourceDebandFrameRate = nil
         sourceVideoProcessingPlan = nil
         sourceVideoProcessingDisabled = nil
         sourceSoftwareOnlyForVideoProcessing = false

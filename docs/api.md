@@ -495,6 +495,7 @@ Both refusals are thrown BEFORE any teardown, so a refused correction leaves the
 | `AetherEngineError.sessionNotReloadable(.softwarePathCannotRepresentSource)` | the correction moves a native session onto the software path, and the source's only signal is IPT-PQ-c2 (Dolby Vision HEVC Profile 5 or 20, AV1 Profile 10.0). The software decoders pass that on as YCbCr, so the picture would render green/purple. |
 | `AetherEngineError.sessionNotReloadable(.dualLayerRouteNeedsFreshLoad)` | the correction changes `preferDualLayerDolbyVision` (or `dolbyVisionHandling` or `dualLayerRoute` while the preference is on) on a custom `IOReader` Profile 7 session. The in-place rebuild keeps the route the session was loaded with; call `load()` again with the new option. |
 | `AetherEngineError.sessionNotReloadable(.upscaleRouteNeedsFreshLoad)` | the correction turns `upscalesLowResolutionVideo` or `upscalesFullHDVideo` on, or changes `upscaleScaler` while the former is on (AE#1039), for a custom `IOReader` session. Call `load()` again with the new option. See note 2. |
+| `AetherEngineError.sessionNotReloadable(.debandRouteNeedsFreshLoad)` | the correction turns `debanding` on, or switches it between `.lowBitrate` and `.always`, for a custom `IOReader` session. Call `load()` again with the new option. See note 2. |
 | `AetherEngineError.sessionNotReloadable(.videoProcessingRouteNeedsFreshLoad)` | the correction turns `videoProcessing` on, or changes its target while it is on, for a custom `IOReader` session (#957). Call `load()` again with the new option. See note 2. |
 | `AetherEngineError.sessionNotReloadable(.untaggedVideoColorNeedsFreshLoad)` | the correction changes `untaggedVideoColor` for a custom `IOReader` session (AE#1103). Call `load()` again with the new option. See note 2. |
 | `AetherEngineError.sessionNotReloadable(.demuxedAudioLiveIsNativeOnly)` | the correction moves a demuxed-audio live session onto the software path. The side-audio merge does not exist there, so it would play silent. |
@@ -3540,6 +3541,45 @@ Which scaler the upscale stage runs while `upscalesLowResolutionVideo` is on (AE
 - `UpscaleStatus.scaler` is `.lineArt`, and `mlScale` is nil.
 
 **Correcting it.** A tuning field, correctable through `reloadAtCurrentPosition(applying:)` on a URL source. On a custom `IOReader` source, switching it while `upscalesLowResolutionVideo` stays on is refused with `SessionReloadRefusal.upscaleRouteNeedsFreshLoad`, because the in-place rebuild keeps the session's plan.
+
+#### `debanding`
+
+`LoadOptions.debanding: DebandMode`, default `.off`. Smooths banding (stair steps in skies, fog and dark gradients) and the blocks a starved encode leaves in smooth areas, on 8-bit SDR video. It is [libplacebo](https://code.videolan.org/videolan/libplacebo)'s debanding at its default settings, ported to Metal (`DebandShaderSource`, LGPL-2.1), and it runs on the decoded planes before any colour conversion or scaling.
+
+| Value | What it takes |
+| --- | --- |
+| `.off` (default) | Nothing. |
+| `.lowBitrate` | An 8-bit SDR source whose video bits per pixel per frame are low for its codec. A source with no known bitrate is left alone. |
+| `.always` | Every 8-bit SDR source the route accepts, whatever its bitrate. A grainy, high-bitrate source loses its grain. |
+
+`.lowBitrate` compares video bitrate divided by (width x height x frame rate) with a threshold per codec:
+
+| Codec | Debanded below |
+| --- | --- |
+| H.264, MPEG-2, VC-1, MPEG-4 Part 2, anything else | 0.25 bits per pixel |
+| HEVC, VP9, AV1 | 0.13 bits per pixel |
+
+The numbers are tuned so that a 1080p24 H.264 WEB rip near 10 Mbps (0.20) is debanded and a 1080p Blu-ray at 25 Mbps or more (0.5) is not. The bitrate is the video stream's own declared rate, else the container's rate minus the audio streams' rates, else `LoadOptions.sourceVideoBitrateKbps` (a host that knows the rate from its server sets it).
+
+**What it costs.**
+
+- The software path. A debanded title moves onto `SoftwarePlaybackHost`, with that path's rules: on tvOS E-AC-3 Atmos plays as a decoded bed, PiP goes through `softwarePiPSource`, no native subtitle renditions.
+- One extra pass over each frame, a few texture reads per sample, and one extra frame-sized buffer, because the stage reads neighbouring samples and cannot write in place. It runs in its own two-deep GPU pipeline.
+
+**What it does.** One iteration, threshold 3.0, radius 16, grain 4.0 (libplacebo's `PL_DEBAND_DEFAULTS`), per plane: luma at its size, CbCr at its own size, the radius in each plane's own samples. The grain is seeded per sample and per frame, so it does not hold still. The output has the input's pixel format and size. With an upscale option also on, debanding runs first and the upscale stage takes its output.
+
+**Not taken** for HDR (PQ, HLG), Dolby Vision, a source that is not 8-bit 4:2:0, an unknown size, a wireless AirPlay route, a demuxed-audio live stream, and (`.lowBitrate`) an unknown bitrate or frame rate or a bitrate that is high enough. The load logs one line:
+
+- `[Deband] taken: 1920x1080, codec h264, 0.19 bpp (threshold 0.25), libplacebo defaults`
+- `[Deband] not taken (video bitrate unknown)` and the other reasons
+
+**How it behaves.** The stage never stops playback. A frame it cannot process is delivered as decoded. Three failures in a row, or a sustained overrun of the frame budget in GPU time, switch it off for the session (`[Deband] disabled: ...`): the session stays on the software path and plays on without it, and later loads of a source at least as large and as fast do not take the route. A timing line (`[Deband] timing: ... ms mean per frame (GPU ... ms)`) is logged once per 48 frames, ten times.
+
+**Correcting it.** A tuning field, correctable through `reloadAtCurrentPosition(applying:)` on a URL source, which re-runs `load()` and decides the route again. On a custom `IOReader` source, turning it on, or switching between `.lowBitrate` and `.always`, is refused with `SessionReloadRefusal.debandRouteNeedsFreshLoad`; turning it off is honoured in place.
+
+#### `sourceVideoBitrateKbps`
+
+`LoadOptions.sourceVideoBitrateKbps: Int?`, default nil. The source's video bitrate in kilobits per second, for a host that knows it from its server. `debanding == .lowBitrate` uses it only when the container declares no video bitrate of its own. It has no effect on any other option.
 
 #### `videoProcessing`
 

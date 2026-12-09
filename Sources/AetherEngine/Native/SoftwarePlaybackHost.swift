@@ -233,6 +233,14 @@ final class SoftwarePlaybackHost {
     /// loosely for the same reason as `frameUpscaler`.
     private(set) var frameToneMapper: AnyObject?
 
+    /// Set by the load before `load(demuxer:...)`; non-nil runs the deband stage on every decoded frame,
+    /// ahead of the upscale stage when there is one.
+    var debandPlan: DebandPlan?
+
+    /// The stage built for the current deband plan (a `FrameDebander`), nil when none was. Typed loosely
+    /// for the same reason as `frameUpscaler`.
+    private(set) var frameDebander: AnyObject?
+
     #if DualLayerDolbyVision
     /// A Dolby Vision Profile 5 plan's per-frame parameters: fed every video packet by the decoder (right
     /// before it decodes, `reset()` on every flush) and asked for by the frame handler. Nil for any other plan.
@@ -1444,6 +1452,36 @@ final class SoftwarePlaybackHost {
         #endif
     }
 
+    /// `handler` wrapped in the deband stage when a plan is set and the stage builds, with the upscale
+    /// stage (`upscaledFrameHandler`) behind it. Two pipelines in a row: the deband stage delivers into the
+    /// upscaler's, and `framePipeline` stays the last of them, whose `settle()` settles the first (`upstream`).
+    /// The deband output is one extra frame-sized buffer per frame (the stage reads neighbours, so it cannot
+    /// write in place). Never with a picture processing plan (HDR), and never for the dual-layer decoder.
+    func debandedFrameHandler(
+        _ handler: @escaping DecodedFrameHandler,
+        decoder: any VideoDecodingPipeline,
+        frameRate: Double?
+    ) -> DecodedFrameHandler {
+        frameDebander = nil
+        let downstream = upscaledFrameHandler(handler, decoder: decoder, frameRate: frameRate)
+        guard let plan = debandPlan, videoProcessingPlan == nil, !Self.isDualLayer(decoder) else { return downstream }
+        #if !targetEnvironment(simulator)
+        if #available(tvOS 26, iOS 26, macOS 26, visionOS 26, *) {
+            let interval = frameRate.flatMap { $0.isFinite && $0 > 0 ? 1 / $0 : nil } ?? 1.0 / 25
+            let stage = FrameDebander(plan: plan, frameInterval: interval)
+            frameDebander = stage
+            let pipeline = makeFramePipeline(downstream) { @Sendable buffer, pts, _ in stage.begin(buffer, pts: pts) }
+            if let last = framePipeline {
+                last.upstream = pipeline
+            } else {
+                framePipeline = pipeline
+            }
+            return pipeline.frameHandler
+        }
+        #endif
+        return downstream
+    }
+
     /// #846: `handler` wrapped in the upscale stage when a plan is set and a stage builds, else unchanged.
     /// Never for the dual-layer decoder (FEL sources are HDR and refused upstream).
     /// #957: the picture processing stage the same way for its own plan (HDR10 only, so never both).
@@ -1797,7 +1835,7 @@ final class SoftwarePlaybackHost {
             ? deinterlaceConfig.sourceFrameRate.framesPerSecond.map { $0 * 0.8 }
             : AetherEngine.detectFrameRate(stream: vStream)
         installIPTFrameTap(stream: vStream)
-        let onFrame = upscaledFrameHandler(baseOnFrame, decoder: videoDecoder, frameRate: stagedFrameRate)
+        let onFrame = debandedFrameHandler(baseOnFrame, decoder: videoDecoder, frameRate: stagedFrameRate)
         Self.prepareForPlayback(videoDecoder)
 
         if vStream.pointee.codecpar?.pointee.codec_id == AV_CODEC_ID_VP9 {

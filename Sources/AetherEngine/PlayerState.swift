@@ -732,6 +732,34 @@ public struct LoadOptions: Sendable, Equatable {
     /// Default false. A tuning field like `upscalesLowResolutionVideo`.
     public var upscalesFullHDVideo: Bool = false
 
+    /// Debanding of 8-bit SDR video (libplacebo's `pl_shader_deband` at its defaults, ported to Metal):
+    /// smooths stair steps in skies, fog and dark gradients, and the blocks of a starved encode, and adds a
+    /// little grain so the result does not re-band. `.off` (the default) leaves the source alone.
+    /// `.lowBitrate` takes only a source whose video bits per pixel per frame are low for its codec (below
+    /// 0.25 for H.264, MPEG-2, VC-1 and MPEG-4, below 0.13 for HEVC, VP9 and AV1; a 1080p24 H.264 WEB rip near
+    /// 10 Mbps is taken, a 1080p Blu-ray at 25 Mbps is not), and a source whose bitrate is unknown is left
+    /// alone. `.always` takes every eligible source, grain-rich ones included, which it would smooth.
+    ///
+    /// What it costs: a debanded title plays on `SoftwarePlaybackHost`, not AVPlayer, with the same limits
+    /// as the upscale stages (no AVPlayer Picture in Picture, less over AirPlay, an E-AC-3 Atmos track plays
+    /// as its channel bed). Each frame also costs one extra pass over the picture, a few texture reads per
+    /// sample. HDR (PQ, HLG), Dolby Vision, sources that are not 8-bit 4:2:0, a wireless AirPlay route and a
+    /// demuxed-audio live stream keep their usual route; the load logs one `[Deband]` line saying which.
+    /// It runs before the upscale stages when both are on. The stage never stops playback: a frame it
+    /// cannot process is delivered as decoded, and repeated failures or a sustained overrun of the frame
+    /// budget switch it off for the session. Default `.off`.
+    ///
+    /// A tuning field: `reloadAtCurrentPosition(applying:)` carries a change on a URL source, which
+    /// re-runs `load()` and re-decides the route. On a custom `IOReader` source turning it on is refused
+    /// with `SessionReloadRefusal.debandRouteNeedsFreshLoad`; turning it off is honoured in place.
+    public var debanding: DebandMode = .off
+
+    /// The source's video bitrate in kilobits per second, for hosts that know it from their server (a
+    /// Jellyfin item's media source, say). Used by `debanding == .lowBitrate` only when the container
+    /// declares no video bitrate of its own (neither the video stream's nor the container's minus audio).
+    /// nil (the default) leaves the engine with what the container says.
+    public var sourceVideoBitrateKbps: Int? = nil
+
     /// Opt in to picture processing for HDR10 titles brighter than the display (#957). nil (the default)
     /// is off.
     ///
@@ -1554,6 +1582,8 @@ public struct LoadOptions: Sendable, Equatable {
         upscalesLowResolutionVideo: Bool = false,
         upscaleScaler: UpscaleScaler = .automatic,
         upscalesFullHDVideo: Bool = false,
+        debanding: DebandMode = .off,
+        sourceVideoBitrateKbps: Int? = nil,
         videoProcessing: VideoProcessingOptions? = nil,
         matchContentEnabled: Bool = true,
         panelIsInHDRMode: Bool = false,
@@ -1642,6 +1672,8 @@ public struct LoadOptions: Sendable, Equatable {
         self.upscalesLowResolutionVideo = upscalesLowResolutionVideo
         self.upscaleScaler = upscaleScaler
         self.upscalesFullHDVideo = upscalesFullHDVideo
+        self.debanding = debanding
+        self.sourceVideoBitrateKbps = sourceVideoBitrateKbps
         self.videoProcessing = videoProcessing
         self.matchContentEnabled = matchContentEnabled
         self.panelIsInHDRMode = panelIsInHDRMode
@@ -2452,6 +2484,16 @@ func makeResamplerOutputLayout(_ channels: Int32, into layout: inout AVChannelLa
                        + "which no CoreAudio tag matches (#401)", category: .swPlayback)
     }
     av_channel_layout_default(&layout, channels)
+}
+
+/// Which sources `LoadOptions.debanding` smooths.
+public enum DebandMode: String, Sendable, CaseIterable {
+    /// No debanding (the default).
+    case off
+    /// Only 8-bit SDR sources whose video bitrate is low for their codec.
+    case lowBitrate
+    /// Every 8-bit SDR source the route accepts, whatever its bitrate.
+    case always
 }
 
 /// The scaler the upscale stage runs (`LoadOptions.upscaleScaler`, AE#1039).

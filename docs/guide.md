@@ -907,6 +907,21 @@ SDR video below 1080p is scaled up to the display's native size, with VideoToolb
 
 Details in [api.md › upscalesLowResolutionVideo](api.md#upscaleslowresolutionvideo), [upscalesFullHDVideo](api.md#upscalesfullhdvideo) and [upscaleScaler](api.md#upscalescaler).
 
+### Debanding low-bitrate video
+
+```swift
+LoadOptions(debanding: .lowBitrate, sourceVideoBitrateKbps: 9_800)  // only sources that are starved for their codec
+LoadOptions(debanding: .always)                                     // every 8-bit SDR source
+```
+
+Low-bitrate 8-bit streams show stair steps in skies and dark gradients. `debanding` smooths them with libplacebo's debanding, ported to Metal, and adds a little grain so they do not come back. `.lowBitrate` leaves a good Blu-ray alone. Pass `sourceVideoBitrateKbps` when your server knows the rate and the container may not say.
+
+- **It moves the title onto the software path,** with that path's rules, like the upscale options.
+- **HDR and Dolby Vision are never debanded.** The load logs one `[Deband]` line saying whether the stage runs and why not.
+- **It never stops playback.** A stage that fails or falls behind switches itself off for the session.
+
+Details in [api.md › debanding](api.md#debanding).
+
 ### Tone mapping HDR10 to the display's peak
 
 ```swift

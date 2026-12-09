@@ -88,6 +88,9 @@ final class PipelinedFrameStage: @unchecked Sendable {
     static let settleTimeout = 0.5
 
     let depth: Int
+    /// The pipeline whose frames this one takes in, when a stage runs before it (the deband stage ahead of
+    /// the upscaler). Set once, right after both are built.
+    var upstream: PipelinedFrameStage?
     /// True when a frame whose GPU work failed (its completion returns nil) is dropped, not delivered as
     /// the original: for a picture the renderer cannot show undecoded (Dolby Vision Profile 5's IPT).
     let dropsFailedGPUFrames: Bool
@@ -206,6 +209,8 @@ final class PipelinedFrameStage: @unchecked Sendable {
     /// Delivers every frame still in flight, then returns. Call it after a decoder flush or drain, never
     /// from the delivery itself.
     func settle() {
+        // A stage ahead of this one (the deband stage before an upscaler) delivers into it: it settles first.
+        upstream?.settle()
         if undelivered.wait(timeout: .now() + settleTimeout) == .timedOut {
             lock.lock(); let left = entries.count; lock.unlock()
             EngineLog.emit("[FramePipeline] settle: \(left) frame(s) still in flight after "

@@ -33,6 +33,19 @@ final class DocumentedConstantsTests: XCTestCase {
         assertDocumented("to the other readers of the same source for 60 s", docs)
     }
 
+    /// docs/api.md (debanding) quotes the bits-per-pixel thresholds of `LoadOptions.debanding == .lowBitrate`.
+    func testDebandBitrateThresholdsMatchDocumentation() throws {
+        for codec in [DebandCodec.h264, .mpeg2, .vc1, .mpeg4, .other] {
+            XCTAssertEqual(codec.bitsPerPixelThreshold, 0.25)
+        }
+        for codec in [DebandCodec.hevc, .vp9, .av1] {
+            XCTAssertEqual(codec.bitsPerPixelThreshold, 0.13)
+        }
+        let docs = try documentation()
+        assertDocumented("| H.264, MPEG-2, VC-1, MPEG-4 Part 2, anything else | 0.25 bits per pixel |", docs)
+        assertDocumented("| HEVC, VP9, AV1 | 0.13 bits per pixel |", docs)
+    }
+
     func testDetourBlockBudgetMatchesDocumentation() throws {
         let docs = try documentation()
         XCTAssertEqual(AVIOReader.detourFetchBudgetSeconds, 4)
