@@ -4,6 +4,7 @@ import Foundation
 import Testing
 @testable import AetherEngine
 
+@available(tvOS 26, iOS 26, macOS 26, visionOS 26, *)
 @Suite("Dolby Vision Profile 5 reshaping table")
 struct DolbyVisionIPTReshapeTableMatchesCurveTests {
     private static func table(_ curve: DoviPolynomialParams, blMax: UInt32) -> [Float]? {
