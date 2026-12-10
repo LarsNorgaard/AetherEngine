@@ -639,6 +639,7 @@ For most remote HLS you do not choose the route; the engine does. This table sho
 | A live remote `m3u8` on the default (loopback) path | Rerouted onto the live ingest (#363) |
 | A non-live remote `m3u8` on the default (loopback) path | Rerouted onto the AVPlayer bypass (#154) |
 | A finished MPEG-TS playlist AVPlayer refuses, or one loaded with `preferredDecodePath: .software` | Played on the software host from the seekable TS ingest, seeks included (AE#990) |
+| The same for a recording still being written (`#EXT-X-PLAYLIST-TYPE:EVENT`, no `EXT-X-ENDLIST` yet), loaded with `isLive: false` | The same route; `duration` grows until `EXT-X-ENDLIST` (AE#1249) |
 
 **`nativeRemoteHLS`.** Pair it with `isLive: true`. On this path `LoadOptions.httpHeaders` go into the `AVURLAsset`, so origins that require per-stream `Referer`, `User-Agent` or `Authorization` headers (common for IPTV) work too.
 
@@ -860,6 +861,21 @@ The frame observer is called once per packaged video frame, with both axes at on
 - It runs on the producer's pump thread, in **decode** order. With B-frames, `source` is therefore not monotonic: sort before using it as a list of frame boundaries.
 - `epoch` rises strictly and process-wide. A restart and a `load()` both continue the sequence. So "a higher epoch retires my older entries" separates one item's frames from the next.
 
+### Per-frame HDR metadata
+
+`setVideoPacketMetadataObserver` hands you each video packet's Dolby Vision RPU and HDR10+ payload, for an info panel or an analysis tool. You no longer need to open and demux the file a second time.
+
+```swift
+player.setVideoPacketMetadataObserver { packet in
+    packet.sourceSeconds; packet.isKeyframe; packet.doviRPU; packet.hdr10Plus; packet.epoch
+}
+```
+
+- You get the metadata as the file carries it. A Profile 7 RPU stays Profile 7, even though the engine plays it as 8.1, and a frame without an RPU reads nil.
+- Like the frame observer, it runs on the pump thread in decode order, and a seek reports a range again under a newer `epoch`. Key your table by `sourceSeconds` and keep the newest epoch.
+- Native path only, H.264 and HEVC only. An AV1 source reports nil in both fields.
+- When you install it mid-session under the FEL curve fold, the few packets the fold already buffered are not reported.
+
 ### Software path
 
 ```swift
@@ -971,7 +987,7 @@ player.setAudioShaping(AudioShaping(loudnessTargetLUFS: -23))   // raise quiet f
 
 **This lifts quietly mastered films to a target loudness.** The film is measured as it plays (BS.1770 / EBU R128) and raised by the difference, at most 18 dB. It is never lowered (AE#1036). The target is clamped to -36 to -12 LUFS.
 
-- **Any active shaping needs PCM** (decoded audio). A stream-copied track, Atmos and every lossless bitstream included, is decoded while shaping is on, so Atmos leaves as a plain channel bed. On a setup with a receiver, offer it as a choice, not as a default.
+- **Any active shaping needs PCM** (decoded audio). A stream-copied track is decoded while shaping is on. With `objectAudioRendering` on and no channel cap, Atmos (TrueHD, DTS:X, E-AC-3 JOC) is rendered into its speaker bed and shaped there, heights included; otherwise it leaves as a plain channel bed. On a setup with a receiver, offer it as a choice, not as a default.
 - **Every change is a reload** that keeps the session. `$audioShapingState` says whether shaping applies; on `.remoteBypass` it reads `.unavailable`.
 - The same `AudioShaping` also carries the channel cap, the dialogue lift and night mode.
 
@@ -1001,7 +1017,7 @@ player.setAudioShaping(AudioShaping(maxChannels: 2, lfeMixDB: 0))   // fold 5.1/
 **A stereo downmix drops the LFE by default.** On a 2.1 system behind a stereo link (TV to a stereo streamer or DAC with a subwoofer) that leaves the sub quiet in exactly the scenes a film puts its weight into. `lfeMixDB` mixes the LFE into left and right instead, 3 dB below the value on each side (AE#1044).
 
 - It needs the cap. Without `maxChannels` nothing is folded, and the value alone does not count as active shaping.
-- It costs what any active shaping costs: the track is decoded to PCM, so Atmos leaves as its channel bed. Offer it as an off-by-default switch.
+- It costs what any active shaping costs: the track is decoded to PCM, and with a cap Atmos leaves as its channel bed. Offer it as an off-by-default switch.
 
 Details in [formats.md › Audio shaping](formats.md#audio-shaping).
 

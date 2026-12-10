@@ -611,6 +611,9 @@ public struct LoadOptions: Sendable, Equatable {
     /// for every other one, decided once the source is open. It is the per-library form of the same
     /// choice: "play my UHD Blu-ray rips as HDR10" without losing Dolby Vision on streaming-style 8.1.
     public var dolbyVisionHandling: DolbyVisionHandling
+    /// What playback does with HDR10+ in the video stream. `.keep` is the default. `.strip` presents an
+    /// H.264 / HEVC stream as plain HDR10. See `HDR10PlusHandling` for the cases it does not cover.
+    public var hdr10PlusHandling: HDR10PlusHandling
 
     /// What to show a video stream as when it carries no colour description at all (AE#1103). Some
     /// IPTV and re-encoded files are HDR10 with every tag stripped (no VUI colour, no HDR SEI, no
@@ -1470,6 +1473,20 @@ public struct LoadOptions: Sendable, Equatable {
     /// rate). See `DeinterlaceFieldRate`.
     public var deinterlaceFieldRate: DeinterlaceFieldRate = .field
 
+    /// AE#1230, opt-in: the hardware deinterlacer is `bwdecomb_videotoolbox` instead of
+    /// `bwdif_videotoolbox`. It is bwdif plus a per-block check that weaves a block's two fields
+    /// back together where they come from one picture (30p shows and progressive series sent as
+    /// 1080i or 480i, film with offset field pairs), so those keep their full vertical detail in
+    /// motion. True interlace gets bwdif's output. The output rate does not change.
+    ///
+    /// Off (default) changes nothing. On, it applies wherever `bwdif_videotoolbox` runs except under
+    /// inverse telecine, which keeps `bwdif_videotoolbox`, and only on an Apple7 (A14 and later) or Mac2
+    /// GPU. Without the filter in the linked FFmpeg build, on an older GPU, or when it fails to build
+    /// or errors, the session runs `bwdif_videotoolbox` as before.
+    /// It takes about twice `bwdif_videotoolbox`'s wall time per 1080i frame on an M1 Max and has
+    /// not been timed on an Apple TV yet. `VideoDeinterlace.filter` names the filter that runs.
+    public var deinterlaceDecomb: Bool = false
+
     /// Inverse telecine for hard-telecined film on the software path (#853): `.auto` (default)
     /// decides from a load-time sample, `.off` always deinterlaces, `.force` always matches fields.
     /// While it runs the output is 23.976 fps whatever `deinterlaceFieldRate` says. See
@@ -1505,7 +1522,11 @@ public struct LoadOptions: Sendable, Equatable {
     /// with `dolbyVisionUnplayableOnSoftwarePath` rather than decoding as YCbCr and rendering
     /// green/purple, and a demuxed-audio live source still fails rather than playing silent.
     /// `nativeRemoteHLS` is a different route entirely (AVPlayer plays the remote playlist, nothing
-    /// is demuxed), so this has nothing to act on there and the engine says so in the log.
+    /// is demuxed), so this has nothing to act on there and the engine says so in the log. The one
+    /// exception is an unencrypted MPEG-TS playlist: a finite one (AE#990) or a growing
+    /// `#EXT-X-PLAYLIST-TYPE:EVENT` one, a recording still being written (AE#1249), moves onto the
+    /// engine's TS ingest and decodes in software. A growing recording loads with `isLive: false`; its
+    /// `duration` grows until the playlist carries `EXT-X-ENDLIST`, and a seek reaches what is recorded.
     ///
     /// On an `audioOnly` session `.software` sends a codec AVPlayer could play to the FFmpeg host
     /// (`AudioPlaybackHost`) instead of `AudioAVPlayerHost`.
@@ -1585,6 +1606,7 @@ public struct LoadOptions: Sendable, Equatable {
         forceDolbyVisionOnNonDVDisplay: Bool = false,
         preferHDR10PlusOverForcedDolbyVision: Bool = false,
         dolbyVisionHandling: DolbyVisionHandling = .automatic,
+        hdr10PlusHandling: HDR10PlusHandling = .keep,
         untaggedVideoColor: UntaggedVideoColor = .standard,
         preferDualLayerDolbyVision: Bool = false,
         dualLayerRoute: DualLayerRoute = .softwareHost,
@@ -1658,6 +1680,7 @@ public struct LoadOptions: Sendable, Equatable {
         normalizationGainDB: Double? = nil,
         deinterlaceMode: DeinterlaceMode = .auto,
         deinterlaceFieldRate: DeinterlaceFieldRate = .field,
+        deinterlaceDecomb: Bool = false,
         inverseTelecine: InverseTelecineMode = .auto,
         preferredDecodePath: DecodePath = .automatic,
         transcodesVideoForAirPlayReceiver: Bool = false,
@@ -1676,6 +1699,7 @@ public struct LoadOptions: Sendable, Equatable {
         self.forceDolbyVisionOnNonDVDisplay = forceDolbyVisionOnNonDVDisplay
         self.preferHDR10PlusOverForcedDolbyVision = preferHDR10PlusOverForcedDolbyVision
         self.dolbyVisionHandling = dolbyVisionHandling
+        self.hdr10PlusHandling = hdr10PlusHandling
         self.untaggedVideoColor = untaggedVideoColor
         self.preferDualLayerDolbyVision = preferDualLayerDolbyVision
         self.dualLayerRoute = dualLayerRoute
@@ -1750,6 +1774,7 @@ public struct LoadOptions: Sendable, Equatable {
             $0.isFinite ? NormalizationGainProcessor.clampedGainDB($0) : nil }
         self.deinterlaceMode = deinterlaceMode
         self.deinterlaceFieldRate = deinterlaceFieldRate
+        self.deinterlaceDecomb = deinterlaceDecomb
         self.inverseTelecine = inverseTelecine
         self.preferredDecodePath = preferredDecodePath
         self.transcodesVideoForAirPlayReceiver = transcodesVideoForAirPlayReceiver
@@ -1768,6 +1793,27 @@ public enum VideoFormat: Sendable, Equatable {
     case hdr10Plus
     case dolbyVision
     case hlg
+}
+
+/// The dynamic range the mounted video route puts on the display (`AetherEngine.dynamicRangeState`), and
+/// whether the display has confirmed it. Meant for host overlays that have to match the picture, such as
+/// subtitle brightness.
+///
+/// `.confirmed` is what the display presents. `.unconfirmedSent` is an HDR or Dolby Vision signal the
+/// engine has sent to a panel that has not yet proven it presents it (tvOS with a Match Dynamic Range
+/// panel whose readout is still pending); the panel either confirms it later, which moves the state to
+/// `.confirmed`, or refuses the master, which moves it to `.confirmed(.sdr)`.
+public enum VideoDynamicRangeState: Equatable, Sendable {
+    case confirmed(VideoFormat)
+    case unconfirmedSent(VideoFormat)
+
+    /// The format either case carries.
+    public var videoFormat: VideoFormat {
+        switch self {
+        case .confirmed(let format), .unconfirmedSent(let format):
+            return format
+        }
+    }
 }
 
 /// A Dolby Vision profile rewrite the engine applies to the served stream (`AetherEngine.dolbyVisionConversion`).

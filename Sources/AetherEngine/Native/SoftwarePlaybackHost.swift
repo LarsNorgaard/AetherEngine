@@ -317,6 +317,8 @@ final class SoftwarePlaybackHost {
     /// metadata appears on a decoded frame. Hooked by `AetherEngine` to
     /// upgrade the published `videoFormat` from `.hdr10` → `.hdr10Plus`.
     nonisolated(unsafe) var onFirstHDR10PlusDetected: (@Sendable () -> Void)?
+    /// `LoadOptions.hdr10PlusHandling == .strip`: no HDR10+ attachment on any frame, and no `.hdr10Plus` upgrade.
+    nonisolated(unsafe) var stripsHDR10Plus = false
 
     /// Fires (off-main) when the demux loop re-anchors the clock at a first sample past the load anchor,
     /// with the session zero it resolved. Hooked by `AetherEngine` to republish `mediaChapters` from the
@@ -395,6 +397,29 @@ final class SoftwarePlaybackHost {
     private(set) var audioShapingApplied = false
     private var audioOutput: AudioOutput?
     private var demuxer: Demuxer?
+    /// AE#1249: the reader of a recording that is still being written, while it grows. The time timer
+    /// republishes its duration; nil for every other source and once the recording is complete.
+    private var growingReader: TimeSeekableIOReader?
+
+    /// The dynamic range this host puts on its display layer, set with the layer's HDR output when the
+    /// session opens. Read by the engine after `load` for `AetherEngine.dynamicRangeState`.
+    private(set) var presentedVideoFormat: VideoFormat = .sdr
+
+    /// Whether `decoder` puts an AV1 Profile 10.1 RPU on the frames it decodes from `stream`. Both AV1
+    /// decoders do, under the same tests they open with: VideoToolbox where it decodes AV1
+    /// (`HardwareVideoDecoder.decodesAV1DolbyVision`), libavcodec everywhere else and under
+    /// `decodesAV1DolbyVisionInSoftware`. `attachEnabled` off leaves every frame without one.
+    nonisolated static func decoderAttachesAV1DolbyVisionRPU(
+        _ decoder: any VideoDecodingPipeline,
+        stream: UnsafeMutablePointer<AVStream>
+    ) -> Bool {
+        guard AV1DolbyVisionRPU.attachEnabled else { return false }
+        switch decoder {
+        case is HardwareVideoDecoder: return HardwareVideoDecoder.decodesAV1DolbyVision(stream: stream)
+        case is SoftwareVideoDecoder: return AV1DolbyVisionRPU.carriesProfile10_1(stream: stream)
+        default: return false
+        }
+    }
     private var vodPacketReadAhead: SoftwarePacketReadAhead?
     /// Forward-only ordinary Live source; held until both source and parked-video cleanup finish.
     private var directLiveReadAhead: DirectLiveAudioReadAhead?
@@ -673,7 +698,7 @@ final class SoftwarePlaybackHost {
         audioRouteTakesAtmosActivator = made.route.takesAtmosOutputActivator(
             decodesWidePCM: WidePCMLayout.decodesWide(stream.pointee.codecpar, shaping: audioShaping, mode: audioBridgeMode))
         audioShapingApplied = audioShaping.isActive(forSourceChannels: stream.pointee.codecpar.pointee.ch_layout.nb_channels)
-            && made.route.carriesShaping
+            && made.route.carriesShaping(audioShaping)
         selection.replace(streamIndex: index, decoder: made.producer, timeBaseSeconds: timeBaseSeconds)
         outgoing?.close()
         let clock = audioOutput?.currentTimeSeconds ?? .nan
@@ -1544,6 +1569,7 @@ final class SoftwarePlaybackHost {
                 #endif
                 // @Sendable so the closure is not MainActor isolated: it runs on the decoder's callback thread, and
                 // an isolated closure that captures `self` traps there in Swift's executor check.
+                let strips = stripsHDR10Plus
                 let pipeline = makeFramePipeline(handler, depth: stage.pipelineDepth, dropsFailedFrames: plan.ipt) { @Sendable [weak self] buffer, pts, hdr10Plus in
                     #if DualLayerDolbyVision
                     // Once the engine has been told the conversion is starved, no further frame is enqueued: the
@@ -1559,10 +1585,10 @@ final class SoftwarePlaybackHost {
                         }
                     }
                     let ipt = params.map { FrameIPTParams($0) }
-                    return stage.begin(buffer, pts: pts, carriesHDR10Plus: hdr10Plus != nil, ipt: ipt)
+                    return stage.begin(buffer, pts: pts, carriesHDR10Plus: hdr10Plus != nil && !strips, ipt: ipt)
                     #else
                     _ = self   // the capture is for the trait branch's starvation report
-                    return stage.begin(buffer, pts: pts, carriesHDR10Plus: hdr10Plus != nil)
+                    return stage.begin(buffer, pts: pts, carriesHDR10Plus: hdr10Plus != nil && !strips)
                     #endif
                 }
                 framePipeline = pipeline
@@ -1630,6 +1656,7 @@ final class SoftwarePlaybackHost {
         }
         self.demuxer = dem
         self.duration = dem.duration
+        self.growingReader = dem.timeSeekableReader.flatMap { $0.sourceIsGrowing ? $0 : nil }
         self.isLive = isLive
 
         guard dem.videoStreamIndex >= 0,
@@ -1828,6 +1855,12 @@ final class SoftwarePlaybackHost {
             // A Profile 5 plan's frames leave the tone mapper as PQ, though the stream's VUI names no transfer.
             let sourceIsHDR = trc == AVCOL_TRC_SMPTE2084 || trc == AVCOL_TRC_ARIB_STD_B67
                 || videoProcessingPlan?.ipt == true
+            // An RPU on the frame is what makes the system present Dolby Vision rather than the PQ base:
+            // the dual-layer route attaches the composed frame's, and either AV1 decoder a 10.1's.
+            presentedVideoFormat = AetherEngine.softwareRouteVideoFormat(
+                transfer: videoProcessingPlan?.ipt == true ? AVCOL_TRC_SMPTE2084 : trc,
+                attachesDolbyVisionRPU: decodesDualLayer
+                    || Self.decoderAttachesAV1DolbyVisionRPU(videoDecoder, stream: vStream))
             if sourceIsHDR {
                 renderer.setHDROutput(true)
                 EngineLog.emit(
@@ -1853,7 +1886,7 @@ final class SoftwarePlaybackHost {
             // AE#491: a frame decoded from a pre-seek packet is not late, it is from somewhere else.
             guard self.decodeGeneration == self.seekGeneration else { return }
             // Decoder callback is off-main; SampleBufferRenderer is internally locked.
-            self.renderer.enqueue(pixelBuffer: pixelBuffer, pts: pts, hdr10PlusData: hdr10PlusData)
+            self.renderer.enqueue(pixelBuffer: pixelBuffer, pts: pts, hdr10PlusData: self.stripsHDR10Plus ? nil : hdr10PlusData)
             // First-frame milestone: demux reached a video packet + decoder produced a pixel buffer.
             if self.bumpFramesEnqueued() == 0 {
                 self.noteFirstFrameEnqueuedForDisplayFallback()
@@ -1910,7 +1943,8 @@ final class SoftwarePlaybackHost {
         }
 
         videoDecoder.onFirstHDR10PlusDetected = { [weak self] in
-            self?.onFirstHDR10PlusDetected?()
+            guard let self, !self.stripsHDR10Plus else { return }
+            self.onFirstHDR10PlusDetected?()
         }
         videoDecoder.onDecodedFormat = { [weak self] format in
             self?.onDecodedVideoFormat?(format)
@@ -1957,7 +1991,7 @@ final class SoftwarePlaybackHost {
                 guard !stopRequested else { made.producer.close(); return }
                 self.audioDecoder = made.producer
                 self.audioShapingApplied = audioShaping.isActive(forSourceChannels: acp.pointee.ch_layout.nb_channels)
-                    && made.route.carriesShaping
+                    && made.route.carriesShaping(audioShaping)
                 self.audioRoute = made.route
                 self.audioRouteTakesAtmosActivator = made.route.takesAtmosOutputActivator(
                     decodesWidePCM: WidePCMLayout.decodesWide(acp, shaping: audioShaping, mode: audioBridgeMode))
@@ -3111,6 +3145,9 @@ final class SoftwarePlaybackHost {
                 // a cycle of five had arrived, so stills keep the plain deinterlacer.
                 var stillDeinterlace = deinterlaceConfig
                 stillDeinterlace.inverseTelecine = false
+                // AE#1230: decomb's frame vote needs a run of frames, so on one still it gives bwdif's
+                // picture at twice the cost.
+                stillDeinterlace.decomb = false
                 let built = try SoftwareStillExtractor(
                     stream: stream,
                     videoStreamIndex: videoStreamIndex,
@@ -3341,6 +3378,7 @@ final class SoftwarePlaybackHost {
         noteSeekSettled(seekGeneration)
         timeTimer?.cancel()
         timeTimer = nil
+        growingReader = nil
         residentRangePublication.invalidate()
         residentRanges = []
         vodPacketReadAhead?.close()
@@ -5554,6 +5592,7 @@ final class SoftwarePlaybackHost {
                 // Independent of the clock below: a seek in flight must not defer the one check.
                 self.checkSurfaceVisibilityIfDue()
                 self.sampleResidentRanges()
+                self.followGrowingDuration()
                 guard let aOut = self.audioOutput else { return }
                 self.pollAudioRendererStatus(aOut.renderer.status)
                 // Counted while the queue is healthy: by the time a recovery trigger arrives the queue
@@ -5590,6 +5629,22 @@ final class SoftwarePlaybackHost {
                     self.onLiveEdge?(edge)
                 }
             }
+    }
+
+    /// AE#1249: a running recording's duration grows with every playlist refresh, so the seek clamp and
+    /// the host's scrub bar follow it. One last read once the recording is complete.
+    private func followGrowingDuration() {
+        guard let reader = growingReader else { return }
+        // Growth first: a final refresh landing between the two reads then still publishes its length.
+        let stillGrowing = reader.sourceIsGrowing
+        let grown = reader.mediaDuration
+        if grown > duration { duration = grown }
+        if !stillGrowing {
+            growingReader = nil
+            EngineLog.emit(
+                "[SoftwarePlaybackHost] AE#1249: recording complete, duration=\(String(format: "%.1f", duration))s",
+                category: .engine)
+        }
     }
 
     // MARK: - SW diagnostics (1 Hz)
