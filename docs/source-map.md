@@ -622,6 +622,7 @@ Notes:
 | `H264PartialCompositionRepair.swift` | A mixed MP4 whose later IDR sequences lose their ctts: restores display ownership of the original timestamp slots. |
 | `H264PartialCompositionRepairSession.swift` | The per-session state of that repair, zero-hold for healthy packets. |
 | `VideoConfigRecord+InBand.swift` | Rebuilds an `hvcC` with empty arrays from in-band parameter sets for consumers that need them in the record. |
+| `InBandHDR10Scan.swift` | #957: reads the first key frames for HDR10 SEI (137, 144) before the picture processing route is decided, for a stream that declares none. |
 | `LivePacketReplayGuard.swift` | Removes packets a live origin resends after a reconnect, matched on timestamps and payload. |
 | `LiveReplayPacketReader.swift` | Demux-thread admission through that guard, before clock folding, recording and DVR storage. |
 | `LiveTimelineFold.swift` | AE#1053: the software path's timestamp-jump fold, per stream, with the second stream of a splice adopting the first one's offset. |

@@ -88,8 +88,56 @@ extension AetherEngine {
             reconstructsDolbyVisionProfile5: hostPlanIsProfile5)
     }
 
+    /// The HDR10 static metadata only the key frames carry, for the route decision (nil when the load
+    /// does not need it, or the source cannot be read and rewound). Runs off the main actor and rewinds
+    /// the probe to 0, which is where every load starts playback from (the start position is applied
+    /// later, as after the Profile 5 in-band scans). Values read from a position that cannot be
+    /// restored are dropped, so the route keeps today's answer rather than play from a wrong place.
+    func readInBandHDR10ForRoute(
+        options: LoadOptions, probe: Demuxer, probeOpened: Bool, dvProfile: Int?,
+        displayTakesHDR10: Bool, generation gen: UInt64
+    ) async throws -> HDR10StaticMetadataSEI.Values? {
+        guard options.videoProcessing != nil, probeOpened, probe.videoStreamIndex >= 0 else { return nil }
+        let vIdx = probe.videoStreamIndex
+        guard let (isPQ, codecID, declaredIsEmpty) = probe.withStream(at: vIdx, { stream -> (Bool, AVCodecID, Bool)? in
+            guard let cp = stream.pointee.codecpar else { return nil }
+            return (cp.pointee.color_trc == AVCOL_TRC_SMPTE2084, cp.pointee.codec_id,
+                    HDR10StaticMetadataSEI.declared(by: cp).values.isEmpty)
+        }) ?? nil else { return nil }
+        guard InBandHDR10Scan.isWanted(
+            processingOn: true, isPQ: isPQ, codecID: codecID, dolbyVisionProfile: dvProfile,
+            carriesHDR10Plus: sourceCarriesHDR10PlusMetadata, displayTakesHDR10: displayTakesHDR10,
+            declaredIsEmpty: declaredIsEmpty, probeOpened: probeOpened, hasVideoStream: true,
+            isLive: options.isLive, sourceSeekable: probe.isSourceSeekable)
+        else { return nil }
+        let outcome = await BlockingWork.detached(priority: .userInitiated) { [probe] () -> InBandHDR10Scan.Outcome? in
+            let outcome = InBandHDR10Scan.scan(demuxer: probe, streamIndex: vIdx)
+            guard probe.seekBounded(to: 0, timeout: Self.probeRewindSeekTimeout) else {
+                EngineLog.emit(
+                    "[VideoProcessing] in-band HDR10 scan could not rewind the source within "
+                    + "\(Int(Self.probeRewindSeekTimeout)) s; its values are not used", category: .engine)
+                return nil
+            }
+            return outcome
+        }.value
+        if loadGeneration != gen {
+            probe.markClosed()
+            BlockingWork.detached { [probe] in probe.close() }
+            try checkLoadCurrent(gen)
+        }
+        guard let outcome else { return nil }
+        if let line = InBandHDR10Scan.logLine(outcome) {
+            EngineLog.emit(line, category: .engine)
+        } else {
+            EngineLog.emit("[VideoProcessing] no static metadata in the first \(outcome.keyFramesSeen) key frames "
+                           + "(\(outcome.packetsRead) packets, \(outcome.bytesRead) bytes read)", category: .engine)
+        }
+        return outcome.values.isEmpty ? nil : outcome.values
+    }
+
     func videoProcessingRouteDecision(
         options: LoadOptions, videoStream: UnsafeMutablePointer<AVStream>?, dvProfile: Int?,
+        inBandHDR10: HDR10StaticMetadataSEI.Values? = nil,
         displayTakesHDR10: Bool, displayTakesDolbyVision: Bool = false,
         isDolbyVisionProfile5: Bool = false, dolbyVisionIPT: FrameIPTParams? = nil,
         hardwareDecodesHEVC: Bool = true,
@@ -110,7 +158,8 @@ extension AetherEngine {
                     pixelFormat: cp.pointee.format, bitsPerRawSample: cp.pointee.bits_per_raw_sample)
                 || UpscaleRouteDecision.isTenBit420(
                     pixelFormat: cp.pointee.format, bitsPerRawSample: cp.pointee.bits_per_raw_sample)
-            let values = HDR10StaticMetadataSEI.declared(by: cp).values
+            // The container and the hvcC first; what only the key frames state fills in (`readInBandHDR10ForRoute`).
+            let values = HDR10StaticMetadataSEI.declared(by: cp).values.filling(from: inBandHDR10 ?? .none)
             declared = HDR10StaticMetadata(masteringDisplayColorVolume: values.masteringDisplay,
                                            contentLightLevel: values.contentLightLevel)
             frameRate = Self.detectFrameRate(stream: stream)

@@ -3638,7 +3638,7 @@ Status is published as `$activeVideoProcessing`.
 - a source that is not HDR10 (SDR, HLG)
 - HDR10+ found before the route is decided (see below for HDR10+ found later)
 - a display that does not take HDR10, or a panel the load routes as SDR
-- a source whose container (or `hvcC` / `av1C`) declares no mastering display and no MaxCLL
+- a source that declares no mastering display and no MaxCLL: not in the container, the `hvcC` / `av1C`, or the SEI of its first key frames (HEVC and H.264 are read in-band before the route decision)
 - a source peak at or below the target, or a target below a third of the source peak on the PQ scale (about 5 nit for a 1000 nit source)
 - a source that is not 8 or 10-bit 4:2:0, or whose coded size is unknown
 - any wireless AirPlay route, and a demuxed-audio live stream (as for the upscaler)

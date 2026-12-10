@@ -49,6 +49,14 @@ the public-API contract.
 
 ### Fixed
 
+- **Tone mapping for HDR10 that is declared only in the key frames.** Many MKV files (Netflix WEB-DLs, UHD remuxes) carry
+  mastering display and MaxCLL in the SEI of their key frames alone, so `videoProcessing` logged `not taken (the source
+  declares no mastering display and no MaxCLL)` for exactly the titles that need it. For a load the route could take,
+  HEVC and H.264 sources are now read in-band (the first 3 key frames, within the existing in-band scan budget) before
+  the route is decided, and the probe is rewound to the start. The log says where the values came from:
+  `static metadata from in-band SEI (key frame 1): mastering 1000 nit, MaxCLL 1634`. Profile 7 and 8.1 titles shown as
+  HDR10 use the same values.
+
 - **Dolby Vision Profile 5 with in-band parameter sets now takes the HDR10 route.** A Profile 5 MKV whose `hvcC` has no VPS/SPS/PPS arrays (they sit in the stream) was unclassifiable to the strict hardware verdict, so the load logged `not taken (VideoToolbox does not hardware-decode this stream)` and played native, though VideoToolbox opens it. The load now completes the record from the head of the stream first, as it already did for Profile 7, and the software host does the same on a freshly opened demuxer (reload, seek restart).
 - **Dolby Vision Profile 5 to HDR10 keeps up with 4K at 60 fps.** The conversion ran as two or three GPU
   passes with a full-size RGB texture between them, which took about 30 ms per 4K60 frame on an Apple TV against

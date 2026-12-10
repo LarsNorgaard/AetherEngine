@@ -7055,14 +7055,20 @@ public final class AetherEngine: ObservableObject {
         let isDolbyVisionProfile5 = false
         let hardwareDecodesHEVC = true
         #endif
+        // Many MKVs state mastering display and MaxCLL in the key frames only: read them before the decision.
+        let routeDVProfile = Self.videoProcessingDolbyVisionProfile(
+            dvProfile: detectedDVProfileNum, baseLayerCompatID: detectedDVBLCompatIDNum,
+            effectiveFormat: effectiveFormat)
+        let inBandHDR10 = try await readInBandHDR10ForRoute(
+            options: options, probe: probe, probeOpened: probeOpened, dvProfile: routeDVProfile,
+            displayTakesHDR10: processingDisplayTakesHDR10, generation: gen)
         let processingDecision = options.videoProcessing == nil
             ? VideoProcessingRouteDecision.notTaken(.preferenceOff)
             : videoProcessingRouteDecision(
                 options: options,
                 videoStream: probeOpened ? probe.stream(at: probe.videoStreamIndex) : nil,
-                dvProfile: Self.videoProcessingDolbyVisionProfile(
-                    dvProfile: detectedDVProfileNum, baseLayerCompatID: detectedDVBLCompatIDNum,
-                    effectiveFormat: effectiveFormat),
+                dvProfile: routeDVProfile,
+                inBandHDR10: inBandHDR10,
                 displayTakesHDR10: processingDisplayTakesHDR10,
                 displayTakesDolbyVision: effectiveFormat == .dolbyVision,
                 isDolbyVisionProfile5: isDolbyVisionProfile5, dolbyVisionIPT: dolbyVisionIPT,
