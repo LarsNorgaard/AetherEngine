@@ -99,11 +99,12 @@ extension AetherEngine {
     ) async throws -> HDR10StaticMetadataSEI.Values? {
         guard options.videoProcessing != nil, probeOpened, probe.videoStreamIndex >= 0 else { return nil }
         let vIdx = probe.videoStreamIndex
-        guard let (isPQ, codecID, declaredIsEmpty) = probe.withStream(at: vIdx, { stream -> (Bool, AVCodecID, Bool)? in
+        guard let streamInfo = probe.withStream(at: vIdx, { stream -> (Bool, AVCodecID, Bool)? in
             guard let cp = stream.pointee.codecpar else { return nil }
             return (cp.pointee.color_trc == AVCOL_TRC_SMPTE2084, cp.pointee.codec_id,
                     HDR10StaticMetadataSEI.declared(by: cp).values.isEmpty)
         }) ?? nil else { return nil }
+        let (isPQ, codecID, declaredIsEmpty) = streamInfo
         guard InBandHDR10Scan.isWanted(
             processingOn: true, isPQ: isPQ, codecID: codecID, dolbyVisionProfile: dvProfile,
             carriesHDR10Plus: sourceCarriesHDR10PlusMetadata, displayTakesHDR10: displayTakesHDR10,
