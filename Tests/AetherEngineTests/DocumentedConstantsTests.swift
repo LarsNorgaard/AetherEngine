@@ -331,6 +331,19 @@ final class DocumentedConstantsTests: XCTestCase {
         assertDocumented("a 1000 nit master to a 600 nit target", docs)
     }
 
+    /// docs/formats.md quotes the measured scene peak filter's periods and scene cut band
+    /// (`VideoProcessingOptions.measuresHDR10ScenePeak`).
+    func testScenePeakFilterNumbersMatchDocumentation() throws {
+        let docs = try documentation()
+        XCTAssertEqual(ScenePeakFilter.risePeriodFrames, 4)
+        XCTAssertEqual(ScenePeakFilter.fallPeriodFrames, 20)
+        assertDocumented("A peak that rises is followed with a period of 4 frames, one that falls with a period of 20.", docs)
+        XCTAssertEqual(ScenePeakFilter.sceneCutHighDB, 3)
+        XCTAssertEqual(ScenePeakFilter.sceneCutLowDB, 1)
+        assertDocumented("a change of 3 dB or more restarts the peak from the frame's values, 1 dB or less is the same scene", docs)
+        assertDocumented("scene cut at 3 dB of mean change, same scene up to 1 dB", docs)
+    }
+
     // MARK: - Documentation corpus
 
     private static var repoRoot: URL {

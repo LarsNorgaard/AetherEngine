@@ -102,6 +102,10 @@ public enum ToneMapSourcePeak: String, Equatable, Sendable {
     /// Dolby Vision Level 1: each scene's own peak from the RPU, never above the title's peak
     /// (`BT2390ToneCurve.scenePeakNits`). `VideoProcessingStatus.sourcePeakNits` is then the title's peak.
     case dolbyVisionL1
+    /// An HDR10 title whose scene peak the engine measures on the GPU (`VideoProcessingOptions.measuresHDR10ScenePeak`),
+    /// never above the title's peak. `VideoProcessingStatus.sourcePeakNits` is then the title's peak, which
+    /// is the static choice (MaxCLL when lower, else mastering).
+    case measured
 
     /// MaxCLL when it is known (above 0) and below the mastering peak, else the mastering peak. Nil when
     /// the source gives neither.
@@ -241,6 +245,7 @@ struct SceneToneMapSelector {
     let followsLevel1: Bool
     private let titleSelection: Selection
     private var cachedL1: Double?
+    private var cachedCode: Int?
     private var cached: Selection?
 
     /// `curve` is the plan's static curve: its source peak is the title's.
@@ -258,19 +263,38 @@ struct SceneToneMapSelector {
         guard followsLevel1 else { return (titleSelection, false) }
         if let cached, cachedL1 == l1MaxPQ { return (cached, false) }
         let peak = BT2390ToneCurve.scenePeakNits(l1MaxPQ: l1MaxPQ, titlePeakNits: titlePeakNits)
-        let selection: Selection
-        if peak > targetPeakNits {
-            // Never nil: the title's curve exists and a lower scene peak only raises the target's share of it.
-            let params = BT2390ToneCurve(sourcePeakNits: peak, targetPeakNits: targetPeakNits)
-                .map { FrameChainToneMapParams($0) } ?? titleSelection.params
-            selection = Selection(params: params, scenePeakNits: peak, toneMaps: true)
-        } else {
-            selection = Selection(params: .identity, scenePeakNits: peak, toneMaps: false)
-        }
+        let selection = makeSelection(peakNits: peak)
         let changed = cached != selection
         cachedL1 = l1MaxPQ
+        cachedCode = nil
         cached = selection
         return (selection, changed)
+    }
+
+    /// The params for a frame whose scene peak was measured (`ScenePeakFilter`), as a PQ value (0...1). The peak
+    /// is clamped to the title's, and a scene at or below the target gets the identity params, as with Level 1.
+    /// The params are rebuilt only when the peak moved by at least one 10-bit PQ code from the last one built;
+    /// `changed` is then true (the first call included). Ignores `followsLevel1`.
+    mutating func select(measuredPeakPQ: Double) -> (selection: Selection, changed: Bool) {
+        let titlePQ = BT2390ToneCurve.pq(nits: titlePeakNits)
+        let pq = measuredPeakPQ.isFinite ? min(max(measuredPeakPQ, 0), titlePQ) : titlePQ
+        let code = Int((pq * 1023).rounded())
+        if let cached, cachedCode == code { return (cached, false) }
+        // The title's own peak, exactly, when the measurement reaches it: the PQ round trip is not exact.
+        let peak = pq >= titlePQ ? titlePeakNits : min(BT2390ToneCurve.nits(pq: pq), titlePeakNits)
+        let selection = makeSelection(peakNits: peak)
+        cachedCode = code
+        cachedL1 = nil
+        cached = selection
+        return (selection, true)
+    }
+
+    private func makeSelection(peakNits peak: Double) -> Selection {
+        guard peak > targetPeakNits else { return Selection(params: .identity, scenePeakNits: peak, toneMaps: false) }
+        // Never nil: the title's curve exists and a lower scene peak only raises the target's share of it.
+        let params = BT2390ToneCurve(sourcePeakNits: peak, targetPeakNits: targetPeakNits)
+            .map { FrameChainToneMapParams($0) } ?? titleSelection.params
+        return Selection(params: params, scenePeakNits: peak, toneMaps: true)
     }
 }
 

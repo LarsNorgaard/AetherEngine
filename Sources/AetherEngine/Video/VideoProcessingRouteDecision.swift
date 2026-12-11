@@ -18,6 +18,9 @@ struct VideoProcessingPlan: Equatable, Sendable {
     /// For an `ipt` plan with a curve: each frame maps from its own Dolby Vision Level 1 peak, the curve's
     /// source peak being the most any frame can have (`VideoProcessingOptions.followsDolbyVisionLevel1`).
     var followsLevel1 = false
+    /// For an HDR10 plan with a curve: each frame's peak is measured on the GPU and the tone map follows the
+    /// scene (`VideoProcessingOptions.measuresHDR10ScenePeak`). Never set for an `ipt` plan.
+    var measuresScenePeak = false
 
     /// The peak the tone map starts from, in nit: the curve's, else the one the source declares.
     var sourcePeakNits: Double {
@@ -141,8 +144,10 @@ enum VideoProcessingRouteDecision: Equatable {
         // Any wireless AirPlay route, as for the upscaler: the software path sends the receiver the sound alone.
         guard !wirelessAirPlayRoute else { return .notTaken(.wirelessAirPlayRoute) }
         guard !demuxedAudioLive else { return .notTaken(.demuxedAudioLive) }
-        let plan = VideoProcessingPlan(width: width, height: height, source: declared, sourcePeak: peak.from,
-                                       targetPeakNits: target, curve: curve)
+        let measures = options.measuresHDR10ScenePeak
+        let plan = VideoProcessingPlan(width: width, height: height, source: declared,
+                                       sourcePeak: measures ? .measured : peak.from,
+                                       targetPeakNits: target, curve: curve, measuresScenePeak: measures)
         guard !stageFailedEarlier(plan) else { return .notTaken(.stageFailedEarlier) }
         return .taken(plan)
     }

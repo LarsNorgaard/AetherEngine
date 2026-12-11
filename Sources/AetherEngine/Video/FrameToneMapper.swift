@@ -18,6 +18,13 @@ import Metal
 /// path that passes a frame through for another plan (a failure, the stage switched off, a frame it cannot
 /// take) drops it for this one; the failure and overrun status is reported as before.
 ///
+/// A plan that measures the scene peak (`plan.measuresScenePeak`, HDR10 only) also runs `ScenePeakMeter` over
+/// each frame's input, in its own command buffer ahead of the chain's. When a frame completes, its
+/// measurement goes through `ScenePeakFilter`, and the filtered peak picks the tone map params of the frames
+/// that follow (`SceneToneMapSelector.select(measuredPeakPQ:)`, set on the chain before its encode), so the
+/// value lags a pipeline depth, as libplacebo's delayed peak detection does. Until the first measurement
+/// the title's curve runs. The meter's GPU time counts in the stage's timing, so the overrun budget covers it.
+///
 /// The curve starts from the frame's own HDR10 metadata and falls back to the plan's (the source's
 /// declaration) for a frame that carries none. A frame the stage does not apply to (not PQ, not 4:2:0, a
 /// peak at or below the target) passes through, logged once. Repeated failures, a sustained overrun of the
@@ -105,6 +112,11 @@ final class FrameToneMapper: @unchecked Sendable {
     private var droppedWithoutParametersNoted = false
     /// An IPT plan that follows Level 1: which params each frame gets. Nil for any other plan.
     private var sceneSelector: SceneToneMapSelector?
+    /// An HDR10 plan that measures the scene peak: the meter, and the filter its completed frames feed.
+    private var meter: ScenePeakMeter?
+    private var scenePeakFilter = ScenePeakFilter()
+    private var lastFramePeakPQ = 0.0
+    private var measurementUnavailableNoted = false
     private var sceneLinesLogged = 0
     /// Scene lines logged per title; a title with many shots would otherwise fill the log.
     static let sceneLines = 30
@@ -193,12 +205,45 @@ final class FrameToneMapper: @unchecked Sendable {
             guard let built = try chain(for: source, width: picture.width, height: picture.height) else {
                 return .passThrough
             }
+            if plan.measuresScenePeak, var selector = sceneSelector, let filtered = scenePeakFilter.peakPQ {
+                let (selection, changed) = selector.select(measuredPeakPQ: filtered)
+                sceneSelector = selector
+                built.chain.setToneMap(selection.params)
+                if changed { logMeasuredScene(selection) }
+            }
             return try encodeFrame(input, picture: picture, chain: built.chain, status: built.status,
-                                   startedAt: startedAt)
+                                   startedAt: startedAt, meter: plan.measuresScenePeak ? meter : nil)
         } catch {
             recordFailure(error)
             return .passThrough
         }
+    }
+
+    private func logMeasuredScene(_ selection: SceneToneMapSelector.Selection) {
+        guard sceneLinesLogged < Self.sceneLines else { return }
+        sceneLinesLogged += 1
+        EngineLog.emit(String(format: "[VideoProcessing] scene peak %g nit (measured, frame peak %g nit)%@",
+                              selection.scenePeakNits, BT2390ToneCurve.nits(pq: lastFramePeakPQ),
+                              selection.toneMaps ? "" : ", no tone map"),
+                       category: .swPlayback)
+    }
+
+    /// The meter and the selector of a measuring plan, when the chain was (re)built for `curve`. A meter that
+    /// cannot be built leaves the title's curve in place, logged once.
+    private func prepareMeasurement(device: MTLDevice, queue: MTLCommandQueue, curve: BT2390ToneCurve) {
+        sceneSelector = SceneToneMapSelector(curve: curve, followsLevel1: false)
+        guard meter == nil else { return }
+        do {
+            meter = try ScenePeakMeter(device: device, queue: queue, slotCount: pipelineDepth)
+        } catch {
+            noteMeasurementUnavailable(error)
+        }
+    }
+
+    private func noteMeasurementUnavailable(_ error: Error) {
+        guard !measurementUnavailableNoted else { return }
+        measurementUnavailableNoted = true
+        EngineLog.emit("[VideoProcessing] scene peak not measured, using the title's peak: \(error)", category: .swPlayback)
     }
 
     private func trackFrameInterval(_ pts: CMTime) {
@@ -211,15 +256,29 @@ final class FrameToneMapper: @unchecked Sendable {
     /// Encodes the frame (an IPT chain has its parameters set already) and hands the GPU work back.
     /// `startedAt` (uptime ns) is when `begin` started; the CPU time up to the hand-back is the frame's
     /// encode time in the timing line.
+    ///
+    /// `meter` measures the frame's peak: its pass is encoded and committed after the chain's encode succeeded
+    /// (so a failed frame leaves the meter's ring alone) and runs ahead of the chain's work on the queue.
     private func encodeFrame(_ input: CVPixelBuffer, picture: FrameUpscaler.PictureRegion, chain: FrameChain,
-                             status: VideoProcessingStatus, startedAt: UInt64) throws -> PipelinedFrameStage.Begun {
+                             status: VideoProcessingStatus, startedAt: UInt64,
+                             meter: ScenePeakMeter? = nil) throws -> PipelinedFrameStage.Begun {
         let (output, work) = try chain.encode(input, picture: picture)
         chain.attach(from: input, to: output)
         lastPassThroughNote = nil
+        var pending: ScenePeakMeter.Pending?
+        if let meter {
+            do {
+                pending = try meter.measure(input, picture: picture)
+            } catch {
+                noteMeasurementUnavailable(error)
+            }
+        }
         let encodeMs = Double(DispatchTime.now().uptimeNanoseconds &- startedAt) / 1_000_000
         let delivered = UncheckedSendable(output)
+        let measured = pending
         return .gpu(work) { [weak self] holdMs in
-            self?.complete(work, output: delivered.value, status: status, holdMs: holdMs, encodeMs: encodeMs)
+            self?.complete(work, output: delivered.value, status: status, holdMs: holdMs, encodeMs: encodeMs,
+                           measured: measured)
         }
     }
 
@@ -324,15 +383,26 @@ final class FrameToneMapper: @unchecked Sendable {
     #endif
 
     private func complete(_ work: EncodedGPUWork, output: CVPixelBuffer, status: VideoProcessingStatus,
-                          holdMs: Double, encodeMs: Double) -> CVPixelBuffer? {
+                          holdMs: Double, encodeMs: Double,
+                          measured: ScenePeakMeter.Pending? = nil) -> CVPixelBuffer? {
         processLock.lock()
         defer { processLock.unlock() }
-        let gpuMs: Double
+        // First, whatever the frame's own work did: the meter's result slot is free for reuse only once read.
+        let measurement = measured?.finish()
+        var gpuMs: Double
         do {
             gpuMs = try work.finish(forcedError: _forcedCommandBufferError)
         } catch {
             if !isDisabled { recordFailure(error) }
             return nil
+        }
+        if let measurement {
+            gpuMs += measurement.gpuMs
+            if !isDisabled {
+                lastFramePeakPQ = measurement.measurement.peakPQ
+                scenePeakFilter.update(framePeakPQ: measurement.measurement.peakPQ,
+                                       frameMeanPQ: measurement.measurement.meanPQ)
+            }
         }
         if !isDisabled { recordSuccess(holdMs, gpuMs: gpuMs, encodeMs: encodeMs, status: status) }
         return output
@@ -349,7 +419,8 @@ final class FrameToneMapper: @unchecked Sendable {
             return nil
         }
         let status = VideoProcessingStatus(stages: [.toneMap], sourcePeakNits: curve.sourcePeakNits,
-                                           sourcePeak: peak.from, targetPeakNits: target)
+                                           sourcePeak: plan.measuresScenePeak ? .measured : peak.from,
+                                           targetPeakNits: target)
         if let chain, chainSource == source, chainSize.map({ $0 == (width, height) }) == true {
             return (chain, status)
         }
@@ -361,9 +432,11 @@ final class FrameToneMapper: @unchecked Sendable {
         chain = built
         chainSize = (width, height)
         chainSource = source
+        if plan.measuresScenePeak { prepareMeasurement(device: device, queue: queue, curve: curve) }
         EngineLog.emit(String(format: "[VideoProcessing] chain %@ for %dx%d: tone map %g nit (%@) to %g nit, "
-                              + "knee at %.0f nit, on ICtCp intensity, %@", rebuilt ? "rebuilt" : "built", width, height,
-                              curve.sourcePeakNits, peak.from.rawValue, target, curve.kneeNits,
+                              + "knee at %.0f nit, on ICtCp intensity%@, %@", rebuilt ? "rebuilt" : "built", width, height,
+                              curve.sourcePeakNits, status.sourcePeak.rawValue, target, curve.kneeNits,
+                              plan.measuresScenePeak ? ", following the measured scene peak" : "",
                               built.isRoundTripOnly ? "one kernel" : "two passes"),
                        category: .swPlayback)
         return (built, status)
@@ -448,6 +521,7 @@ final class FrameToneMapper: @unchecked Sendable {
         isDisabled = true
         chain = nil
         iptInput = nil
+        meter = nil
         stateLock.lock()
         _disabledReason = reason
         _disabledCause = cause

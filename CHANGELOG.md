@@ -12,6 +12,12 @@ the public-API contract.
 
 ### Added
 
+- **HDR10 tone mapping can follow each scene's measured peak.** A title mastered at 4000 nit was mapped from that
+  peak everywhere, so a scene that only reaches 1200 nit had its highlights compressed as if it reached 4000.
+  `VideoProcessingOptions.measuresHDR10ScenePeak` (`false` by default) measures every frame's brightest
+  highlight on the GPU, smooths it (fast rise, slow fall, a restart at a scene cut) and maps from that peak, never
+  above the title's. A scene at or below the display's peak passes unchanged. The peak follows the picture a few
+  frames late. `VideoProcessingStatus.sourcePeak` is the new `.measured`. No effect on Dolby Vision, HDR10+ or HLG.
 - **Opt-in debanding for HDR10 sources.** Some UHD masters have smooth skies with almost no grain, where the 10-bit PQ
   code steps can show as faint contours on a large OLED. `LoadOptions.debandsHDR` (`false` by default, independent of
   `debanding`) runs libplacebo's debanding on the 10-bit planes of an HDR10 source that is not Dolby Vision, with a

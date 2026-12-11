@@ -2666,11 +2666,22 @@ public struct VideoProcessingOptions: Sendable, Equatable {
     /// the native route, as without `videoProcessing`. HDR10 tone mapping is unaffected.
     public var convertsDolbyVisionProfile5: Bool = true
 
+    /// For an HDR10 title: measure each frame's brightest highlight on the GPU and map from the peak of the
+    /// current scene instead of the title's static peak. A scene that reaches 1200 nit in a title mastered at
+    /// 4000 nit then keeps its 500 to 1200 nit highlights, which the static map would squeeze as if the
+    /// scene reached 4000. The peak follows the picture a few frames late (the measurement of a frame
+    /// shapes the frames after it), rises fast and falls slowly, and a scene cut resets it. Off by default:
+    /// it adds one small GPU pass per frame. `VideoProcessingStatus.sourcePeak` is `.measured` when it runs
+    /// and `sourcePeakNits` stays the title's peak. No effect on Dolby Vision, HDR10+, HLG, or a title at or
+    /// below `targetPeakNits`.
+    public var measuresHDR10ScenePeak: Bool = false
+
     public init(targetPeakNits: Double, followsDolbyVisionLevel1: Bool = true,
-                convertsDolbyVisionProfile5: Bool = true) {
+                convertsDolbyVisionProfile5: Bool = true, measuresHDR10ScenePeak: Bool = false) {
         self.targetPeakNits = targetPeakNits
         self.followsDolbyVisionLevel1 = followsDolbyVisionLevel1
         self.convertsDolbyVisionProfile5 = convertsDolbyVisionProfile5
+        self.measuresHDR10ScenePeak = measuresHDR10ScenePeak
     }
 }
 
@@ -2689,7 +2700,9 @@ public struct VideoProcessingStatus: Sendable, Equatable {
     public let sourcePeakNits: Double
     /// Which value set `sourcePeakNits`: the mastering display's peak, or MaxCLL when it is lower.
     /// `.dolbyVisionL1` means each scene maps from its own Level 1 peak; `sourcePeakNits` is then the
-    /// title's peak, the most any scene can start from. The status does not change from scene to scene.
+    /// title's peak, the most any scene can start from. `.measured` is the same for an HDR10 title whose scene
+    /// peak the engine measures (`VideoProcessingOptions.measuresHDR10ScenePeak`). The status does not change
+    /// from scene to scene.
     public let sourcePeak: ToneMapSourcePeak
     /// The peak the picture is mapped to (`VideoProcessingOptions.targetPeakNits`).
     public let targetPeakNits: Double

@@ -541,6 +541,16 @@ By default AetherEngine does not tone-map (convert HDR to SDR, or to a dimmer di
 - Taken only for HDR10 (PQ) with a declared mastering display or MaxCLL whose peak is above `targetPeakNits`, on a display that takes HDR10. The values come from the container, the `hvcC`, or the in-band SEI of the first key frames (read before the route decision, for HEVC and H.264), which is where many Matroska files carry them.
 - Dolby Vision, HDR10+, HLG and SDR keep their usual route. The exception is a Profile 7 or 8.1 title on a display without Dolby Vision: it is shown as its HDR10 base layer, and the tone map treats it as HDR10.
 - Each frame goes out with HDR10 metadata that says the target, so the television does not tone map it a second time.
+- `VideoProcessingOptions.measuresHDR10ScenePeak` (off by default) maps each scene from its own measured peak instead of the title's (see below).
+
+**Measured scene peak (HDR10).** The static map starts from one peak for the whole title (MaxCLL when it is lower than the mastering peak, else the mastering peak). A scene that only reaches 1200 nit in a 4000 nit master then has its 500 to 1200 nit highlights compressed as if it reached 4000. HDR10 has no per-scene metadata, so with `measuresHDR10ScenePeak` the engine measures it, as libplacebo's peak detection does:
+
+- A GPU pass reads every 2x2 luma quad with its chroma sample, rebuilds the PQ-coded R'G'B' and takes the largest component. The frame's maximum of that (not a percentile, so a highlight is never clipped) and its mean go back to the CPU.
+- The filter turns them into the scene's peak. A peak that rises is followed with a period of 4 frames, one that falls with a period of 20. The frame's mean brightness decides about scene cuts: a change of 3 dB or more restarts the peak from the frame's values, 1 dB or less is the same scene, and in between the restart is blended in. These numbers are a first guess, to be tuned on a device.
+- The scene peak never goes above the title's. At or below `targetPeakNits` the scene passes unchanged. The params are rebuilt only when the peak moves by at least one 10-bit PQ code.
+- The measurement of a frame shapes the frames after it, about a pipeline depth later. Before the first measurement the title's curve runs.
+- `VideoProcessingStatus.sourcePeak` is `.measured` and `sourcePeakNits` the title's peak; the status does not change from scene to scene. The log has `[VideoProcessing] scene peak ... nit (measured, frame peak ... nit)` lines, at most 30 per title, and the chain line says `following the measured scene peak`.
+- No effect on Dolby Vision (Profile 5 has its own Level 1 rule), HDR10+, HLG, or a title whose peak is at or below the target. The pass counts in the stage's timing and its overrun budget.
 
 Details and costs: [api › `videoProcessing`](api.md#videoprocessing).
 
