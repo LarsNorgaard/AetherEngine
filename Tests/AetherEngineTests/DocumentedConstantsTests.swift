@@ -46,6 +46,12 @@ final class DocumentedConstantsTests: XCTestCase {
         assertDocumented("| HEVC, VP9, AV1 | 0.13 bits per pixel |", docs)
     }
 
+    /// docs/api.md (debandsHDR) quotes the HDR grain, a third of the SDR 4.0.
+    func testDebandHDRGrainMatchesDocumentation() throws {
+        XCTAssertEqual(DebandReference.hdrGrainParameter, DebandReference.grain * 1000 / 3, accuracy: 1e-6)
+        assertDocumented("An HDR plan uses 1.33, a third of the SDR 4.0.", try documentation())
+    }
+
     func testDetourBlockBudgetMatchesDocumentation() throws {
         let docs = try documentation()
         XCTAssertEqual(AVIOReader.detourFetchBudgetSeconds, 4)

@@ -6,14 +6,16 @@ import CoreVideo
 import Metal
 
 /// The per-frame deband stage: libplacebo's `pl_shader_deband` at its default parameters, run on the
-/// decoded 8-bit 4:2:0 planes before any colour conversion or scaling. The luma plane runs at its size
+/// decoded 8-bit 4:2:0 planes (or, for an HDR plan, the 10-bit 4:2:0 planes of an HDR10 source) before any
+/// colour conversion, tone mapping or scaling. The luma plane runs at its size
 /// and the CbCr plane at its own (half) size with the same radius in its own samples, as libplacebo does
 /// when it debands the planes of a frame (`plane_deband` in `src/renderer.c` passes the same parameters
 /// to every plane). The output has the input's pixel format and size, so the upscale stage after it, or
 /// the renderer, takes it as it would the decoder's frame.
 ///
 /// Playback runs it through a `PipelinedFrameStage` (`begin`), two frames on the GPU at once. A frame the
-/// stage cannot take (another pixel format) passes through, logged once. Three failures in a row, or a
+/// stage cannot take (another pixel format, or for an HDR plan a frame that is not PQ) passes through,
+/// logged once. Three failures in a row, or a
 /// sustained overrun of the frame budget measured in GPU time, switch the stage off for the session,
 /// logged once; every later frame passes through.
 ///
@@ -47,6 +49,10 @@ final class FrameDebander: @unchecked Sendable {
     static let budgetWindow = FrameUpscaler.budgetWindow
     static let budgetFraction = FrameUpscaler.budgetFraction
     static let maxConsecutiveFailures = FrameUpscaler.maxConsecutiveFailures
+    /// The grain amplitude of an HDR plan, in the shader's 0...1 sample domain: one third of the SDR
+    /// default (`DebandReference.grain`), because libplacebo's grain is tuned for SDR and the same
+    /// amplitude is much more visible in PQ. A first guess, to be tuned on device.
+    static let hdrGrain = DebandReference.hdrGrain
     /// Timing lines logged, one per budget window.
     static let timingLines = 10
 
@@ -110,8 +116,14 @@ final class FrameDebander: @unchecked Sendable {
         self.frameInterval = frameInterval
     }
 
+    /// What an SDR plan takes.
     static let supportedFormats: Set<OSType> = [
         kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+    ]
+
+    /// What an HDR plan takes: the 10-bit planes of HDR10, 10 bits in the top of each 16-bit sample.
+    static let supportedHDRFormats: Set<OSType> = [
+        kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange, kCVPixelFormatType_420YpCbCr10BiPlanarFullRange,
     ]
 
     /// One frame start to finish on the calling thread, nil whenever the caller should deliver the
@@ -136,17 +148,29 @@ final class FrameDebander: @unchecked Sendable {
         guard !isDisabled else { return .passThrough }
         trackFrameInterval(pts)
         let format = CVPixelBufferGetPixelFormatType(input)
-        guard Self.supportedFormats.contains(format) else {
-            notePassThrough("pixel format \(format) is not 8-bit 4:2:0")
-            return .passThrough
-        }
-        // The decision keeps HDR out already; a frame that says otherwise is never debanded (tone mapping
-        // and the grain would disagree about what the sample values mean).
-        if let transfer = CVBufferCopyAttachment(input, kCVImageBufferTransferFunctionKey, nil) as? String,
-           transfer == kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ as String
-            || transfer == kCVImageBufferTransferFunction_ITU_R_2100_HLG as String {
-            notePassThrough("the frame is HDR")
-            return .passThrough
+        let transfer = CVBufferCopyAttachment(input, kCVImageBufferTransferFunctionKey, nil) as? String
+        if plan.hdr {
+            guard Self.supportedHDRFormats.contains(format) else {
+                notePassThrough("pixel format \(format) is not 10-bit 4:2:0")
+                return .passThrough
+            }
+            // Only PQ: the grain and the threshold mean something for PQ code values alone.
+            guard transfer == kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ as String else {
+                notePassThrough("the frame is not PQ")
+                return .passThrough
+            }
+        } else {
+            guard Self.supportedFormats.contains(format) else {
+                notePassThrough("pixel format \(format) is not 8-bit 4:2:0")
+                return .passThrough
+            }
+            // The decision keeps HDR out already; a frame that says otherwise is never debanded (tone mapping
+            // and the grain would disagree about what the sample values mean).
+            if transfer == kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ as String
+                || transfer == kCVImageBufferTransferFunction_ITU_R_2100_HLG as String {
+                notePassThrough("the frame is HDR")
+                return .passThrough
+            }
         }
         guard let device, let queue, let io else {
             disable(reason: "no Metal device")
@@ -204,17 +228,31 @@ final class FrameDebander: @unchecked Sendable {
             else { throw Failure("no Metal texture for plane \(plane)") }
             return t
         }
-        let iy = try texture(input, 0, .r8Unorm), ic = try texture(input, 1, .rg8Unorm)
-        let oy = try texture(output, 0, .r8Unorm), oc = try texture(output, 1, .rg8Unorm)
+        // 10-bit planes sit in the top of 16-bit words, so they read as 16-bit unorm; the kernels see
+        // 0...1 either way.
+        let tenBit = Self.supportedHDRFormats.contains(format)
+        let lumaFormat: MTLPixelFormat = tenBit ? .r16Unorm : .r8Unorm
+        let chromaFormat: MTLPixelFormat = tenBit ? .rg16Unorm : .rg8Unorm
+        let iy = try texture(input, 0, lumaFormat), ic = try texture(input, 1, chromaFormat)
+        let oy = try texture(output, 0, lumaFormat), oc = try texture(output, 1, chromaFormat)
         guard let cb = queue.makeCommandBuffer(), let enc = cb.makeComputeCommandEncoder() else {
             throw Failure("no command buffer")
         }
         let fullRange = format == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
+            || format == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange
+        let neutralLuma: Float
+        switch (tenBit, fullRange) {
+        case (false, false): neutralLuma = DebandReference.neutralVideoRangeLuma
+        case (false, true): neutralLuma = DebandReference.neutralFullRangeLuma
+        case (true, false): neutralLuma = DebandReference.neutralVideoRangeLuma10
+        case (true, true): neutralLuma = DebandReference.neutralFullRangeLuma10
+        }
+        let neutralChroma = tenBit ? DebandReference.neutralChroma10 : DebandReference.neutralChroma
+        let grain = plan.hdr ? Self.hdrGrain : DebandReference.grain
         var luma = DebandParams(width: UInt32(iy.width), height: UInt32(iy.height), frame: frameIndex,
-                                neutral: fullRange ? DebandReference.neutralFullRangeLuma
-                                                   : DebandReference.neutralVideoRangeLuma)
+                                neutral: neutralLuma, grain: grain)
         var chroma = DebandParams(width: UInt32(ic.width), height: UInt32(ic.height), frame: frameIndex,
-                                  neutral: DebandReference.neutralChroma)
+                                  neutral: neutralChroma, grain: grain)
         dispatch(enc, kernels.luma, &luma, from: iy, to: oy, io: io)
         dispatch(enc, kernels.chroma, &chroma, from: ic, to: oc, io: io)
         enc.endEncoding()
@@ -335,12 +373,13 @@ final class FrameDebander: @unchecked Sendable {
 }
 
 /// Layout matches `DebandParams` in `DebandShaderSource`: the plane's size in samples, the frame's seed
-/// word and the plane's neutral value (where grain is not added).
+/// word, the plane's neutral value (where grain is not added) and the grain amplitude.
 struct DebandParams {
     var width: UInt32
     var height: UInt32
     var frame: UInt32
     var neutral: Float
+    var grain: Float
 }
 
 /// The two kernels (luma, CbCr), compiled once per process and device.
@@ -378,7 +417,8 @@ final class DebandKernels: @unchecked Sendable {
 /// libplacebo's `pl_shader_deband` and `sh_prng` as Metal compute kernels (LGPL-2.1, libplacebo master at
 /// bd819969bc5de677e9ed01bba984d8799a7ea04e: `src/shaders/sampling.c`, `src/shaders.c`). Defaults from
 /// `PL_DEBAND_DEFAULTS`: 1 iteration, threshold 3.0, radius 16.0, grain 4.0; the shader divides threshold
-/// and grain by 1000 and by the sample scale, which is 1 for an 8-bit unorm texture. `DebandReference` is
+/// and grain by 1000 and by the sample scale, which is 1 for an 8-bit unorm texture (and for the 16-bit unorm planes of HDR10,
+/// which read as 0...1 too; the grain amplitude comes per plane in `DebandParams`). `DebandReference` is
 /// the same arithmetic on the CPU.
 ///
 /// Each thread is one sample of one plane, so luma runs at its size and CbCr (two lanes, one texture) at
@@ -389,13 +429,13 @@ enum DebandShaderSource {
     #include <metal_stdlib>
     using namespace metal;
 
-    struct DebandParams { uint width; uint height; uint frame; float neutral; };
+    struct DebandParams { uint width; uint height; uint frame; float neutral; float grain; };
 
-    // PL_DEBAND_DEFAULTS, with the 1/1000 that pl_shader_deband applies at scale 1.
+    // PL_DEBAND_DEFAULTS, with the 1/1000 that pl_shader_deband applies at scale 1. The grain (default 4.0,
+    // 4.0 / 3 for an HDR plan) comes in DebandParams.
     constant int   kIterations = 1;
     constant float kRadius     = 16.0f;
     constant float kThreshold  = 3.0f / 1000.0f;
-    constant float kGrain      = 4.0f / 1000.0f;
 
     // sh_prng: pcg3d, the result made from the 24 high bits so it stays below 1.0.
     inline float3 debandRand(thread uint3 &s) {
@@ -450,7 +490,7 @@ enum DebandShaderSource {
             res = select(avg, res, diff > bound);
         }
         // Grain, not added near the plane's neutral value.
-        T strength = min(abs(res - T(p.neutral)), T(kGrain));
+        T strength = min(abs(res - T(p.neutral)), T(p.grain));
         res += strength * (lanes<T>(debandRand(state)) - T(0.5f));
         return res;
     }

@@ -1514,7 +1514,9 @@ final class SoftwarePlaybackHost {
     /// stage (`upscaledFrameHandler`) behind it. Two pipelines in a row: the deband stage delivers into the
     /// upscaler's, and `framePipeline` stays the last of them, whose `settle()` settles the first (`upstream`).
     /// The deband output is one extra frame-sized buffer per frame (the stage reads neighbours, so it cannot
-    /// write in place). Never with a picture processing plan (HDR), and never for the dual-layer decoder.
+    /// write in place). Never for the dual-layer decoder. An SDR plan never runs with a picture processing
+    /// plan (HDR); an HDR10 plan (`DebandPlan.hdr`) does: the deband stage runs first, on the PQ frames, and
+    /// the tone mapper behind it takes its output.
     func debandedFrameHandler(
         _ handler: @escaping DecodedFrameHandler,
         decoder: any VideoDecodingPipeline,
@@ -1522,7 +1524,9 @@ final class SoftwarePlaybackHost {
     ) -> DecodedFrameHandler {
         frameDebander = nil
         let downstream = upscaledFrameHandler(handler, decoder: decoder, frameRate: frameRate)
-        guard let plan = debandPlan, videoProcessingPlan == nil, !Self.isDualLayer(decoder) else { return downstream }
+        guard let plan = debandPlan, plan.hdr || videoProcessingPlan == nil, !Self.isDualLayer(decoder) else {
+            return downstream
+        }
         #if !targetEnvironment(simulator)
         if #available(tvOS 26, iOS 26, macOS 26, visionOS 26, *) {
             let interval = frameRate.flatMap { $0.isFinite && $0 > 0 ? 1 / $0 : nil } ?? 1.0 / 25

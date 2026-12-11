@@ -939,10 +939,10 @@ LoadOptions(debanding: .always)                                     // every 8-b
 Low-bitrate 8-bit streams show stair steps in skies and dark gradients. `debanding` smooths them with libplacebo's debanding, ported to Metal, and adds a little grain so they do not come back. `.lowBitrate` leaves a good Blu-ray alone. Pass `sourceVideoBitrateKbps` when your server knows the rate and the container may not say.
 
 - **It moves the title onto the software path,** with that path's rules, like the upscale options.
-- **HDR and Dolby Vision are never debanded.** The load logs one `[Deband]` line saying whether the stage runs and why not.
+- **HDR and Dolby Vision are not debanded by `debanding`.** HDR10 alone can be, with `LoadOptions(debandsHDR: true)` (10-bit PQ, not Dolby Vision, lighter grain, moves the title onto the software path). The load logs one `[Deband]` line saying whether the stage runs and why not.
 - **It never stops playback.** A stage that fails or falls behind switches itself off for the session.
 
-Details in [api.md › debanding](api.md#debanding).
+Details in [api.md › debanding](api.md#debanding) and [api.md › debandsHDR](api.md#debandshdr).
 
 ### Tone mapping HDR10 to the display's peak
 

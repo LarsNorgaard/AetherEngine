@@ -47,6 +47,19 @@ struct DebandPlan: Equatable, Sendable {
     /// measures it from the first seconds of packets (`VideoBitrateEstimator`), frames pass through
     /// undebanded until then, and the engine turns the stage on, or drops the plan, from the result.
     var pendingMeasurement = false
+    /// An HDR10 (PQ) source debanded under `LoadOptions.debandsHDR`: the stage takes 10-bit planes, adds
+    /// the lighter HDR grain, and runs whatever `mode` says (an HDR plan always carries `.always`, there is
+    /// no bitrate rule for it). SDR plans leave it false.
+    var hdr = false
+
+    /// The plan a rebuild of the session hands its next software host, or nil. An SDR plan needs
+    /// `debanding` still on, an HDR plan needs `debandsHDR` still on, and neither survives a stage that
+    /// switched itself off.
+    static func forRebuild(_ plan: DebandPlan?, options: LoadOptions, stageDisabled: Bool) -> DebandPlan? {
+        guard let plan, !stageDisabled else { return nil }
+        let stillWanted = plan.hdr ? options.debandsHDR : options.debanding != .off
+        return stillWanted ? plan : nil
+    }
 }
 
 /// Where a source's video bitrate comes from, in order: the video stream's own declared rate, the
@@ -106,19 +119,26 @@ enum DebandRouteDecision: Equatable {
         isSDR: Bool, isDolbyVision: Bool, isEightBit420: Bool,
         videoBitsPerSecond: Int64?, frameRate: Double?,
         wirelessAirPlayRoute: Bool, demuxedAudioLive: Bool, stageFailedEarlier: Bool,
-        measuresUnknownBitrate: Bool = false
+        measuresUnknownBitrate: Bool = false,
+        debandsHDR: Bool = false, isHDR10: Bool = false
     ) -> DebandRouteDecision {
-        guard mode != .off else { return .notTaken(.preferenceOff) }
+        // `isHDR10`: PQ, 10-bit 4:2:0, the caller's reading of the codecpar. Dolby Vision of any profile
+        // is refused here as well, whatever the caller says.
+        let takesHDR10 = debandsHDR && isHDR10 && !isDolbyVision
+        guard mode != .off || takesHDR10 else { return .notTaken(.preferenceOff) }
         guard osSupportsStage else { return .notTaken(.unsupportedOS) }
-        guard isSDR, !isDolbyVision else { return .notTaken(.hdrOrDolbyVision) }
-        guard isEightBit420 else { return .notTaken(.notEightBit420) }
+        if !takesHDR10 {
+            guard isSDR, !isDolbyVision else { return .notTaken(.hdrOrDolbyVision) }
+            guard isEightBit420 else { return .notTaken(.notEightBit420) }
+        }
         guard width > 0, height > 0 else { return .notTaken(.geometryUnknown) }
         let bpp = videoBitsPerSecond.flatMap { bits in
             frameRate.flatMap { DebandBitrate.bitsPerPixelPerFrame(bitsPerSecond: bits, width: width, height: height,
                                                                    frameRate: $0) }
         }
         var pending = false
-        if mode == .lowBitrate {
+        // HDR10 has no bitrate rule: it is taken like `.always`.
+        if mode == .lowBitrate, !takesHDR10 {
             if let videoBitsPerSecond, videoBitsPerSecond > 0 {
                 guard let bpp else { return .notTaken(.frameRateUnknown) }
                 guard bpp < codec.bitsPerPixelThreshold else { return .notTaken(.bitrateHighEnough) }
@@ -130,8 +150,8 @@ enum DebandRouteDecision: Equatable {
         guard !wirelessAirPlayRoute else { return .notTaken(.wirelessAirPlayRoute) }
         guard !demuxedAudioLive else { return .notTaken(.demuxedAudioLive) }
         guard !stageFailedEarlier else { return .notTaken(.stageFailedEarlier) }
-        return .taken(DebandPlan(width: width, height: height, codec: codec, mode: mode, bitsPerPixel: bpp,
-                                 pendingMeasurement: pending))
+        return .taken(DebandPlan(width: width, height: height, codec: codec, mode: takesHDR10 ? .always : mode,
+                                 bitsPerPixel: bpp, pendingMeasurement: pending, hdr: takesHDR10))
     }
 
     /// The decision for a `pendingMeasurement` plan once the software host measured the video bitrate: the
@@ -139,7 +159,9 @@ enum DebandRouteDecision: Equatable {
     /// else the measured packet rate. The checks the load already made (HDR, route, memory) are not asked
     /// again.
     static func decideMeasured(_ plan: DebandPlan, measuredBitsPerSecond: Int64, frameRate: Double?) -> DebandRouteDecision {
-        decide(
+        // SDR only: an HDR plan is never pending a measurement, and keeps its plan if one asks.
+        if plan.hdr { return .taken(plan) }
+        return decide(
             mode: plan.mode, osSupportsStage: true, width: plan.width, height: plan.height, codec: plan.codec,
             isSDR: true, isDolbyVision: false, isEightBit420: true,
             videoBitsPerSecond: measuredBitsPerSecond, frameRate: frameRate,
@@ -158,6 +180,10 @@ enum DebandRouteDecision: Equatable {
             return nil
         case let .taken(plan):
             let size = "\(plan.width)x\(plan.height), codec \(plan.codec.rawValue)"
+            if plan.hdr {
+                return "[Deband] taken: \(size), HDR10, libplacebo defaults, HDR grain "
+                    + String(format: "%.2f", Double(DebandReference.hdrGrainParameter))
+            }
             if plan.pendingMeasurement {
                 return "[Deband] taken: \(size), video bitrate unknown, measuring it over the first "
                     + String(format: "%.1f", VideoBitrateEstimator.windowSeconds)

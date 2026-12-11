@@ -7058,9 +7058,10 @@ public final class AetherEngine: ObservableObject {
         sourceSoftwareOnlyForUpscale = sourceUpscalePlan != nil && !useSoftwarePath
         if sourceUpscalePlan != nil { useSoftwarePath = true }
         // Debanding, the same place and the same reason: it only ever adds the software path. It does not
-        // take a source the other stages hold back from the native path (HDR is excluded by its own check).
+        // take a source the other stages hold back from the native path. HDR10 is taken only under
+        // `debandsHDR`, and the same `useSoftwarePath = true` below moves it off AVPlayer as it does an SDR source.
         let debandDecision: DebandRouteDecision
-        if options.debanding == .off {
+        if options.debanding == .off, !options.debandsHDR {
             debandDecision = .notTaken(.preferenceOff)
         } else {
             let debandVideoStream = probeOpened ? probe.stream(at: probe.videoStreamIndex) : nil

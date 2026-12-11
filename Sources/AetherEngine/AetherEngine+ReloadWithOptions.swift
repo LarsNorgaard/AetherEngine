@@ -370,7 +370,7 @@ public enum SessionReloadRefusal: String, Sendable, Equatable, CustomStringConve
     /// effect. Call `load()` again with the new option. Turning it off is honoured in place, and URL
     /// sources are not affected: their correction re-runs `load()`.
     case upscaleRouteNeedsFreshLoad
-    /// A correction that turns `debanding` on, or switches it between `.lowBitrate` and `.always`, for a
+    /// A correction that turns `debanding` or `debandsHDR` on, or switches `debanding` between `.lowBitrate` and `.always`, for a
     /// session that plays from a custom `IOReader` source. The route is decided by `load()`, which a custom
     /// source's in-place rebuild does not re-run. Call `load()` again with the new option. Turning it off
     /// is honoured in place, and URL sources are not affected: their correction re-runs `load()`.
@@ -609,13 +609,16 @@ enum SessionOptionCorrection {
             && !(current.upscalesLowResolutionVideo || current.upscalesFullHDVideo)
     }
 
-    /// Why a correction of `debanding` cannot be honoured, or nil when it can. Same rule as
-    /// `upscaleRouteRefusal`: on a custom source turning it on, or changing a mode that is already on, is
+    /// Why a correction of `debanding` or `debandsHDR` cannot be honoured, or nil when it can. Same rule as
+    /// `upscaleRouteRefusal`: on a custom source turning either on, or changing a mode that is already on, is
     /// refused; turning it off is honoured, because the next host simply gets no plan.
     static func debandRouteRefusal(
         isCustomSource: Bool, current: LoadOptions, proposed: LoadOptions
     ) -> SessionReloadRefusal? {
-        guard isCustomSource, proposed.debanding != .off, proposed.debanding != current.debanding else { return nil }
+        guard isCustomSource else { return nil }
+        let debandingChanges = proposed.debanding != .off && proposed.debanding != current.debanding
+        let hdrTurnsOn = proposed.debandsHDR && !current.debandsHDR
+        guard debandingChanges || hdrTurnsOn else { return nil }
         return .debandRouteNeedsFreshLoad
     }
 
@@ -676,7 +679,7 @@ enum SessionOptionCorrection {
     static let knownFields: [String] = [
         "sourceDiagnosticsContext",
         "omitCriteriaColorExtensions", "suppressDisplayCriteria", "displayCriteriaOwner", "httpHeaders", "decryption", "nativeVideoFrameDiagnostics", "nativeVideoFrameRecovery", "hostRetriesExhaustedLiveReplay",
-        "keepDvh1TagWithoutDV", "forceDolbyVisionOnNonDVDisplay", "preferHDR10PlusOverForcedDolbyVision", "dolbyVisionHandling", "hdr10PlusHandling", "untaggedVideoColor", "preferDualLayerDolbyVision", "dualLayerRoute", "foldsDolbyVisionFEL", "upscalesLowResolutionVideo", "upscaleScaler", "upscalesFullHDVideo", "upscalesFullHDWithSuperResolution", "debanding", "sourceVideoBitrateKbps", "videoProcessing", "matchContentEnabled",
+        "keepDvh1TagWithoutDV", "forceDolbyVisionOnNonDVDisplay", "preferHDR10PlusOverForcedDolbyVision", "dolbyVisionHandling", "hdr10PlusHandling", "untaggedVideoColor", "preferDualLayerDolbyVision", "dualLayerRoute", "foldsDolbyVisionFEL", "upscalesLowResolutionVideo", "upscaleScaler", "upscalesFullHDVideo", "upscalesFullHDWithSuperResolution", "debanding", "debandsHDR", "sourceVideoBitrateKbps", "videoProcessing", "matchContentEnabled",
         "panelIsInHDRMode", "attemptsHDRMasterOnUnprovenPanel", "panelPresentsDolbyVision",
         "audioBridgeMode", "objectAudioRendering", "rendersDTSXObjectAudio", "stereoPresentation", "isLive", "audioOnly",
         "dvrWindowSeconds",

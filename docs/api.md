@@ -495,7 +495,7 @@ Both refusals are thrown BEFORE any teardown, so a refused correction leaves the
 | `AetherEngineError.sessionNotReloadable(.softwarePathCannotRepresentSource)` | the correction moves a native session onto the software path, and the source's only signal is IPT-PQ-c2 (Dolby Vision HEVC Profile 5 or 20, AV1 Profile 10.0). The software decoders pass that on as YCbCr, so the picture would render green/purple. |
 | `AetherEngineError.sessionNotReloadable(.dualLayerRouteNeedsFreshLoad)` | the correction changes `preferDualLayerDolbyVision` (or `dolbyVisionHandling` or `dualLayerRoute` while the preference is on) on a custom `IOReader` Profile 7 session. The in-place rebuild keeps the route the session was loaded with; call `load()` again with the new option. |
 | `AetherEngineError.sessionNotReloadable(.upscaleRouteNeedsFreshLoad)` | the correction turns `upscalesLowResolutionVideo`, `upscalesFullHDVideo` or `upscalesFullHDWithSuperResolution` on, or changes `upscaleScaler` while the former is on (AE#1039), for a custom `IOReader` session. Call `load()` again with the new option. See note 2. |
-| `AetherEngineError.sessionNotReloadable(.debandRouteNeedsFreshLoad)` | the correction turns `debanding` on, or switches it between `.lowBitrate` and `.always`, for a custom `IOReader` session. Call `load()` again with the new option. See note 2. |
+| `AetherEngineError.sessionNotReloadable(.debandRouteNeedsFreshLoad)` | the correction turns `debanding` or `debandsHDR` on, or switches `debanding` between `.lowBitrate` and `.always`, for a custom `IOReader` session. Call `load()` again with the new option. See note 2. |
 | `AetherEngineError.sessionNotReloadable(.videoProcessingRouteNeedsFreshLoad)` | the correction turns `videoProcessing` on, or changes its target while it is on, for a custom `IOReader` session (#957). Call `load()` again with the new option. See note 2. |
 | `AetherEngineError.sessionNotReloadable(.untaggedVideoColorNeedsFreshLoad)` | the correction changes `untaggedVideoColor` for a custom `IOReader` session (AE#1103). Call `load()` again with the new option. See note 2. |
 | `AetherEngineError.sessionNotReloadable(.demuxedAudioLiveIsNativeOnly)` | the correction moves a demuxed-audio live session onto the software path. The side-audio merge does not exist there, so it would play silent. |
@@ -3605,7 +3605,7 @@ The numbers are tuned so that a 1080p24 H.264 WEB rip near 10 Mbps (0.20) is deb
 
 **What it does.** One iteration, threshold 3.0, radius 16, grain 4.0 (libplacebo's `PL_DEBAND_DEFAULTS`), per plane: luma at its size, CbCr at its own size, the radius in each plane's own samples. The grain is seeded per sample and per frame, so it does not hold still. The output has the input's pixel format and size. With an upscale option also on, debanding runs first and the upscale stage takes its output.
 
-**Not taken** for HDR (PQ, HLG), Dolby Vision, a source that is not 8-bit 4:2:0, an unknown size, a wireless AirPlay route, a demuxed-audio live stream, and (`.lowBitrate`) a declared bitrate with an unknown frame rate, or a bitrate that is high enough (declared or measured). The load logs one line:
+**Not taken** for HDR (PQ, HLG; HDR10 has its own switch, [`debandsHDR`](#debandshdr)), Dolby Vision, a source that is not 8-bit 4:2:0, an unknown size, a wireless AirPlay route, a demuxed-audio live stream, and (`.lowBitrate`) a declared bitrate with an unknown frame rate, or a bitrate that is high enough (declared or measured). The load logs one line:
 
 - `[Deband] taken: 1920x1080, codec h264, 0.19 bpp (threshold 0.25), libplacebo defaults`
 - `[Deband] not taken (video bitrate unknown)` and the other reasons
@@ -3613,6 +3613,22 @@ The numbers are tuned so that a 1080p24 H.264 WEB rip near 10 Mbps (0.20) is deb
 **How it behaves.** The stage never stops playback. A frame it cannot process is delivered as decoded. Three failures in a row, or a sustained overrun of the frame budget in GPU time, switch it off for the session (`[Deband] disabled: ...`): the session stays on the software path and plays on without it, and later loads of a source at least as large and as fast do not take the route. A timing line (`[Deband] timing: ... ms mean per frame (GPU ... ms)`) is logged once per 48 frames, ten times.
 
 **Correcting it.** A tuning field, correctable through `reloadAtCurrentPosition(applying:)` on a URL source, which re-runs `load()` and decides the route again. On a custom `IOReader` source, turning it on, or switching between `.lowBitrate` and `.always`, is refused with `SessionReloadRefusal.debandRouteNeedsFreshLoad`; turning it off is honoured in place.
+
+#### `debandsHDR`
+
+`LoadOptions.debandsHDR: Bool`, default `false`. Debands HDR10 video, independent of `debanding` (which stays 8-bit SDR only): with `debanding == .off` and `debandsHDR == true`, an HDR10 source is still debanded. It is for UHD masters with smooth skies and little grain, where the 10-bit steps of the PQ curve can show as faint contours on a large OLED.
+
+| Source | Result |
+| --- | --- |
+| HDR10 (PQ), 10-bit 4:2:0, not Dolby Vision | Taken. The stage always runs, there is no bitrate rule. |
+| HLG, any Dolby Vision profile, 8-bit or non-4:2:0 | Not taken: `[Deband] not taken (...)`. |
+
+- **Same algorithm, 10-bit planes.** libplacebo's threshold and radius are unchanged. The planes are read as 16-bit unorm (the 10 bits sit in the top of each sample), and the output has the input's pixel format, size and HDR10 colour tags and mastering metadata.
+- **Lighter grain.** libplacebo's grain is tuned for SDR, and in PQ the same amplitude shows more. An HDR plan uses 1.33, a third of the SDR 4.0. This is a first guess, to be tuned on device.
+- **Order.** The stage runs on the decoded frames before the picture processing (tone map) stage, so a tone mapped HDR10 title is debanded and then tone mapped. A frame that is not PQ passes through. The dual-layer decoder never gets it.
+- **Costs.** The same as `debanding`: the title moves onto `SoftwarePlaybackHost`, and a 4K frame costs one extra GPU pass. A 4K60 source can overrun the frame budget, which switches the stage off for the session.
+- **Log line.** `[Deband] taken: 3840x2160, codec hevc, HDR10, libplacebo defaults, HDR grain 1.33`.
+- **Correcting it.** A tuning field, like `debanding`. On a custom `IOReader` source, turning it on is refused with `SessionReloadRefusal.debandRouteNeedsFreshLoad`; turning it off is honoured in place.
 
 #### Picture enhancements switch
 

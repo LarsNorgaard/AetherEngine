@@ -18,11 +18,23 @@ enum DebandReference {
     static let threshold: Float = 3.0 / 1000
     static let grain: Float = 4.0 / 1000
 
+    /// The grain parameter of an HDR10 plan: one third of libplacebo's default of 4.0. libplacebo's grain is
+    /// tuned for SDR, and in PQ the same amplitude shows much more. A first guess, to be tuned on device.
+    static let hdrGrainParameter: Float = 4.0 / 3
+    static let hdrGrain: Float = hdrGrainParameter / 1000
+
     /// 8-bit neutral values in the 0...1 sample domain, `renderer.c`: video-range luma 16/256 times
     /// 256/255 = 16/255, full-range luma 0, chroma 0.5 times 256/255 = 128/255.
     static let neutralVideoRangeLuma: Float = 16.0 / 255
     static let neutralFullRangeLuma: Float = 0
     static let neutralChroma: Float = 128.0 / 255
+
+    /// The same neutral values for the 10-bit planes of a P010 buffer, which hold the 10 bits in the top of
+    /// a 16-bit word (a `r16Unorm` read is code * 64 / 65535): video-range luma code 64, chroma code 512.
+    /// Full-range luma is 0 as for 8 bit.
+    static let neutralVideoRangeLuma10: Float = (64.0 * 64.0) / 65535
+    static let neutralFullRangeLuma10: Float = 0
+    static let neutralChroma10: Float = (512.0 * 64.0) / 65535
 
     /// The generator's state: gl_FragCoord.xy truncated to integers, and the frame index.
     struct State: Equatable {

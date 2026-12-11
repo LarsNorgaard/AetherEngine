@@ -756,7 +756,7 @@ public struct LoadOptions: Sendable, Equatable {
     /// What it costs: a debanded title plays on `SoftwarePlaybackHost`, not AVPlayer, with the same limits
     /// as the upscale stages (no AVPlayer Picture in Picture, less over AirPlay, an E-AC-3 Atmos track plays
     /// as its channel bed). Each frame also costs one extra pass over the picture, a few texture reads per
-    /// sample. HDR (PQ, HLG), Dolby Vision, sources that are not 8-bit 4:2:0, a wireless AirPlay route and a
+    /// sample. HDR (PQ, HLG; HDR10 has its own switch, `debandsHDR`), Dolby Vision, sources that are not 8-bit 4:2:0, a wireless AirPlay route and a
     /// demuxed-audio live stream keep their usual route; the load logs one `[Deband]` line saying which.
     /// It runs before the upscale stages when both are on. The stage never stops playback: a frame it
     /// cannot process is delivered as decoded, and repeated failures or a sustained overrun of the frame
@@ -766,6 +766,25 @@ public struct LoadOptions: Sendable, Equatable {
     /// re-runs `load()` and re-decides the route. On a custom `IOReader` source turning it on is refused
     /// with `SessionReloadRefusal.debandRouteNeedsFreshLoad`; turning it off is honoured in place.
     public var debanding: DebandMode = .off
+
+    /// Debanding of HDR10 video, independent of `debanding` (which stays 8-bit SDR only). `false` (the
+    /// default) leaves HDR10 alone. On, a 10-bit 4:2:0 HDR10 (PQ) source that is not Dolby Vision is
+    /// debanded with libplacebo's algorithm on the decoded frames, before the tone mapping stage when
+    /// `videoProcessing` tone maps the title. It is for UHD masters with smooth skies and little grain,
+    /// where the 10-bit steps of the PQ curve can show as faint contours on a large OLED. The stage always
+    /// runs, there is no bitrate rule, and `debanding` can stay `.off`. The grain is a third of the SDR
+    /// stage's, because PQ shows the same amplitude more strongly.
+    ///
+    /// HLG and every Dolby Vision profile keep their usual route. What it costs: the title plays on
+    /// `SoftwarePlaybackHost`, not AVPlayer, with the same limits as `debanding` (no AVPlayer Picture in
+    /// Picture, less over AirPlay, an E-AC-3 Atmos track plays as its channel bed), and a 4K frame costs
+    /// one extra GPU pass, so a 4K60 source can overrun the frame budget, which switches the stage off for
+    /// the session. The load logs one `[Deband]` line saying whether it was taken. Default `false`.
+    ///
+    /// A tuning field: `reloadAtCurrentPosition(applying:)` carries a change on a URL source, which
+    /// re-runs `load()`. On a custom `IOReader` source turning it on is refused with
+    /// `SessionReloadRefusal.debandRouteNeedsFreshLoad`; turning it off is honoured in place.
+    public var debandsHDR: Bool = false
 
     /// The source's video bitrate in kilobits per second, for hosts that know it from their server (a
     /// Jellyfin item's media source, say). Used by `debanding == .lowBitrate` only when the container
@@ -1616,6 +1635,7 @@ public struct LoadOptions: Sendable, Equatable {
         upscalesFullHDVideo: Bool = false,
         upscalesFullHDWithSuperResolution: Bool = false,
         debanding: DebandMode = .off,
+        debandsHDR: Bool = false,
         sourceVideoBitrateKbps: Int? = nil,
         videoProcessing: VideoProcessingOptions? = nil,
         matchContentEnabled: Bool = true,
@@ -1709,6 +1729,7 @@ public struct LoadOptions: Sendable, Equatable {
         self.upscalesFullHDVideo = upscalesFullHDVideo
         self.upscalesFullHDWithSuperResolution = upscalesFullHDWithSuperResolution
         self.debanding = debanding
+        self.debandsHDR = debandsHDR
         self.sourceVideoBitrateKbps = sourceVideoBitrateKbps
         self.videoProcessing = videoProcessing
         self.matchContentEnabled = matchContentEnabled

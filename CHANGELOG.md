@@ -12,6 +12,12 @@ the public-API contract.
 
 ### Added
 
+- **Opt-in debanding for HDR10 sources.** Some UHD masters have smooth skies with almost no grain, where the 10-bit PQ
+  code steps can show as faint contours on a large OLED. `LoadOptions.debandsHDR` (`false` by default, independent of
+  `debanding`) runs libplacebo's debanding on the 10-bit planes of an HDR10 source that is not Dolby Vision, with a
+  third of the SDR grain, before the tone mapping stage. It moves the title onto the software path. HLG and Dolby
+  Vision keep their usual route. The load logs `[Deband] taken: ..., HDR10, libplacebo defaults, HDR grain 1.33`.
+
 - **Upscaling and debanding of live TV.** Four changes for a 720p50 or 1080i25 channel on an Apple TV 4K. Above 30 fps
   a plan with a VideoToolbox super-resolution pass now runs that pass alone (MetalFX does not fit a 50 fps frame on an
   A15) and the display scales the rest; the load logs `ML 2x only, no MetalFX (50 fps)`. The new, experimental

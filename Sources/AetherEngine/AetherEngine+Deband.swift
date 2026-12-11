@@ -15,14 +15,15 @@ extension AetherEngine {
         audioBitsPerSecond: [Int64], dvProfile: Int?, wirelessAirPlayRoute: Bool, demuxedAudioLive: Bool,
         outputFrameRate: Double? = nil
     ) -> DebandRouteDecision {
-        // Spares the off case everything below.
-        guard options.debanding != .off else { return .notTaken(.preferenceOff) }
+        // Spares the off case everything below. `debandsHDR` alone keeps the HDR10 case going.
+        guard options.debanding != .off || options.debandsHDR else { return .notTaken(.preferenceOff) }
 
         var width = 0, height = 0
         var frameRate: Double?
         var codec = DebandCodec.other
         var isSDR = true
         var isEightBit420 = true
+        var isHDR10 = false
         var streamBitRate: Int64 = 0
         if let stream = videoStream, let cp = stream.pointee.codecpar {
             width = Int(cp.pointee.width)
@@ -32,6 +33,10 @@ extension AetherEngine {
             isSDR = UpscaleRouteDecision.isSDR(colorTransfer: cp.pointee.color_trc)
             isEightBit420 = UpscaleRouteDecision.isEightBit420(
                 pixelFormat: cp.pointee.format, bitsPerRawSample: cp.pointee.bits_per_raw_sample)
+            // HDR10: PQ, 10-bit 4:2:0, not Dolby Vision. HLG and every Dolby Vision profile stay out.
+            isHDR10 = dvProfile == nil && cp.pointee.color_trc == AVCOL_TRC_SMPTE2084
+                && UpscaleRouteDecision.isTenBit420(
+                    pixelFormat: cp.pointee.format, bitsPerRawSample: cp.pointee.bits_per_raw_sample)
             streamBitRate = probe?.declaredBitrate(stream: stream) ?? 0
         }
         let bitsPerSecond = DebandBitrate.resolve(
@@ -52,14 +57,14 @@ extension AetherEngine {
             wirelessAirPlayRoute: wirelessAirPlayRoute, demuxedAudioLive: demuxedAudioLive,
             stageFailedEarlier: sourceDebandDisabled
                 || DebandFailureMemory.contains(width: width, height: height, frameRate: frameRate),
-            measuresUnknownBitrate: true)
+            measuresUnknownBitrate: true, debandsHDR: options.debandsHDR, isHDR10: isHDR10)
     }
 
     /// What an in-session rebuild hands the next software host: the plan the load decided, unless the
-    /// option was turned off since or the stage switched itself off.
+    /// option it came from (`debanding` for an SDR plan, `debandsHDR` for an HDR10 plan) was turned off
+    /// since or the stage switched itself off.
     var debandPlanForRebuild: DebandPlan? {
-        guard loadedOptions.debanding != .off, !sourceDebandDisabled else { return nil }
-        return sourceDebandPlan
+        DebandPlan.forRebuild(sourceDebandPlan, options: loadedOptions, stageDisabled: sourceDebandDisabled)
     }
 
     /// Connects the stage `host`'s load built to the session. A failure latches the stage off for the
