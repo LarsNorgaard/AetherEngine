@@ -144,7 +144,7 @@ struct LiveUpscaleRouteTests {
 
     /// AE#1229: 720p is above SD, so the automatic route gives it Lanczos at every frame rate.
     @Test func a720pSourceOnTheAutomaticRouteRunsLanczos() throws {
-        let plan = try #require(decide(frameRate: 50, source: geo(1280, 720)).plan)
+        let plan = try #require(decide(source: geo(1280, 720), frameRate: 50).plan)
         #expect(plan.scaler == .lanczos && plan.mlScale == nil && !plan.mlOnly)
     }
 
