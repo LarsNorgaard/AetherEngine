@@ -115,10 +115,11 @@ A VOD playlist lists every segment before any of them exists, so the engine must
 
 The plan needs the source's keyframe positions, read from the container's keyframe index:
 
-- **MKV / MP4:** from a brief cue prewarm, a bounded seek that loads the index (Matroska Cues, or the MP4 `stss` sync-sample table).
+- **MP4 / MOV, AVI:** the index is read at open (the MP4 `stss` sync-sample table, the AVI `idx1`).
+- **MKV / WebM, ASF:** the demuxer reads its index on the first seek, so a cue prewarm runs: a bounded seek just past the first indexed keyframe, or past zero when none is indexed yet (`cuePrewarmTargetSeconds`, 1 ms), that loads Matroska Cues stored after the clusters, or the ASF simple index. The seek lands in the head the open already read without falling below entry 0 on delayed-start titles. A seek to the middle cost a read there, and with no Cues a linear scan up to the 10 s cap.
 - **The duration is read again after the prewarm.** A Matroska file that keeps the timestamps of a longer source can declare its end timestamp as its Duration (ffmpeg does, mkvmerge writes the span). Only the loaded Cues can tell the two apart, so the plan takes `duration` after the prewarm, not before it (AE#1236, [formats › Files with broken timestamps](formats.md#files-with-broken-timestamps-or-bitstreams)).
-- **No prewarm** where the seek cannot load an index or would cost too much: a forward-only source (the seek would be a linear read of the producer's only pass, AE#550), a segmented HLS ingest (every reposition refetches a segment, #268), and an MPEG-DASH source (a fragmented MP4 with no `stss`, AE#1075). `cuePrewarmMayRun` holds that rule.
-- **MPEG-TS / M2TS:** these have no index, so only whatever `avformat_find_stream_info` plus that seek happened to scan.
+- **No prewarm** where the seek cannot load an index or would cost too much: a forward-only source (the seek would be a linear read of the producer's only pass, AE#550), a segmented HLS ingest (every reposition refetches a segment, #268), and an MPEG-DASH source (a fragmented MP4 with no `stss`, AE#1075). `cuePrewarmMayRun` holds that rule. `cuePrewarmCanLoadIndex` skips it for every container other than those above, and for a disc title. A Matroska file whose Cues come before the clusters skips it too: its index already reaches to within two segments of the end at open (`keyframeIndexIsCompleteAtOpen`).
+- **MPEG-TS / M2TS:** these have no index, so only whatever `avformat_find_stream_info` happened to scan. They get no prewarm: on a remote file the seek was a byte-space binary search that could run to the 10 s cap, and the index it left was still too sparse to trust.
 
 `keyframeIndexIsTrustworthy` runs three checks before trusting that index. If one fails, the engine uses a uniform-stride plan instead (boundaries at even intervals).
 
@@ -126,7 +127,7 @@ The plan needs the source's keyframe positions, read from the container's keyfra
 | --- | --- | --- |
 | Gap | The largest gap between consecutive keyframes stays under a cap. | A clustered TS index gaps by thousands of seconds. Trusting it builds a first segment thousands of seconds long, which the `frag_custom` muxer buffers whole in RAM (#64). |
 | Coverage | First to last indexed keyframe spans at least one `targetSegmentDuration`. | A remote MKV whose Cues tail read fails. The prewarm loads nothing; only the keyframes seen at open (the first few seconds) survive. Their gaps are tiny, so the gap check passes, but no keyframe reaches the first segment boundary. The plan would collapse into one whole-file segment, from which AVPlayer loads zero tracks (`kFigAssetError_TrackNotFound`, #91). |
-| Tail | The coverage reaches within 60 s of the source duration. | A dense index that stops minutes short is a partial scan, for example an MKV whose Cues are missing or point past EOF, so only what the capped prewarm walked is known. Trusting it cuts a last segment from the final scanned keyframe to the end of the title, which the producer can never finish (PR #703). |
+| Tail | The coverage reaches within 60 s of the source duration. | A dense index that stops minutes short is a partial index, for example an MKV whose Cues cover only the start of the file or point past EOF. Trusting it cuts a last segment from the final indexed keyframe to the end of the title, which the producer can never finish (PR #703). |
 
 The uniform fallback anchors segment 0 at the content start, so a title that starts late does not advertise empty leading segments.
 
@@ -286,7 +287,7 @@ The key that decides reuse is the URL, the options without the diagnostics label
 
 Two things keep a Resume of a file without a keyframe index from paying the index work again:
 
-- The candidate is taken before the cue prewarm. When the parked session's prewarm hit its cap and its plan fell back to the uniform stride (`ParkedSegmentSession.UnindexedSource`, the file's byte size and duration), a load of the same file skips the prewarm. On a remote MKV without Cues that was the whole 10 s cap before every Resume.
+- The candidate is taken before the cue prewarm. When the parked session's prewarm found no usable index (it hit its cap, or the index it left failed `keyframeIndexIsTrustworthy`) and its plan fell back to the uniform stride (`ParkedSegmentSession.UnindexedSource`, the file's byte size and duration), a load of the same file skips the prewarm. On a remote MKV without Cues that was the whole 10 s cap before every Resume, back when the prewarm seeked to the middle.
 - A session that adopted segments seeks its first producer on the pump thread (`HLSSegmentProducer.positionBeforeFirstRead`) instead of in `prepare()`. Without an index that seek is a linear read up to the frontier, and the playhead has the adopted span to play meanwhile. A restart that meets the pump still in it takes the wedged-read path (fresh demuxer after 5 s).
 
 **Whole-source prefetch (opt-in).** A forward window larger than that is an explicit host opt-in through `LoadOptions.forwardBufferSegments` (up to 2700 segments, ~3 h, #207). It drops the budget's 2 GiB default cap but keeps the quarter-of-free-space clamp.
@@ -386,6 +387,9 @@ AVPlayer gets each VOD segment while the producer is still writing it, not after
 - The muxer flushes a fragment (a `moof` plus its `mdat`) about every 0.5 s (`HLSSegmentProducer.progressiveFragmentSeconds`). Without the option it holds up to 8 s.
 - The producer registers the segment's staging file with the cache as it opens it. The file is only appended to, then renamed as it stands when it is adopted, so a reader always sees a growing prefix of the final segment.
 - The loopback server answers with a chunked response and sends each fragment as it lands (`ProgressiveSegmentReader`). It ends at the seal.
+- The reader sleeps on the cache until the muxer reports a write, a seal or an abandon (`SegmentCache.noteStagingGrew`), with a 250 ms fallback (`ProgressiveSegmentReader.fallbackWaitSeconds`). It used to poll the file every 20 ms. Each chunk is read into one buffer the reader keeps, not a fresh one per chunk.
+- A client that closes its connection mid-segment ends the serve at the reader's next wait, not when the producer seals the segment.
+- Accepted connections set `TCP_NODELAY`. A chunk is three sends (size line, bytes, CRLF), and with Nagle's algorithm the small ones waited for the client's delayed ACK of the one before. They set no send timeout: AVPlayer stops reading while its buffer is full, and a timed-out send would end a healthy connection.
 - A segment the producer abandons (restart, failed cut, teardown) ends its connection without the final chunk. AVPlayer then asks again instead of taking the partial bytes for a whole segment.
 - Each chunk sent counts as fetch activity for the #65 wedge watchdog. Otherwise one long transfer would read as AVPlayer having stopped fetching.
 
@@ -414,6 +418,10 @@ So a VOD serve still running at 2 s sends the response headers early: a `200` wi
 - `ItemDeathReviveGate` caps this at 3 attempts per dead spot. Playback progress, or a user seek away, restores the budget.
 - The fresh item resumes only if the host's play intent says the viewer was playing. A paused title whose item dies (a tvOS screensaver taking the display is one way) is reloaded and stays paused.
 
+**If AVPlayer stalls and stops fetching.** A stall arms a two-stage watchdog (#65, #93). After 6 s with no media fetch (`stallReengageGraceSeconds`), stage 1 nudges AVPlayer with a seek to its own position. After a second silent window, stage 2 replaces the item at that position, because the `-15628` loader poison ignores seeks.
+
+Both stages take the position from the rendered-position mirror, never from `AVPlayer.currentTime()` (AE#422). That getter is a synchronous XPC round trip to the media server, and these stages run on the main actor while that server is the thing not answering. One such read froze a host for 13.3 s.
+
 ### Where a producer revive aims
 
 When a VOD pump dies (a read error, a refused credential renewed by the host, a muxer failure, the AE#222 audio moov prime), the engine rebuilds the producer at one spot. `consumerRecoveryTarget()` picks it, in this order:
@@ -423,6 +431,21 @@ When a VOD pump dies (a read error, a refused credential renewed by the host, a 
 3. AVPlayer's rendered position.
 
 Rule 2 is what keeps a resume. Before the first frame the rendered position is still 0, so a revive during startup used to restart the producer at seg0 while AVPlayer waited for a segment near the resume point. A sequential origin is the exception: its first producer reads from byte 0 anyway, so there is no start position to keep.
+
+### A stall while AVPlayer waits on the loopback
+
+The stall watchdog (#65, #93) nudges AVPlayer 6 s into a stall with no media fetch and replaces its item 6 s later. That ladder is for a consumer whose loader died (`-15628`), which asks for nothing.
+
+A VOD stall can look the same while AVPlayer is still waiting on us. It asked for a segment, and the producer behind that request is waiting on a source that went quiet. A satellite link handing over (airplane Wi-Fi) goes silent for 10 to 15 s, and `AVIOReader` replaces a silent connection after 20 s. A nudge or a fresh item at 6 or 12 s only throws the request away and asks for the same segment again.
+
+So on VOD the ladder holds while a media request is open on the loopback and its client still reads (`HLSLocalServer.hasWaitingMediaServe`):
+
+- **What holds.** Each rung (stage 1, stage 2, and the stage 2 the wedge re-anchor arms) checks before it acts. Nothing else changes: the fetch count is frozen when a rung gets there, and a progressive chunk counts as a fetch, so the producer has delivered nothing to that request.
+- **Waiting means waiting on the producer.** A request counts only while its serve waits for the segment or for the next progressive chunk, never while it writes. A write blocked on a client that stopped reading is the dead loader the ladder exists for.
+- **Release.** The hold ends early when a media fetch arrives or the request leaves the loopback (answered, or dropped by its client). The hold is polled once a second. A release is not taken as recovery on its own, since a dead loader's open socket still takes chunks until its send buffer fills. Stage 1 re-watches as it does for fetch activity. Stage 2 watches one more 6 s grace window at a time and stands down only when the player plays or the fetches keep moving (`maxStallWatchPasses`).
+- **Cap.** One window of 30 s from the stall (`stallHoldCapSeconds`), shared by both rungs. The wedge-path stage 2 counts it from its nudge, since it has no stall. If stage 1 used the whole window, it nudges at about 30 s and stage 2 sleeps its 6 s grace and replaces the item without holding again. So a `-15628` loader that died with a request still open gets its fresh item at about 36 s instead of 12 s.
+- **Live is unchanged.** A live stall with nothing finalized goes to the host retune at once (#405). The live ingest and the reopen own a lost source there. On the native path the ingest's longer budget for a lost link (28 s, [Formats › HLS live ingest](formats.md#hls-live-ingest)) therefore bridges a dropout only while AVPlayer's buffer lasts plus the ladder's 12 s.
+- **Log lines:** `#65 stage-1 held`, `released`, `hold ended after`.
 
 ### End-of-item recovery
 
@@ -675,6 +698,8 @@ the waiter would have started (PR #1178).
 Scrub images (the thumbnails shown while the viewer drags the timeline) come from bytes the session already holds wherever it can, so they cost no second connection. Host API: [api.md, Stills and thumbnails](api.md#stills-and-thumbnails).
 
 - **Cache-backed stills.** `scrubThumbnail` decodes what the session holds: the loopback segment cache on the native route (`AetherEngine+ScrubThumbnail.swift`), and the DVR packet ring (the buffer of recent live packets) or the packet cache on the software host (`SoftwareStillExtractor`). The software extractor drives a real `SoftwareVideoDecoder`, so deinterlacing and pixel aspect match the picture on screen.
+- **The segment's init is named by a number.** A cache-backed still names its source by the segment and the init it decodes with. The init is named by a generation the segment cache bumps whenever the init changes (`SegmentCache.peekInitWithGeneration`), not by a base64 copy of the init, so a still request no longer encodes a few KB into a string.
+- **The HDR tone-map graph is kept.** An HDR still goes through a libavfilter graph (zscale, tonemap, zscale). `HDRToneMapper` keeps one built graph and reuses it while every input it was built for stays the same: size, pixel format, colour tags, pixel aspect, time base, output width and quality. Anything else builds a new graph, and an error drops it. The cache-backed scrub extractors get one extractor per segment, so they all share the engine's `scrubToneMapper`; `releaseScrubPreviewDecoders()` and the session's end free its graph. A mapper busy on another thread is not waited for, the caller builds a one-off graph. A kept graph gives the same pixels a fresh one gives (`HDRToneMapGraphReuseTests`). Building the graph was about 3.6 of the 4.1 ms a 1080p still took ([measured](measurements.md#hdr-still-tone-map-graph)).
 - **Sparse still ladder.** For VOD stretches nothing resident covers, `KeyframeStillLadder` reads one keyframe per rung (one evenly spaced position) off the source while the link is idle. It uses a slot of the pump's per-origin request budget (`generatesBackgroundScrubPreviews`). A one-request origin gets no ladder (AE#937).
 - **I-frame rendition.** With `serveIFramePlaylist` (AE#682), the master lists an I-frame playlist (a playlist of keyframes only), so a stock `AVPlayerViewController` shows scrub thumbnails with no host code. The local server answers `iframe_init.mp4` and `iframe{N}.mp4` through `IFrameRendition`:
   - `IFrameSideReader` reads the keyframe that opens plan segment N on a demuxer of its own, one request at a time, and `IFramePayloadCache` keeps it on disk. Its Range follows the largest keyframe it has read so far (`IFrameSideReader.rangeCap`, at least the 256 KB AVIO buffer), instead of the 1 MB chunk a 30 KB keyframe used to cost.
@@ -682,6 +707,7 @@ Scrub images (the thumbnails shown while the viewer drags the timeline) come fro
   - `IFrameFragmentBuilder` wraps it in one fMP4 fragment on the main rendition's timeline. Each fragment gets a fresh muxer, because AVKit asks for I-frames in any order.
   - The still ladder fills the rendition ahead of AVKit (`IFrameRendition.prefetch`). While the rendition is served, the ladder reads through it instead of opening a reader of its own: first every segment within `KeyframeStillLadder.iFrameWindowSegments` (30) of the playhead's, then its coarse rungs. The window reads back to back while the link stays idle: each read that lands starts the next one instead of waiting for the 1 Hz tick and the ladder's 2 s gap (`fineWindowSpacingSeconds`). The coarse rungs keep that gap. For a JPEG rendition it builds the fragment inside that window too. Without this, every thumbnail waited on its read (and for HDR on decode, tone map and encode), and AVKit showed its grey placeholder in the meantime.
   - HDR and Dolby Vision sources get one SDR Motion JPEG per keyframe instead (`IFrameJPEGBuilder`), because the tvOS scrubber gives up on PQ I-frames.
+  - The JPEG builder shares one tone-map graph across its fragments. A fragment that finds it busy builds a one-off graph instead of waiting. A tone-mapped picture that is already 8-bit sRGB at the JPEG's size goes to the encoder as it is; only another picture is redrawn first.
   - The rendition is all or nothing (`IFrameRenditionEligibility`). Live sessions, sequential and held origins, serial origins, disc sources and plans whose boundaries are not keyframes list none.
 
 <!-- Subtitle cue pipeline (route-neutral: it serves the native and the software path alike; put it wherever the shared pipeline lives, but keep the anchor subtitle-cue-pipeline and the H3/H4 headings, formats.md links to them) -->
@@ -853,7 +879,7 @@ Terms in the table: JOC is the object-audio extension of E-AC-3 (Atmos in stream
 | --- | --- | --- |
 | Stream copy | Codecs AVPlayer decodes go into the fMP4 untouched, E-AC-3 JOC included. AVPlayer decodes the objects and sends Atmos on ([Dolby Atmos](formats.md#dolby-atmos)). | With `objectAudioRendering` on, a VOD E-AC-3 JOC track goes to the audio renderer compressed (`SoftwareEAC3Passthrough`) once the system's Atmos decoder is registered (`AtmosDecoderPrimer`). On tvOS, where the renderer plays that silent, the system decoder renders it to PCM first (`SoftwareEAC3AtmosDecoder`). |
 | Channel bridge or decode | `AudioBridge` re-encodes what AVPlayer cannot take (TrueHD, DTS and the rest) to E-AC-3 or FLAC ([Audio bridge modes](formats.md#audio-bridge-modes)). | libavcodec decodes to PCM (`AudioDecoder`). This is the default for every codec, and always on live sessions. |
-| Object render | With `objectAudioRendering`, TrueHD Atmos and DTS:X are rendered into a speaker bed by `SpatialAudioBridge` and muxed as PCM (`ipcm`) or APAC (`HLSVideoEngine+SpatialAudio.swift`). | The same bridge, wrapped by `SoftwareAPACProducer`, hands its packets to the renderer as sample buffers. VOD only. |
+| Object render | With `objectAudioRendering`, TrueHD Atmos and DTS:X are rendered into a speaker bed by `SpatialAudioBridge` and muxed as PCM (`ipcm`) or APAC (`HLSVideoEngine+SpatialAudio.swift`). | The same bridge, wrapped by `SoftwareAPACProducer`, hands its packets to the renderer as sample buffers. VOD only. The audio-only FFmpeg host builds the same producer (AE#781). |
 | Shaped bed (AE#923) | Night mode, a dialogue lift or a loudness target with no channel cap: the rendered bed is shaped before it is packed (`ShapedBedSink`), and E-AC-3 JOC skips stream copy for the system decoder's bed (`EAC3JOCBedBridge`, `HLSVideoEngine+JOCBed.swift`). | The same `ShapedBedSink` in the object render; E-AC-3 JOC shapes the bed `SoftwareEAC3AtmosDecoder` decodes (iOS and macOS register the Atmos decoder first). |
 
 `SoftwareAtmosRoute` picks the software host's column per track.

@@ -946,6 +946,9 @@ public final class AetherEngine: ObservableObject {
     /// Selectable titles on the loaded disc image (Blu-ray playlists / DVD titles), longest first so
     /// id 0 is the main feature. Empty for non-disc sources. Populated from the probe demuxer at load.
     @Published public internal(set) var discTitles: [TitleInfo] = []
+    /// Blu-ray: the playlists `discTitles` leaves out, with the reason, and whether the scan read the
+    /// whole PLAYLIST directory (AE#1255). Nil for a DVD and for a source that is no disc.
+    @Published public internal(set) var discPlaylistInventory: DiscPlaylistInventory?
     /// The disc title currently playing, or nil for a non-disc source. Updated on `selectTitle` reload.
     @Published public internal(set) var selectedDiscTitle: TitleInfo?
     /// Chapters of the selected title. Empty until Blu-ray chapter parsing ships (Phase 2); declared
@@ -1180,8 +1183,9 @@ public final class AetherEngine: ObservableObject {
         (loopback: nativeVideoSession?.audioDelivery,
          software: softwareHost?.audioDelivery,
          // Neither audio-only host can reach video-only: AVPlayer owns the selection on the native
-         // one, and the software one throws out of its load when the decoder does not open.
-         audioOnly: audioAVPlayerActive ? .playerManaged : (audioHost != nil ? .decoded : nil))
+         // one, and the software one throws out of its load when the decoder does not open. The
+         // software one names its route like the software host (AE#781).
+         audioOnly: audioAVPlayerActive ? .playerManaged : audioHost?.audioRoute.audioDelivery)
     }
 
     /// Idempotent for the same reason as the route above. Logged on every change, including the drop
@@ -2292,6 +2296,10 @@ public final class AetherEngine: ObservableObject {
     /// VOD; a session is one or the other). Reuses open demux/decode contexts across scrubs
     /// within the same segment; torn down in stopInternal.
     var scrubThumbnailExtractors: [(segmentIndex: Int, extractor: FrameExtractor)] = []
+    /// One tone-map graph for every cache-backed scrub extractor. Each segment gets an extractor of
+    /// its own, so a graph per extractor was built again on almost every still of a drag. Freed when
+    /// the scrub ends and with the session.
+    nonisolated let scrubToneMapper = HDRToneMapper()
 
     // MARK: - Output
 
@@ -2311,10 +2319,16 @@ public final class AetherEngine: ObservableObject {
     /// `PictureFillGeometry`, so a 2.39 film painted into a 16:9 raster fills a 16:9 screen. A host
     /// that renders through AVKit applies the same geometry to AVKit's layer itself.
     public private(set) var fillPictureArea: CGRect?
+    /// How `fillPictureArea` meets the view: `cover` crops to fill it, `fit` keeps all of the area
+    /// and leaves bars on one axis (Sodalite#271).
+    public private(set) var fillPictureScaling: PictureScaling = .cover
 
-    public func setFillPictureArea(_ area: CGRect?, animated: Bool = false) {
-        guard area != fillPictureArea else { return }
+    /// `scaling` left out means `.cover`. With no area there is no zoom, so the scaling reads `.cover`.
+    public func setFillPictureArea(_ area: CGRect?, scaling: PictureScaling = .cover, animated: Bool = false) {
+        let scaling = area == nil ? .cover : scaling
+        guard area != fillPictureArea || scaling != fillPictureScaling else { return }
         fillPictureArea = area
+        fillPictureScaling = scaling
         applyEffectiveVideoGravity()
         refreshFillTransform(animated: animated)
     }
@@ -2336,7 +2350,7 @@ public final class AetherEngine: ObservableObject {
     }
 
     func refreshFillTransform(animated: Bool = false) {
-        boundView?.setFill(area: fillPictureArea, softwarePresentationSize: softwareDisplaySize, animated: animated)
+        boundView?.setFill(area: fillPictureArea, scaling: fillPictureScaling, softwarePresentationSize: softwareDisplaySize, animated: animated)
     }
 
     // MARK: - Capabilities
@@ -3625,6 +3639,131 @@ public final class AetherEngine: ObservableObject {
     ) -> Bool {
         guard isLive, let atStall = segmentsAtStall, let now = segmentsNow else { return false }
         return now <= atStall
+    }
+
+    /// Longest a VOD stall holds its nudge and reload while AVPlayer waits on a loopback request.
+    /// Such a request is waiting on the producer, and a producer that stopped is usually waiting on
+    /// its source: a silent connection is replaced by `AVIOReader` after 20 s, so the cap outlasts
+    /// that and its reconnect. Past the cap the ladder runs anyway, so a loader the -15628 poison
+    /// killed with a request still open is still replaced.
+    nonisolated static let stallHoldCapSeconds: TimeInterval = 30
+    /// How often a held stall looks again. One second keeps the release prompt once the segment lands.
+    nonisolated static let stallHoldPollSeconds: TimeInterval = 1
+
+    /// Whether the stall ladder waits instead of escalating. A dead consumer (the -15628 signature)
+    /// asks for nothing. One with a media request open on the loopback that waits on the producer,
+    /// whose client is still connected, is waiting on us, and a seek or a fresh item only throws
+    /// that request away and asks for the same segment again. The fetch count is frozen when the
+    /// ladder gets here, so the producer has delivered nothing to that request either: progressive
+    /// chunks count as fetches.
+    ///
+    /// VOD only. A live stall with nothing finalized is #405's starved producer, which goes to the
+    /// host retune at once by design, and the live ingest and reopen own a lost source there.
+    nonisolated static func stallEscalationIsHeld(
+        isLive: Bool,
+        waitingServeOpen: Bool,
+        secondsSinceStall: TimeInterval,
+        cap: TimeInterval = stallHoldCapSeconds
+    ) -> Bool {
+        !isLive && waitingServeOpen && secondsSinceStall < cap
+    }
+
+    enum StallHoldOutcome: Equatable {
+        /// Nothing held the ladder; escalate as before.
+        case proceed
+        /// The ladder waited and the hold ran out; escalate, after checking the player again.
+        case proceedAfterHold
+        /// A media fetch arrived while held: the consumer is moving, so this rung is not needed.
+        case consumerMoved
+        /// Cancelled or superseded while held.
+        case stop
+    }
+
+    /// Waits while `stallEscalationIsHeld` says so. `stillCurrent` is re-checked after every poll.
+    func waitOutStallHold(since stallStartedAt: Date, fetchesBaseline: UInt64, rung: String,
+                          stillCurrent: () -> Bool) async -> StallHoldOutcome {
+        var held = false
+        while Self.stallEscalationIsHeld(
+            isLive: isLive,
+            waitingServeOpen: nativeVideoSession?.hasWaitingMediaServe ?? false,
+            secondsSinceStall: Date().timeIntervalSince(stallStartedAt)
+        ) {
+            if !held {
+                held = true
+                EngineLog.emit(
+                    "[AetherEngine] #65 \(rung) held: AVPlayer is waiting on an open loopback request "
+                    + "(up to \(Int(Self.stallHoldCapSeconds))s after the stall)",
+                    category: .engine)
+            }
+            try? await Task.sleep(nanoseconds: UInt64(Self.stallHoldPollSeconds * 1_000_000_000))
+            guard !Task.isCancelled, stillCurrent() else { return .stop }
+            if (nativeVideoSession?.mediaFetchCountSnapshot ?? 0) != fetchesBaseline {
+                EngineLog.emit("[AetherEngine] #65 \(rung) released: the held request was answered",
+                               category: .engine)
+                return .consumerMoved
+            }
+        }
+        guard held else { return .proceed }
+        let heldFor = Date().timeIntervalSince(stallStartedAt)
+        if heldFor < Self.stallHoldCapSeconds {
+            // The request left the loopback before the cap: answered through a whole-segment
+            // serve (which moves no fetch count) or dropped by its client. Either way the rung's
+            // caller looks again instead of escalating over a segment that may just have landed.
+            EngineLog.emit("[AetherEngine] #65 \(rung) released: the held request ended",
+                           category: .engine)
+            return .consumerMoved
+        }
+        EngineLog.emit(
+            "[AetherEngine] #65 \(rung) hold ended after "
+            + "\(String(format: "%.1f", Date().timeIntervalSince(stallStartedAt)))s; escalating",
+            category: .engine)
+        return .proceedAfterHold
+    }
+
+    /// The hold in front of a stage-2 reload, the stall watchdog's and the wedge path's. True when
+    /// the item should be replaced now. A release is not taken as recovery on its own: a loader the
+    /// -15628 poison killed can keep its socket open, and chunks written into the kernel's send
+    /// buffer count as fetches. So after a release the rung watches one grace window at a time, as
+    /// stage 1 does, and stands down only once the player plays or the fetches keep moving past
+    /// `maxStallWatchPasses`. The hold's cap counts from `startedAt`, so this ends.
+    func stage2HoldAllowsReload(player: AVPlayer, since startedAt: Date, fetchesBaseline: UInt64,
+                                rung: String, stillCurrent: () -> Bool) async -> Bool {
+        var baseline = fetchesBaseline
+        var passes = 0
+        while true {
+            switch await waitOutStallHold(since: startedAt, fetchesBaseline: baseline, rung: rung,
+                                          stillCurrent: stillCurrent) {
+            case .proceed:
+                return true
+            case .proceedAfterHold:
+                return currentAVPlayer === player
+                    && player.timeControlStatus == .waitingToPlayAtSpecifiedRate
+                    && player.currentItem?.status != .failed
+            case .stop:
+                return false
+            case .consumerMoved:
+                baseline = nativeVideoSession?.mediaFetchCountSnapshot ?? 0
+                watch: while true {
+                    try? await Task.sleep(
+                        nanoseconds: UInt64(Self.stallReengageGraceSeconds * 1_000_000_000))
+                    guard !Task.isCancelled, stillCurrent(), currentAVPlayer === player else { return false }
+                    let fetchesNow = nativeVideoSession?.mediaFetchCountSnapshot ?? 0
+                    switch Self.stallWatchVerdict(
+                        fetchesNow: fetchesNow, baseline: baseline,
+                        isWaitingToPlay: player.timeControlStatus == .waitingToPlayAtSpecifiedRate,
+                        itemFailed: player.currentItem?.status == .failed,
+                        passesSoFar: passes, cap: Self.maxStallWatchPasses) {
+                    case .disarm:
+                        return false
+                    case .rewatch:
+                        passes += 1
+                        baseline = fetchesNow
+                    case .escalate:
+                        break watch
+                    }
+                }
+            }
+        }
     }
 
     /// #93 round 3: item death (failedToPlayToEndTime after -12889 strikes) escalation.
@@ -5717,6 +5856,7 @@ public final class AetherEngine: ObservableObject {
         nativeSubtitleTracks = []
         nativeSubtitleReaderParams = nil
         discTitles = []
+        discPlaylistInventory = nil
         selectedDiscTitle = nil
         discChapters = []
         softwareClockSessionZero = nil
@@ -6227,6 +6367,7 @@ public final class AetherEngine: ObservableObject {
         // a title picker. selectedDiscTitleID reflects what DiscReader.wrap actually selected (discTitleID
         // clamped to an in-range id); non-disc sources report empty/nil (#67).
         discTitles = probeOpened ? probe.discTitleInfos() : []
+        discPlaylistInventory = probeOpened ? probe.discPlaylistInventory : nil
         discChapters = probeOpened ? probe.discChapterInfos() : []
         containerChapterSource = (probeOpened && discTitles.isEmpty) ? probe.containerChapterSource() : nil
         republishMediaChapters()
@@ -6254,12 +6395,7 @@ public final class AetherEngine: ObservableObject {
             tracks: probedAudioTracks,
             override: audioSourceStreamIndex,
             preferredLanguages: options.preferredAudioLanguages,
-            // Only where the spatial bridge can run: a VOD video session on an OS with the APAC encoder,
-            // on the loopback route or on the software host (which renders TrueHD Atmos and DTS:X as
-            // APAC too). Live, audio-only and older systems would decode TrueHD or DTS for its 7.1 bed
-            // and no heights, so the default track keeps its place there.
-            prefersObjectAudio: options.objectAudioRendering != .off && ObjectAudioRendering.isAvailable
-                && !options.isLive && !options.audioOnly,
+            prefersObjectAudio: Self.prefersObjectAudio(options),
             rendersDTSX: options.rendersDTSXObjectAudio,
             defaultIndex: probedDefaultAudioIndex
         ) ?? (probeOpened ? nil : audioSourceStreamIndex)
@@ -6395,7 +6531,8 @@ public final class AetherEngine: ObservableObject {
                     activeVideoDecoder = nil
                     activeAudioDecoder = Self.softwareAudioDecoderLabel(
                         audioTracks: probedAudioTracks,
-                        activeIndex: resolvedInitialAudio
+                        activeIndex: resolvedInitialAudio,
+                        route: audioHost?.audioRoute ?? .pcm
                     )
                     videoFormat = .sdr
                     // #124: a paused mount skips autostart; loadAudio's host.$isReady settles .paused.
@@ -6713,13 +6850,19 @@ public final class AetherEngine: ObservableObject {
         // Strict verdict: SoftwarePlaybackHost only opens HardwareVideoDecoder for a proven hardware
         // session. An unclassifiable config record stays native, because the host would hand it to
         // libavcodec, which cannot compose the dual layers. Shared by the el_type probe's gate and the
-        // routing decision below, so the two cannot disagree.
+        // routing decision below, so the two cannot disagree. Asked once per load: the gate, the
+        // decision and the routing policy all consult it, and each ask was a throwaway VideoToolbox
+        // session on the main actor (and a refusal is not remembered across loads, see `routingVerdict`).
+        var opensHardwareHEVCAnswer: Bool?
         let opensHardwareHEVC: () -> Bool = {
+            if let known = opensHardwareHEVCAnswer { return known }
+            var answer = false
             if let vStream = probe.stream(at: probe.videoStreamIndex),
                let cp = vStream.pointee.codecpar {
-                return VTCapabilityProbe.opensHardwareDecoder(codecpar: cp)
+                answer = VTCapabilityProbe.opensHardwareDecoder(codecpar: cp)
             }
-            return false
+            opensHardwareHEVCAnswer = answer
+            return answer
         }
         // Dual-layer decision for a Profile 7 source: FEL only, behind a capability gate (hardware HEVC
         // decode, and a pixel rate the box can decode twice in real time), logged once. The el_type
@@ -10782,6 +10925,7 @@ public final class AetherEngine: ObservableObject {
         for entry in scrubThumbs {
             Task { await entry.extractor.shutdown() }
         }
+        scrubToneMapper.reset()
 
         softwareCancellables.removeAll()
         stopNowPlayingPublisher(clearCard: false)
@@ -10958,6 +11102,7 @@ public final class AetherEngine: ObservableObject {
         // Disc title state. activeDiscTitleID is plain state the reload paths snapshot BEFORE this runs, so
         // clearing it here can't strip a title carried across an audio switch / background-resume reopen (#67).
         discTitles = []
+        discPlaylistInventory = nil
         selectedDiscTitle = nil
         discChapters = []
         activeDiscTitleID = nil

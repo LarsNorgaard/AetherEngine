@@ -112,10 +112,10 @@ Notes:
 | `AudioDecoder.swift` | Software path: libavcodec → PCM → `CMSampleBuffer`, with channel-layout tagging that names the resampler's own order (#401). |
 | `AudioDecoderOptions.swift` | How every audible FFmpeg audio decoder opens: AC-3 and E-AC-3 without the stream's dynamic range compression (`drc_scale` 0), as Apple's decoder plays them. |
 | `AudioOutput.swift` | Software path: `AVSampleBufferAudioRenderer` + synchronizer (master clock). |
-| `AudioPlaybackHost.swift` | Audio-only path: FFmpeg demux and decode into `AVSampleBufferAudioRenderer` for codecs off the whitelist. |
+| `AudioPlaybackHost.swift` | Audio-only path: FFmpeg demux and decode into `AVSampleBufferAudioRenderer` for codecs off the whitelist. Its producer comes from `SoftwareAudioProducerFactory`, so TrueHD Atmos and DTS:X render into a bed here too (AE#781). |
 | `AudioTailPadding.swift` | Native path: writes silence in the delivered codec from where a title's audio ends to where its video ends, into the final segment at end of file, because AVPlayer ends an item when its audio runs out (AE#847). Also fills a hole in the middle of a file's audio (`HLSSegmentProducer.fillAudioHole`). A bridged track fills its own holes inside `AudioBridge` (AE#1208). |
 | `SoftwareAtmosRoute.swift` | Software path: the pure choice of how a track's audio reaches the renderer (PCM decode, compressed E-AC-3 JOC, or TrueHD Atmos / DTS:X rendered into a bed as APAC, PCM or binaural stereo), from codec, stream shape, live and `objectAudioRendering`. |
-| `SoftwareAudioProducing.swift` | Software path: what the host asks of whatever turns an audio packet into renderer input. Implemented by `AudioDecoder`, `SoftwareEAC3Passthrough` and `SoftwareAPACProducer`. |
+| `SoftwareAudioProducing.swift` | Software path: what the host asks of whatever turns an audio packet into renderer input. Implemented by `AudioDecoder`, `SoftwareEAC3Passthrough`, `SoftwareEAC3AtmosDecoder` and `SoftwareAPACProducer`. Also says whether a producer applies an audio-only session's loudness gain. |
 | `LazyTapDecoder.swift` | The PCM decoder the audio tap reads on a producer that does not decode itself, opened on the first tap. Shared by the three software producers. |
 | `AudioSampleBuffers.swift` | The CMSampleBuffer builder (compressed packet or PCM) the software producers share. |
 | `SoftwareEAC3Passthrough.swift` | Software path: E-AC-3 JOC packets sent compressed to the audio renderer, with the `dec3` format description built from the stream, so the system's Atmos decoder gets the objects. |
@@ -227,6 +227,7 @@ Notes:
 | `AV1GaussianSequence.swift` | AV1's Gaussian_Sequence (specification 7.18.3.3). |
 | `SidecarTextFetch.swift` | One plain whole-body GET for a text sidecar over HTTP, decoded from a temporary file, instead of the playback reader's ranged open and its 15 s + 25 s give-up (AE#984). |
 | `SubtitleDecoder.swift` | One-shot decode of a sidecar URL. Decodes several streams of one container in a single pass (#266); a bitmap stream is read into packets instead (#921). |
+| `SubtitleEventEnd.swift` | Where an ASS or SSA event ends: a zero-length event yields no cue, other open-ended codecs keep the 5 s fallback (AE#1254). |
 | `VideoDecoderTypes.swift` | `DecodedFrameHandler` typealias and `VideoDecoderError`. |
 | `DeinterlaceHardwareWarmup.swift` | On-demand, process-wide prewarm of the deinterlace filter's hardware pipeline. See note. |
 | `PixelAspectPolicy.swift` | Whether a declared sample aspect ratio should be believed. See note. |
@@ -347,7 +348,7 @@ Notes:
 | `ConcatIOReader.swift` | Synthetic seekable `IOReader` that joins byte extents (DVD VOBs / Blu-ray M2TS clips) into one source. |
 | `UDFReader.swift` | Read-only UDF 2.50 reader (Blu-ray BDMV, including the metadata partition and fragmented-file allocation descriptors). |
 | `MPLSParser.swift` | Blu-ray `.mpls` playlist parser (clips, in and out times, duration, PlayListMark chapters, STN-table track languages). |
-| `BDTitleSelector.swift` | Lists Blu-ray playlists as selectable titles (longest first; short menu / decoy playlists filtered out). |
+| `BDTitleSelector.swift` | Lists Blu-ray playlists as selectable titles (longest first; short menu / decoy playlists filtered out), and builds the inventory of the ones left out (AE#1255). |
 | `DiscRecognitionCache.swift` | Remembers `DiscReader.wrap` per URL + title index, so disc recognition does not re-run on every subtitle / track switch (important for remote-ISO track switches, #76). |
 | `DiscInspector.swift` | Diagnostic mirror of `DiscReader.wrap` for `aetherctl disc-inspect` (titles, chapters, recognition stages). |
 | `DiscDirectory.swift` | `DiscDirectoryReader` / `HTTPDiscDirectoryReader`: a disc served as a `BDMV` or `VIDEO_TS` folder,, concatenated like an ISO. |
@@ -434,7 +435,8 @@ On-demand MPEG-DASH (AE#859): one static Period, each representation a single `S
 | `RemoteHLSMediaSelection.swift` | Remote-HLS bypass (#154): pure loopback→bypass reroute decision for non-live m3u8 sources (FFmpeg has no network), and legible `AVMediaSelectionGroup` → `subtitleTracks` mapping (synthetic ids from 200000). |
 | `SoftwareReadGateBudget.swift` | How far the software VOD demux loop reads ahead (audio lead target and parked-video packet cap), sized from a DASH source's subsegment interleave (AE#1079). The bounds of a VOD read past the cap (AE#1152) sit on `SoftwarePlaybackHost`. |
 | `SoftwarePlaybackHost.swift` | Software path: runs the demux loop, decoders, renderer and synchronizer. |
-| `SoftwarePlaybackHost+AudioProducer.swift` | Software path: picks and builds the audio producer for the session's track. Every unavailable Atmos route falls back to the PCM decode (logged). |
+| `SoftwarePlaybackHost+AudioProducer.swift` | Software path: hands the session's track to `SoftwareAudioProducerFactory`, plus the E-AC-3 peek and the stop rule the factory uses. |
+| `SoftwareAudioProducerFactory.swift` | Software and audio-only paths: picks and builds the audio producer for a track (PCM decode, E-AC-3 JOC, or TrueHD Atmos / DTS:X rendered into a bed). Every unavailable Atmos route falls back to the PCM decode (logged). Shared since AE#781. |
 | `VideoSessionRetryPolicy.swift` | Software path: when to retry a refused video-session rebuild while the picture is on screen. Four quick attempts at keyframes, then one every 30 s, never a terminal error. |
 | `SoftwareFlushRecovery.swift` | Software path: pure rules for putting a flushed or failed video/audio output queue back to work (triggers; seek versus wait for the next keyframe). |
 | `AirPlayPlaylistDecision.swift` | Pure decisions for the wireless-AirPlay loopback rewrite: whether a receiver gets the master or the media playlist, and whether a route change rebuilds the session or swaps its item (an on-demand session going onto a receiver, a sequential origin, a forward-only live source), and whether a receiver handed a master started, refused it or needs more time. Kept separate and testable offline like `MasterFallbackDecision` (#86, #227, #526, AE#1150). |
@@ -462,7 +464,7 @@ On-demand MPEG-DASH (AE#859): one static Period, each representation a single `S
 | `SoftwarePacketDiskFIFO.swift` | Session-owned, disk-backed FIFO of compressed-packet records. |
 | `SoftwarePacketMemoryFIFO.swift` | The same store in purgeable memory, used on tvOS. |
 | `SoftwareStoredPacket.swift` | Lossless packet envelope (timestamps, flags, side data) for the read-ahead store. |
-| `SoftwareStoredPacket+FFmpeg.swift` | Copies an `AVPacket` into a `SoftwareStoredPacket` and back, and tags decoded frames with the cache identity they came from. |
+| `SoftwareStoredPacket+FFmpeg.swift` | Turns an `AVPacket` into a `SoftwareStoredPacket` and back, sharing the FFmpeg buffer instead of copying where it can (`PacketPayloadOwner`), and tags decoded frames with the cache identity they came from. |
 | `SoftwarePacketCoverage.swift` | Presentation-time coverage of compressed packets the caller still owns, in decode order. |
 | `SoftwareVideoPacketCoverage.swift` | Video coverage qualified against the renderer's successor-PTS durations. |
 | `SoftwareAudioPacketCoverage.swift` | Audio coverage from exact decoded sample geometry where the codec allows it. |
@@ -674,6 +676,7 @@ Notes:
 | `FrameChainOutput.swift` | AE#957: `FrameChainColorVolume`, the colour volume a frame chain stage declares for its output, and the attachments a chain's output buffer carries (the source's, minus its geometry, with the declared HDR10 metadata). |
 | `UpscaleRouteDecision.swift` | Whether and how a load upscales: source geometry, the plan, which scaler each source size gets (`UpscaleSizePolicy`), and process-wide failure and cost memory. |
 | `ChromaSiting.swift` | Where a 4:2:0 buffer's chroma sits, from its chroma location tag (untagged is left), as the frame chain, the MetalFX conversion and Lanczos read and write it, plus the Metal functions both shader libraries share for it. |
+| `EWATaps.swift` | The weights of libplacebo's EWA Lanczos filters (`EWALanczosSettings`): jinc-jinc kernel, libplacebo's cutoff and first-zero radii, per-output taps, the repeating-ratio and snap rules, the any-ratio table, the sigmoid, and a double-precision reference for the tests. Pure, so its tests run in the simulator. |
 | `LanczosTaps.swift` | The Lanczos-3 taps of one resample axis (first source index and six normalised weights per output sample), which `LanczosPlaneScaler` uploads. Pure, so its tests run in the simulator too. |
 | `VideoProcessingRouteDecision.swift` | #957: whether a load takes the picture processing route, the plan (curve and declared metadata), and the process-wide failure memory. |
 
@@ -699,6 +702,7 @@ The `Dovi*` files build only with the `DualLayerDolbyVision` trait.
 | `FrameChain.swift` | The GPU frame chain (AE#957, AE#1039): a decoded 8 or 10-bit 4:2:0 frame to half-float RGB, through a list of `FrameChainStage`s, and back to the input's format at the target size, in one command buffer. `PassThroughStage`, `ToneMapStage` (BT.2390, which also runs inside the one round-trip kernel) and `LineArtStage` are its stages; `FrameUpscaler` runs it for the `.lineArt` plan. A chain of identity stages at its own size runs as one kernel without the RGB texture (four luma samples per access where the width allows). Each stage declares its output's colour volume, and `attach` writes the frames' HDR10 metadata from it. |
 | `MetalFrameIO.swift` | The Metal plumbing the GPU frame stages share: plane textures from one texture cache, a dispatch that falls back to whole threadgroups on GPUs without non-uniform ones (A10X), `MetalTextureLease` (a frame's textures with their cache, held until its work is done) and `MetalPipelineCache` (pipelines per device, failed builds kept for a retry interval or for good). |
 | `LineArtShaderSource.swift` | Generated (`Scripts/generate-line-art-shader.py`) from Anime4K's Upscale CNN x2 (S), MIT: four half-precision convolution kernels and the depth-to-space kernel, compiled at runtime. |
+| `EWAPlaneScaler.swift` | `LoadOptions.ewaLanczos`: EWA Lanczos on the luma and chroma planes of a 4:2:0 frame, one pass per plane. Generates the per-plan kernel for a repeating ratio, holds the any-ratio kernel and the border fill, keeps every kernel within the device's threadgroup memory, and caches compiled kernels for the process (`EWAPipelines`). `FrameUpscaler`'s stage runs it for a `.lanczos` plan with EWA settings. |
 | `LanczosPlaneScaler.swift` | `UpscaleScaler.lanczos`: Lanczos-3 on the luma and chroma planes of a 4:2:0 frame, rows then columns in one kernel per plane (the row pass for an output tile in threadgroup memory), rounded to the plane's codes. `FrameUpscaler` runs it for the `.lanczos` plan. Its kernels (`LanczosShaderSource`) compile at runtime. |
 | `UpscaleShaderSource.swift` | NV12 / RGBA kernels around MetalFX for the automatic upscale stage, and the Y'CbCr matrix from a buffer's tag. |
 | `DoviFelChromaFormat.swift` | Chroma sampling of the composed frame: 4:2:0 (the composition), 4:2:2 and 4:4:4 (experimental, `AETHER_FEL_CHROMA`), and each format's CoreVideo layout. |
@@ -734,7 +738,7 @@ The transcode route (`LoadOptions.transcodesVideoForAirPlayReceiver`): a source 
 | --- | --- |
 | `AetherPlayerView.swift` | One view for both paths: hosts either `AVPlayerLayer` (native) or `AVSampleBufferDisplayLayer` (software). Applies the fill zoom as a sublayer transform. |
 | `ResizeFollow.swift` | Copies the backing layer's running resize animation onto the picture's sublayers, which UIKit does not animate in a rotation (AE#1167). |
-| `PictureFillGeometry.swift` | The zoom that makes a part of the picture cover a view, the plane rect after it, and the anchor / y-up adaptation (Sodalite#118). |
+| `PictureFillGeometry.swift` | The zoom that makes a part of the picture cover or fit a view (`PictureScaling`), the plane rect after it, and the anchor / y-up adaptation (Sodalite#118). |
 | `AetherStillView.swift` | Public transparent surface a host using AVKit binds (`bindStillView(_:)`), so a picture can be held across an item swap. Also the tile a host passes to `holdOutgoingPicture(on:)`. |
 | `HeldStill.swift` | `HeldStillSurface` and the presenter that shows and clears a held picture on it (AE#711). On an `AetherStillView` each still gets an autoresizing subview of its own, so it follows the view's animated frame (AE#1113). |
 | `AetherScrubPreviewView.swift` | Public scrub preview surface for DV Profile 5 / AV1 10.0, played through its own muted `AVPlayer`. |

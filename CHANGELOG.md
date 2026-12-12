@@ -18,13 +18,14 @@ the public-API contract.
   highlight on the GPU, smooths it (fast rise, slow fall, a restart at a scene cut) and maps from that peak, never
   above the title's. A scene at or below the display's peak passes unchanged. The peak follows the picture a few
   frames late. `VideoProcessingStatus.sourcePeak` is the new `.measured`. No effect on Dolby Vision, HDR10+ or HLG.
+
 - **Opt-in debanding for HDR10 sources.** Some UHD masters have smooth skies with almost no grain, where the 10-bit PQ
   code steps can show as faint contours on a large OLED. `LoadOptions.debandsHDR` (`false` by default, independent of
   `debanding`) runs libplacebo's debanding on the 10-bit planes of an HDR10 source that is not Dolby Vision, with a
   third of the SDR grain, before the tone mapping stage. It moves the title onto the software path. HLG and Dolby
   Vision keep their usual route. The load logs `[Deband] taken: ..., HDR10, libplacebo defaults, HDR grain 1.33`.
 
-- **Upscaling and debanding of live TV.** Four changes for a 720p50 or 1080i25 channel on an Apple TV 4K. Above 30 fps
+- **Upscaling and debanding of live TV.** Four changes for a live channel on an Apple TV 4K. Above 30 fps (SD; 720p and up run Lanczos on the automatic route, AE#1229)
   a plan with a VideoToolbox super-resolution pass now runs that pass alone (MetalFX does not fit a 50 fps frame on an
   A15) and the display scales the rest; the load logs `ML 2x only, no MetalFX (50 fps)`. The new, experimental
   `LoadOptions.upscalesFullHDWithSuperResolution` gives 1080p the same pass and falls back to Lanczos for the session
@@ -41,52 +42,27 @@ the public-API contract.
   below 0.25 bits per pixel per frame (0.13 for HEVC, VP9 and AV1) and uses `sourceVideoBitrateKbps` when the
   container declares no rate. It moves the title onto the software path, runs before any upscale stage, and never
   touches HDR or Dolby Vision. The load logs `[Deband] taken` or `[Deband] not taken (reason)`.
+
 - **Dolby Vision Profile 5 is tone mapped on intensity, not per RGB channel.** The roll-off ran on each PQ channel
   after the conversion, which shifted hue and desaturated bright, saturated colours. It now runs on the IPT
   intensity before the conversion, and the chroma follows by the same ratio. Below the knee the picture is
   unchanged.
+
 - **HDR10 is tone mapped on intensity too.** The roll-off ran on each PQ channel, which shifted hue and desaturated
   bright, saturated colours. It now runs on the ICtCp intensity (BT.2100), the chroma follows by the same ratio and
   each channel is limited to the curve's top. A picture below the knee in every channel is unchanged to the code.
+
 - **A host can leave Dolby Vision Profile 5 to Apple's decoder while still tone mapping HDR10.** `videoProcessing` took
   every Profile 5 title on an HDR10 display for the engine's own conversion, with no way to opt out of just that.
   `VideoProcessingOptions.convertsDolbyVisionProfile5` (default true) false plays Profile 5 native, as without
   `videoProcessing`; HDR10 titles are tone mapped as before.
+
 - **Dolby Vision Profile 5 to HDR10 follows each scene's own peak.** The tone curve was fixed for the whole
   title, so a dim scene was rolled off as if it were the brightest one. The engine now reads the RPU's Level 1
   `max_pq` per frame: a scene at or below the display's peak passes unchanged, and a brighter one is mapped from
   its own peak. The title's peak stays the ceiling, and the published `VideoProcessingStatus` does not change
   from scene to scene (`sourcePeak` is the new `.dolbyVisionL1`). `VideoProcessingOptions.followsDolbyVisionLevel1`
   (default true) turns it off.
-
-### Fixed
-
-- **Tone mapping for HDR10 that is declared only in the key frames.** Many MKV files (Netflix WEB-DLs, UHD remuxes) carry
-  mastering display and MaxCLL in the SEI of their key frames alone, so `videoProcessing` logged `not taken (the source
-  declares no mastering display and no MaxCLL)` for exactly the titles that need it. For a load the route could take,
-  HEVC and H.264 sources are now read in-band (the first 3 key frames, within the existing in-band scan budget) before
-  the route is decided, and the probe is rewound to the start. The log says where the values came from:
-  `static metadata from in-band SEI (key frame 1): mastering 1000 nit, MaxCLL 1634`. Profile 7 and 8.1 titles shown as
-  HDR10 use the same values.
-
-- **Dolby Vision Profile 5 with in-band parameter sets now takes the HDR10 route.** A Profile 5 MKV whose `hvcC` has no VPS/SPS/PPS arrays (they sit in the stream) was unclassifiable to the strict hardware verdict, so the load logged `not taken (VideoToolbox does not hardware-decode this stream)` and played native, though VideoToolbox opens it. The load now completes the record from the head of the stream first, as it already did for Profile 7, and the software host does the same on a freshly opened demuxer (reload, seek restart).
-- **Dolby Vision Profile 5 to HDR10 keeps up with 4K at 60 fps.** The conversion ran as two or three GPU
-  passes with a full-size RGB texture between them, which took about 30 ms per 4K60 frame on an Apple TV against
-  a 15 ms budget, so the stage switched itself off. The conversion, the tone map and the output now run as one
-  kernel with no RGB texture, and the picture is the same codes as before. The kernel itself is cheaper too: fast
-  `powr` for the PQ curves, the polynomial reshaping read from a per-frame table, and unrolled MMR. The
-  `[VideoProcessing] timing` line now also reports the mean GPU time and the CPU encode time per frame.
-- **Dolby Vision Profile 5 to HDR10 no longer crashes on the first frame.** The frame closure was MainActor
-  isolated and ran on VideoToolbox's callback thread, so Swift's executor check stopped the app (7.79.0). It
-  is now `@Sendable` and runs on the decoder thread as intended.
-- **Dolby Vision Profile 5 to HDR10 ignores `softwarePathHardwareDecode`.** The VideoToolbox hwaccel returns
-  range-converted buffers, and the Profile 5 kernel reads the IPT codes as they are, so a Profile 5 plan
-  always decodes on the CPU on the software path.
-- **Dolby Vision Profile 5 to HDR10 now runs on the device instead of falling back at once.** VideoToolbox was
-  asked for 8-bit buffers, because a Profile 5 MP4 names no HDR transfer and no bit depth, and the conversion
-  refuses 8-bit frames. A Profile 5 stream now decodes at 10 bits, in its own range.
-
-### Added
 
 - **A Dolby Vision Profile 5 title plays as HDR10 on a display without Dolby Vision (`LoadOptions.videoProcessing`).**
   A Profile 5 source has no HDR10 base layer, so a panel that takes HDR10 but not Dolby Vision got
@@ -99,12 +75,101 @@ the public-API contract.
   A conversion that switches itself off, or whose frames lack RPU parameters for 48 in a row, hands the session
   over to the native route: it reloads at the current position once, and plays Apple's own conversion.
 
+- **A Blu-ray says which playlists are not titles, and why (AE#1255).** `discPlaylistInventory`, on the session and on
+  `SourceProbe`, lists every `.mpls` the title list leaves out with its reason (too short, repeated-clip decoy,
+  unreadable, unparsable, too large, not scanned) and says whether the scan read the whole `PLAYLIST` directory. A
+  library can then tell a playlist dropped by rule from one that was never read. `aetherctl probe` prints it.
+
+- **TrueHD Atmos and DTS:X keep their heights without a picture (AE#781).** An audio-only file on the FFmpeg host,
+  such as a Blu-ray audio rip in an `.mka`, now renders into the speaker bed `objectAudioRendering` names, as a
+  video file does, instead of playing its 7.1 presentation. E-AC-3 JOC in Matroska reaches the system's Atmos
+  decoder there too, and on tvOS the Atmos output activator runs for both. The audio-only host takes its producer
+  from the software host's code (`SoftwareAudioProducerFactory`). `normalizationGainDB` runs on the rendered bed,
+  and an E-AC-3 JOC track loaded with a gain keeps the PCM decode, which applies it. With `objectAudioRendering` off nothing changes.
+
 ### Changed
 
 - **Picture processing also tone maps a Dolby Vision source that the display presents as HDR10.** On a panel
   without Dolby Vision, a Profile 7 or 8.1 title plays its HDR10 base layer. `LoadOptions.videoProcessing`
   refused every Dolby Vision source, so that picture never reached the tone map. It now does, with the same
   rules as an HDR10 title. A display that keeps Dolby Vision is unchanged, and Profile 5 has its own entry above.
+
+- **FFmpegBuild 4.1.1 (FFmpegBuild#16, #1243).** Three aarch64 FFmpeg files with a GPL-2.0-or-later header were
+  compiled into the arm64 slices without `--enable-gpl`. The two ac3dsp files are now left out, so the E-AC-3
+  surround bridge encodes with FFmpeg's C functions (about 5% more encoder time, far from real time). `crc.S`
+  carries the LGPL header FFmpeg relicensed it to. `fieldmatch_videotoolbox` and `decimate_videotoolbox` also take
+  about a third less time with the same output.
+
+### Fixed
+
+- **Tone mapping for HDR10 that is declared only in the key frames.** Many MKV files (Netflix WEB-DLs, UHD remuxes) carry
+  mastering display and MaxCLL in the SEI of their key frames alone, so `videoProcessing` logged `not taken (the source
+  declares no mastering display and no MaxCLL)` for exactly the titles that need it. For a load the route could take,
+  HEVC and H.264 sources are now read in-band (the first 3 key frames, within the existing in-band scan budget) before
+  the route is decided, and the probe is rewound to the start. The log says where the values came from:
+  `static metadata from in-band SEI (key frame 1): mastering 1000 nit, MaxCLL 1634`. Profile 7 and 8.1 titles shown as
+  HDR10 use the same values.
+
+- **Dolby Vision Profile 5 with in-band parameter sets now takes the HDR10 route.** A Profile 5 MKV whose `hvcC` has no VPS/SPS/PPS arrays (they sit in the stream) was unclassifiable to the strict hardware verdict, so the load logged `not taken (VideoToolbox does not hardware-decode this stream)` and played native, though VideoToolbox opens it. The load now completes the record from the head of the stream first, as it already did for Profile 7, and the software host does the same on a freshly opened demuxer (reload, seek restart).
+
+- **Dolby Vision Profile 5 to HDR10 keeps up with 4K at 60 fps.** The conversion ran as two or three GPU
+  passes with a full-size RGB texture between them, which took about 30 ms per 4K60 frame on an Apple TV against
+  a 15 ms budget, so the stage switched itself off. The conversion, the tone map and the output now run as one
+  kernel with no RGB texture, and the picture is the same codes as before. The kernel itself is cheaper too: fast
+  `powr` for the PQ curves, the polynomial reshaping read from a per-frame table, and unrolled MMR. The
+  `[VideoProcessing] timing` line now also reports the mean GPU time and the CPU encode time per frame.
+
+- **Dolby Vision Profile 5 to HDR10 no longer crashes on the first frame.** The frame closure was MainActor
+  isolated and ran on VideoToolbox's callback thread, so Swift's executor check stopped the app (7.79.0). It
+  is now `@Sendable` and runs on the decoder thread as intended.
+
+- **Dolby Vision Profile 5 to HDR10 ignores `softwarePathHardwareDecode`.** The VideoToolbox hwaccel returns
+  range-converted buffers, and the Profile 5 kernel reads the IPT codes as they are, so a Profile 5 plan
+  always decodes on the CPU on the software path.
+
+- **Dolby Vision Profile 5 to HDR10 now runs on the device instead of falling back at once.** VideoToolbox was
+  asked for 8-bit buffers, because a Profile 5 MP4 names no HDR transfer and no bit depth, and the conversion
+  refuses 8-bit frames. A Profile 5 stream now decodes at 10 bits, in its own range.
+
+- **A zero-length ASS event no longer shows for 5 s (AE#1254).** An ASS or SSA packet with no duration (Matroska's
+  `BlockDuration` 0, which mkvmerge writes for an event whose Start equals its End) now yields no cue, as libass and
+  VLC show nothing for it. Karaoke templates leave hundreds of these, and each one sat over the next lines for 5 s.
+  The 5 s fallback stays for bitmap subtitles and every other codec whose events can be open-ended.
+
+- **Clearer subtitle names in AVKit's menu (AE#1252).** A plain and an SDH track in one language read "English"
+  and "English SDH" instead of "English" and "English 2 SDH". The two `NAME`s stay apart through a zero-width
+  space, since AVFoundation folds equal names into one option even with different characteristics. A title that
+  names a script or region the file's tag leaves out now goes into `LANGUAGE` (`zh-Hans`, `zh-Hant`, `zh-yue`,
+  `es-419`, `es-ES`, `pt-BR`, `pt-PT`, `fr-CA`), so "Chinese (Simplified)" and "Chinese (Traditional)" no longer
+  both read "Chinese". `NativeSubtitleTrack.displayName` matches the menu label now.
+
+- **The package builds for Mac Catalyst again (AE#1250).** `NormalizationTap` and `BinauralRenderer` use
+  `UnsafeMutableAudioBufferListPointer`, which comes from the CoreAudio overlay. iOS and tvOS pull it in through
+  AVFoundation and AudioToolbox, Catalyst does not, so both files now import CoreAudio like the other audio files.
+
+## [7.82.0] - 2026-12-11
+
+### Added
+
+- **`setFillPictureArea(_:scaling:animated:)` can fit the area instead of covering the view (Sodalite#271).**
+  `.cover` stays the default. `.fit` zooms past bars painted into the frame only until the picture touches
+  the view on one axis, so a 2.39 film in a 16:9 file fills an iPhone's width without losing its sides.
+  `PictureFillGeometry.transform(...)`, `planeRect` and `changesPicture` take the same `scaling`.
+
+- **`LoadOptions.ewaLanczos` runs libplacebo's EWA Lanczos where the ratio repeats (AE#1229).** The separable
+  Lanczos-3 scales rows, then columns, so diagonal edges step more than level ones. `EWALanczosSettings` picks
+  `ewa_lanczos` (the default), `ewa_lanczossharp` or `ewa_lanczos4sharpest`, with libplacebo's radius, blur,
+  cutoff and anti-ringing, in one radial pass per plane. At 2x and 3x (1080p and 720p to 4K) it takes 5.3 to
+  6.0 ms a frame on an Apple TV 4K (A15), about twice Lanczos-3's 2.5 to 2.8 ms and well inside a 60 fps
+  budget. It has about half the jaggies and a third of the aliasing on diagonals, at 0.1 to 0.5 VMAF NEG
+  below. SD, HDV and every other ratio keep Lanczos-3, since EWA there needs a slower kernel (20 ms for 480p on
+  the A15) and scored lower. A 1080p cropped a few samples is scaled 2x and centered with a border of
+  up to 8 samples. An overrun falls back to Lanczos-3 for the session, and a second one for the process. A
+  kernel the device cannot build runs Lanczos-3 as well, and a new one mid-stream is built off the decoder's
+  thread.
+  `UpscaleStatus.ewaLanczos` says what runs, and `aetherctl play --ewa-lanczos ewa_lanczos` sets it. Port and
+  measurements by classicjazz.
+
 - **`LoadOptions.hdr10PlusHandling = .strip` presents an H.264 / HEVC HDR10+ source as plain HDR10.** There was no way to
   play such a title without its dynamic metadata, so a host could not show the two side by side or work
   around a panel that handles HDR10+ badly. Now the native path removes the ST 2094-40 SEI messages and
@@ -122,8 +187,23 @@ the public-API contract.
   file gives no RPU reads nil. H.264 and HEVC only, an AV1 source reports neither. Off until a host installs an
   observer.
 
+### Changed
+
+- **The automatic upscaler scales 720p with Lanczos, not super resolution then MetalFX (AE#1229).** Above SD
+  (wider than 1024 or taller than 576) `upscalesLowResolutionVideo` now runs Lanczos-3, or EWA Lanczos with
+  `ewaLanczos`. On 13 scenes, 720p to 4K, VMAF NEG rose from 63.7 to 83.6 clean and from 58.0 to 67.3 after
+  x264 CRF 20, and the stage costs 1.3 ms a frame on an M1 instead of 20 ms. The 1.5x ML pass sharpened
+  past the picture and left halos. SD keeps super resolution and MetalFX, which scored higher on MPEG-2
+  compressed DVD frames (49.2 against 46.0). 720p also no longer needs MetalFX, so an A12 or tvOS before
+  27.2 upscales it too. `UpscaleStatus.scaler` reads `.lanczos` for these sources.
+
 ### Fixed
 
+- **Matroska fonts no longer wait 10 s on a file with FLAC audio (AE#1246).** A FLAC block of 4096 samples at 48 kHz lasts 85.33 ms, and Matroska stores it in whole milliseconds, so the packets leave a 1 ms gap every few frames. The software path had no sample geometry for FLAC, so `bufferedPosition` stopped at the first gap, never reached the 15 s cushion, and the font reader always ran into its 10 s cap. FLAC whose STREAMINFO declares one block size now gets the same sample clock as AAC. Measured with `aetherctl play --sw` over HTTP on a HEVC + FLAC 2.1 file with 50 fonts: the fonts landed 10.6 s after the start before, 0.6 to 0.7 s after. Cached seeks on such files now join the same gaps too, since the sample clock proves them. Reported and measured by @samimt55.
+
+- **A short network dropout no longer costs a VOD item or a live channel (bursty networks, airplane Wi-Fi).** A satellite link handing over goes silent for 10 to 15 s. Two timers ran out inside that gap:
+  - **VOD.** The stall watchdog nudged AVPlayer at 6 s and replaced its item at 12 s, while AVPlayer still had a request open on the loopback for the segment the producer was waiting on, and `AVIOReader` replaces a silent connection only after 20 s. The ladder now holds while such a request waits on the producer and its client is still connected, for at most 30 s from the stall (about 36 s to item replacement if a `-15628` loader died with a request still open). Live is unchanged (#405). See [Architecture › A stall while AVPlayer waits on the loopback](docs/architecture-native.md#a-stall-while-avplayer-waits-on-the-loopback).
+  - **Live HLS ingest.** A request that could not reach the origin was retried for 12 s and then ended the ingest, just before the network came back. After the first delivered segment, link-outage transport errors (`timedOut`, `networkConnectionLost`, `notConnectedToInternet`, `cannotFindHost`, `dnsLookupFailed`, `dataNotAllowed`, `internationalRoamingOff`) are now retried for 28 s. Tunes, 5xx answers, and origin-side failures such as `cannotConnectToHost` or TLS errors keep 12 s, so a channel that is dead at tune still fails over fast. An origin that hangs mid-stream looks like a lost link and takes the 28 s too. On the native path the stall ladder can still retune once AVPlayer's buffer and its 12 s run out. See [Formats › HLS live ingest](docs/formats.md#hls-live-ingest).
 - **A Matroska clip that keeps its source timestamps plays to its end (AE#1236).** ffmpeg writes such a
   file's Duration as the end timestamp, so a 15.8 s clip cut at 3904.5 s reported 1:05:20. The plan then
   listed 523 segments for three, playback stalled in a reload loop about 1 s before the real end, and a
@@ -162,6 +242,19 @@ the public-API contract.
   use sits behind `#available(tvOS 27.2, *)`. An Apple TV without MetalFX would then not start the app.
   Both import sites are `@_weakLinked` now, so the load is `LC_LOAD_WEAK_DYLIB` whatever the SDK says.
 - **The FEL curve fold works on `hev1` MP4s whose `hvcC` lists no parameter sets (AE#1233).** The fold's base-layer decoder opened only from the stream's configuration record. With no VPS, SPS or PPS in the `hvcC`, VideoToolbox returned `sessionCreationFailed(-4)`, the fold reported `.failed` and no scene was fitted. It now opens from the keyframe's in-band parameter sets when the record fails, as the enhancement decoder does. On one such Profile 7 FEL MP4, all 17 scenes now fit (none did before). See [Dolby Vision FEL › Where the base decoder opens from](docs/dolby-vision-fel.md).
+- **Stage 2 of the stall watchdog no longer reads AVPlayer's clock synchronously on the main actor (AE#422).** Stage 2 now reads the rendered-position mirror like stage 1, instead of a sync `currentTime()` that can block the main actor while the media server is stuck, matching the recovery anchor (#115). See [Architecture › Keeping AVPlayer from timing out](docs/architecture-native.md#keeping-avplayer-from-timing-out).
+
+### Performance
+
+- **The cue prewarm runs only where a seek loads an index, and seeks near the start.** Every seekable VOD source got a bounded seek to its middle before the segment plan. Only Matroska (Cues after the clusters) and ASF read their index on a seek. MP4, MOV and AVI have theirs after the open, and MPEG-TS, M2TS and disc titles have none, so there the seek bought nothing: on a remote MPEG-TS it was a byte-space binary search that could run to the 10 s cap. Now `cuePrewarmCanLoadIndex` skips it for those, a Matroska file whose Cues come first skips it too, and the seek that remains targets 1 ms past the first keyframe the open indexed. It lands in the head the open already read, and a file with no Cues no longer scans to the middle. Whether the seek left a usable index, not whether it hit the cap, now records the file for the AE#1095 Resume memo. The subtitle side reader follows the same rule: it no longer seeks to the middle of every file before it positions itself. See [Architecture › Segment plan](docs/architecture-native.md#segment-plan).
+
+- **A load asks VideoToolbox about the same format once.** The Dolby Vision dual-layer gate, the routing policy and the undecodable-format gate each built a throwaway hardware session for the stream, up to four on the main actor for a Profile 7 title. The gate now asks once per load, and the routing gates remember a format that got a hardware session for the life of the process. A refusal is never remembered, so the AE#348 re-ask after a panel switch still probes. See [Formats › High profiles without a hardware decoder](docs/formats.md#high-profiles-without-a-hardware-decoder).
+
+- **Progressive segment delivery wakes on the producer's writes instead of polling, and the loopback sets `TCP_NODELAY`.** The reader of a segment being written polled its file every 20 ms and allocated a buffer for every chunk. It now sleeps until the muxer reports a write, a seal or an abandon (250 ms fallback), reuses one buffer, and ends at once when the client has closed the connection. Accepted connections disable Nagle's algorithm, so the small size-line and CRLF sends of each chunk no longer wait for the client's delayed ACK. No send timeout was added: a paused AVPlayer stops reading, and a timed-out send would end a healthy connection. See [Architecture › Serving a segment while it is written](docs/architecture-native.md#serving-a-segment-while-it-is-written).
+
+- **HDR scrub stills and I-frame JPEGs keep their tone-map graph instead of building one per still.** Every HDR still built and freed a full libavfilter graph (zscale, tonemap, zscale), which was about 3.6 of the 4.1 ms a 1080p still took on an M3 Max. The cache-backed scrub stills now share one graph across segments while the source, size and colour tags stay the same, and the I-frame JPEG builder shares one across its fragments. A kept graph gives the same pixels. The JPEG builder also skips its redraw when the picture is already 8-bit sRGB at the JPEG's size, and a native scrub still names its init by a generation number instead of base64-encoding the whole init on every request. See [Architecture (native) › Trick play and scrub stills](docs/architecture-native.md#trick-play-and-scrub-stills).
+
+- **Software playback copies each packet's payload twice on the way to the decoder, down from five.** On the memory packet store (tvOS, and the live audio read-ahead everywhere) a packet was copied out of the demuxer, into a record, into the store, out of it and into the decoder's packet, with four allocations. The intake now holds a reference to the demuxer's buffer, the store writes the record straight into its chunk, and the consumer reads it in place into a padded buffer the decoder's packet shares. The disk store goes from three copies to two. The record layout is unchanged. See [Architecture (software) › Software VOD compressed packet cache](docs/architecture-software.md#software-vod-compressed-packet-cache).
 
 ## [7.81.0] - 2026-12-09
 

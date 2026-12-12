@@ -1317,6 +1317,7 @@ extension AetherEngine {
                 // fetches still frozen after the grace window while waitingToPlay on a
                 // healthy item means only a fresh AVPlayerItem revives the loader.
                 let fetchesAfterNudge = self.nativeVideoSession?.mediaFetchCountSnapshot ?? 0
+                let nudgedAt = Date()
                 self.stallReengageTask?.cancel()
                 self.stallReengageTask = Task { @MainActor [weak self] in
                     try? await Task.sleep(
@@ -1327,6 +1328,11 @@ extension AetherEngine {
                           let player = self.currentAVPlayer,
                           player.timeControlStatus == .waitingToPlayAtSpecifiedRate,
                           player.currentItem?.status != .failed else { return }
+                    // Same hold as the stall watchdog's stage 2: a request AVPlayer still waits on
+                    // is answered by the re-anchored producer, not by a fresh item.
+                    guard await self.stage2HoldAllowsReload(
+                        player: player, since: nudgedAt, fetchesBaseline: fetchesFinal,
+                        rung: "wedge stage-2", stillCurrent: { true }) else { return }
                     // #115: read the position at reload time, same as the stall watchdog's
                     // stage 2; the wedge-trip capture is two grace windows stale by now.
                     // AE#422: the mirror, not a sync XPC read on the main actor from inside a stall.
@@ -1510,7 +1516,7 @@ extension AetherEngine {
         let renditionInfos = Array(combinedInfos.prefix(nativeSubtitleTrackTable.count))
         let bitmapInfos = Array(combinedInfos.suffix(bitmapEntries.count))
         nativeSubtitleTracks = renditionInfos.enumerated().map { ordinal, info in
-            NativeSubtitleTrack(ordinal: ordinal, language: info.language, displayName: info.name)
+            NativeSubtitleTrack(ordinal: ordinal, language: info.language, displayName: info.displayName)
         }
         let hasTextSubtitleTrack = !nativeSubtitleTrackTable.isEmpty
         // #98: an in-band CEA-608 track (no text track needed) also warrants the native path so its
@@ -1585,7 +1591,7 @@ extension AetherEngine {
                 session.nativeSubtitleSourceStreamIndicesForSession.append(nil)
                 nativeSubtitleTrackTable.append(entry)
                 nativeSubtitleTracks.append(NativeSubtitleTrack(
-                    ordinal: ordinal, language: entry.language, displayName: bitmapInfos[i].name))
+                    ordinal: ordinal, language: entry.language, displayName: bitmapInfos[i].displayName))
             }
             // Sodalite#32: with eager readers the whole cue set is available up front, so serve the rendition as
             // one whole-program .vtt (the AVPlayer-reliable shape). VOD only (a live program has no fixed end).
@@ -1970,6 +1976,7 @@ extension AetherEngine {
                 // #405: what the producer had finalized when the stall began, so stage 2 can ask
                 // whether anything has been produced since. nil = no local producer to ask.
                 let segmentsAtStall = self.nativeVideoSession?.liveSegmentCountSnapshot
+                let stallStartedAt = Date()
                 self.stallReengageTask?.cancel()
                 self.stallReengageTask = Task { @MainActor [weak self, weak host] in
                     // Level re-watch (#65): fetch activity inside the grace window used to disarm
@@ -1999,7 +2006,24 @@ extension AetherEngine {
                         case .disarm:
                             return
                         case .escalate:
-                            break watch
+                            // A request AVPlayer still waits on is not a dead loader: give the
+                            // producer behind it until the cap before nudging (bursty networks).
+                            switch await self.waitOutStallHold(
+                                since: stallStartedAt, fetchesBaseline: fetchesNow, rung: "stage-1",
+                                stillCurrent: { [weak host] in host?.stallCount == count }) {
+                            case .proceed:
+                                break watch
+                            case .proceedAfterHold:
+                                guard self.currentAVPlayer === player,
+                                      player.timeControlStatus == .waitingToPlayAtSpecifiedRate,
+                                      player.currentItem?.status != .failed else { return }
+                                break watch
+                            case .consumerMoved:
+                                passes += 1
+                                baseline = self.nativeVideoSession?.mediaFetchCountSnapshot ?? 0
+                            case .stop:
+                                return
+                            }
                         case .rewatch:
                             passes += 1
                             baseline = fetchesNow
@@ -2025,12 +2049,19 @@ extension AetherEngine {
                           let player2 = self.currentAVPlayer,
                           player2.timeControlStatus == .waitingToPlayAtSpecifiedRate,
                           player2.currentItem?.status != .failed else { return }
+                    guard await self.stage2HoldAllowsReload(
+                        player: player2, since: stallStartedAt, fetchesBaseline: fetchesFinal,
+                        rung: "stage-2",
+                        stillCurrent: { [weak host] in host?.stallCount == count }) else { return }
                     // Storm shape of the final rung: on a frozen live playlist each reload replays
                     // the tail and re-stalls within seconds, and the fresh stall supersedes this
                     // task BEFORE the post-reload rung below can run. The persistent gate spans
                     // stall events: reloads at the same frozen position exhaust it, then the only
                     // remaining move is the host's (fresh session against the server route).
-                    let reloadPosition = player2.currentTime().seconds
+                    // AE#422: the mirror, like stage 1 above. A sync `currentTime()` here is an XPC
+                    // round trip to the media server on the main actor, inside the very stall that
+                    // has the server not answering.
+                    let reloadPosition = self.renderedPositionMirror.get()
                     // #405: stage 2 replaces the CONSUMER's item, which is the wrong tool when the
                     // producer behind it has been starved by its origin: the fresh item refills the
                     // same frozen tail, parks again, and costs two more grace windows before the
@@ -2774,6 +2805,8 @@ extension AetherEngine {
         host.audioShaping = loadedOptions.audioShaping
         host.audioBridgeMode = loadedOptions.audioBridgeMode
         host.normalizationGainDB = loadedOptions.normalizationGainDB
+        host.objectAudioRendering = loadedOptions.objectAudioRendering
+        host.rendersDTSXObjectAudio = loadedOptions.rendersDTSXObjectAudio
         self.audioHost = host
         startNowPlayingPublisher(.audioFFmpeg, sessionCenter: nil)
         applyDesiredVolume(to: host)
@@ -2837,6 +2870,8 @@ extension AetherEngine {
                 if self.audioHost === host { self.audioHost = nil }
                 try checkLoadCurrent(generation)
             }
+            // AE#781: a rendered bed or E-AC-3 JOC keeps the HDMI route in Atmos, as under a picture.
+            followAtmosOutput()
         } catch {
             if let dem = host.stopDetachingDemuxer() {
                 BlockingWork.detached { dem.close() }
@@ -3271,6 +3306,7 @@ extension AetherEngine {
         // the picker; an audio switch / non-disc reload re-publishes identical values, a harmless no-op (#67).
         var reopenedDiscTitles: [TitleInfo] = []
         var reopenedDiscChapters: [ChapterInfo] = []
+        var reopenedPlaylistInventory: DiscPlaylistInventory? = nil
         var reopenedSelectedTitleID: Int? = nil
         var reopenedAudioTracks: [TrackInfo] = []
         var reopenedSubtitleTracks: [TrackInfo] = []
@@ -3279,6 +3315,7 @@ extension AetherEngine {
             reopenedDiscTitles = pre.discTitleInfos()
             if !reopenedDiscTitles.isEmpty {
                 reopenedDiscChapters = pre.discChapterInfos()
+                reopenedPlaylistInventory = pre.discPlaylistInventory
                 reopenedSelectedTitleID = pre.selectedDiscTitleID
                 reopenedAudioTracks = pre.audioTrackInfos()
                 reopenedSubtitleTracks = pre.subtitleTrackInfos()
@@ -3577,6 +3614,7 @@ extension AetherEngine {
         if !reopenedDiscTitles.isEmpty {
             activeDiscTitleID = reopenedSelectedTitleID
             discTitles = reopenedDiscTitles
+            discPlaylistInventory = reopenedPlaylistInventory
             discChapters = reopenedDiscChapters
             selectedDiscTitle = reopenedSelectedTitleID.flatMap { id in reopenedDiscTitles.first { $0.id == id } }
             sourceStartSeconds = reopenedStartSeconds

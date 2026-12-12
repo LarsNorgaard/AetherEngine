@@ -671,6 +671,8 @@ public final class Demuxer: @unchecked Sendable {
 
     private(set) var discTitles: [DiscTitle] = []
     private(set) var selectedDiscTitleIndex: Int = 0
+    /// Blu-ray: the playlists the title list leaves out, and why (AE#1255). Nil for DVD and non-disc sources.
+    private(set) var discPlaylistInventory: DiscPlaylistInventory?
 
     /// Language codes the selected disc title declares for its elementary streams, keyed by `AVStream.id`
     /// (MPEG-TS PID on Blu-ray, MPEG-PS stream / substream id on DVD). Neither disc format repeats the
@@ -738,6 +740,7 @@ public final class Demuxer: @unchecked Sendable {
     private func adoptDiscInfo(_ info: DiscInfo) {
         discTitles = info.titles
         selectedDiscTitleIndex = info.selectedTitleIndex
+        discPlaylistInventory = info.playlistInventory
         discStreamLanguages = info.selectedTitle?.streamLanguages ?? [:]
         discSubpictureStreamIDs = info.selectedTitle?.dvdSubpictureStreamIDs
         clipTimeline = info.clipTimeline
@@ -2584,6 +2587,16 @@ public final class Demuxer: @unchecked Sendable {
         EngineLog.emit("[Demuxer] AE#1236 index load for an ambiguous Matroska duration: "
                        + (loaded ? "done" : "capped") + ", duration=\(String(format: "%.3f", duration))s",
                        category: .demux)
+    }
+
+    /// Where a cue prewarm on this demuxer seeks: `HLSVideoEngine.cuePrewarmTargetSeconds` past the earliest
+    /// keyframe the open already indexed, or past zero when none is. The demuxer loads its whole index on any
+    /// seek, and this one stays in the head the open read without falling below index entry 0.
+    var indexPrewarmTargetSeconds: Double {
+        accessLock.lock()
+        defer { accessLock.unlock() }
+        let first = formatContext.flatMap { Self.indexedKeyframeExtent($0)?.first } ?? 0
+        return (first.isFinite && first > 0 ? first : 0) + HLSVideoEngine.cuePrewarmTargetSeconds
     }
 
     /// First and last keyframe the container's own index names, and the largest gap between two of them, in seconds

@@ -354,6 +354,7 @@ player.$mediaChapters          // [ChapterInfo]; startSeconds are seek(to:) valu
 - **A remote ISO** plays from its URL, on a server that honours `Range` requests.
 - **To come back to the same title later**, store `TitleInfo.playlist` (Blu-ray) or `titleSet` (DVD), not `id`. The `id` is only the title's place in the current scan.
 - **To open a stored Blu-ray title**, pass the name as `load(..., discPlaylist:)`. No probe is needed first, and `discTitles` still lists the whole disc.
+- **To know a Blu-ray title list is complete**, read `discPlaylistInventory` (on the session and on `SourceProbe`). It names every playlist that is not a title and why (too short, a repeated-clip decoy, unreadable, unparsable, too large, not scanned), and `isComplete` says the scan reached every `.mpls`. So a playlist missing from `discTitles` on a complete scan was left out by rule, not lost (AE#1255).
 - **To read a disc before playing it**, call `AetherEngine.probe(..., discTitleID:)` once per title. The answer has that title's tracks and `discChapters`.
 - **Every Blu-ray title lists its PlayItems and STN streams** in `TitleInfo.clips` and `streams`, read from the playlist without opening a clip. A "play all" playlist shows up as the other titles' clips in a row, and two playlists whose clips match in `clipID`, `inTicks` and `outTicks` are the same title.
 
@@ -908,26 +909,29 @@ LoadOptions(upscalesLowResolutionVideo: true)                        // SDR belo
 LoadOptions(upscalesLowResolutionVideo: true, upscaleScaler: .lineArt) // animation only, also takes 1080p and 10-bit SDR
 LoadOptions(upscalesFullHDVideo: true)                               // SDR 1080p, Lanczos-3 to the display's size
 LoadOptions(upscalesFullHDVideo: true, upscalesFullHDWithSuperResolution: true) // experimental: 1080p through VT super resolution
+LoadOptions(upscalesFullHDVideo: true, ewaLanczos: EWALanczosSettings()) // 1080p Lanczos as libplacebo's ewa_lanczos
 player.$activeUpscale   // UpscaleStatus?: what the stage is doing, nil while none runs
 player.setPictureEnhancementsEnabled(false)   // deband and upscale pass frames through, no reload
 ```
 
-SDR video below 1080p is scaled up to the display's native size, with VideoToolbox super resolution and MetalFX (#846).
+SDR video below 1080p is scaled up to the display's native size (#846). SD (DVD, SD broadcast) runs VideoToolbox super resolution and MetalFX, which clean up its compression damage. 720p runs Lanczos-3, or EWA Lanczos with `ewaLanczos`, which scored far higher there at a tenth of the cost (AE#1229).
 
 `.lineArt` runs a network made for drawn content instead (AE#1039). Set it per title, from the genre or a per-show switch: on live action it looks wrong.
 
 `upscalesFullHDVideo` covers 1080p, which an Apple TV otherwise scales to a 4K display bilinearly. It runs Lanczos-3, which is cheap and keeps visibly more detail. It is a separate switch because it puts most of a library on the software path.
+
+`ewaLanczos` runs libplacebo's EWA Lanczos filters in its place, for a host that offers mpv's scalers by name. It treats every edge direction the same, with about half the jaggies on diagonals, and scores slightly lower than Lanczos-3 on VMAF. It runs where the ratio repeats (1080p and 720p to 4K); SD and other ratios keep Lanczos-3, and an overrun falls back to it.
 
 - **It moves the title onto the software path,** so that path's rules apply: PiP through `softwarePiPSource`, no native subtitle renditions.
 - **Some titles keep their usual route:** HDR, Dolby Vision, a display no larger than the source, and any AirPlay route. The load logs one `[Upscale]` line saying why.
 - **It never stops playback.** A stage that falls behind degrades, then switches itself off. `$activeUpscale` then carries `degraded` or `disabledReason`.
 - **A failing VideoToolbox pass is dropped, not the stage.** Some devices (an A12 Apple TV on tvOS 27.2) report VideoToolbox super resolution and then refuse every frame. MetalFX alone then scales to the same size, and `$activeUpscale` shows `degraded` with `mlScale` nil.
 
-Above 30 fps (a 720p50 channel, a 1080i25 one deinterlaced to 50p) a plan with a VideoToolbox pass runs that pass alone and the display scales the rest, because MetalFX does not fit a 50 fps frame on an A15. `upscalesFullHDWithSuperResolution` is experimental: 1080p gets the same VideoToolbox pass where the device offers it, and falls back to Lanczos for the session if it overruns or fails.
+Above 30 fps (an SD channel at 50 fps, a 576i25 one deinterlaced to 50p; 720p and 1080i run Lanczos on the automatic route, so only SD, or 1080p with `upscalesFullHDWithSuperResolution`, has a pass to run alone) a plan with a VideoToolbox pass runs that pass alone and the display scales the rest, because MetalFX does not fit a 50 fps frame on an A15. `upscalesFullHDWithSuperResolution` is experimental: 1080p gets the same VideoToolbox pass where the device offers it, and falls back to Lanczos for the session if it overruns or fails.
 
 Live TV works too, through the software path: a plain MPEG-TS from a URL is taken, a live stream with demuxed audio is not. `setPictureEnhancementsEnabled(_:)` switches the deband and upscale stages off and on without a reload, which is the way to toggle them on a custom live source that cannot be reloaded; `reloadAtCurrentPosition(applying:)` does the rest for a URL source and rejoins a live one at the edge. A source with no declared bitrate has it measured over the first 4 seconds for `debanding: .lowBitrate`.
 
-Details in [api.md › upscalesLowResolutionVideo](api.md#upscaleslowresolutionvideo), [upscalesFullHDVideo](api.md#upscalesfullhdvideo), [upscalesFullHDWithSuperResolution](api.md#upscalesfullhdwithsuperresolution), [picture enhancements switch](api.md#picture-enhancements-switch) and [upscaleScaler](api.md#upscalescaler).
+Details in [api.md › upscalesLowResolutionVideo](api.md#upscaleslowresolutionvideo), [upscalesFullHDVideo](api.md#upscalesfullhdvideo), [upscalesFullHDWithSuperResolution](api.md#upscalesfullhdwithsuperresolution), [ewaLanczos](api.md#ewalanczos), [picture enhancements switch](api.md#picture-enhancements-switch) and [upscaleScaler](api.md#upscalescaler).
 
 ### Debanding low-bitrate video
 

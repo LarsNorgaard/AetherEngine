@@ -581,6 +581,28 @@ final class HLSLocalServer: @unchecked Sendable {
         return receiverMediaRequests
     }
 
+    /// Media serves that are waiting on the producer, by socket. A stall with one of these open is
+    /// AVPlayer waiting on us, not a consumer whose loader died, so the stall watchdog holds its
+    /// escalation while one is open and its client still reads (`hasWaitingMediaServe`).
+    private var waitingMediaServeFds = Set<Int32>()
+
+    private func beginWaitingMediaServe(_ fd: Int32) {
+        stateLock.lock(); waitingMediaServeFds.insert(fd); stateLock.unlock()
+    }
+
+    private func endWaitingMediaServe(_ fd: Int32) {
+        stateLock.lock(); waitingMediaServeFds.remove(fd); stateLock.unlock()
+    }
+
+    /// True while a media segment request waits on the producer and its client has not closed the
+    /// connection. The fds are peeked under the lock, which is safe because a serve leaves the set
+    /// before its handler closes the socket, so no fd here can be reused by another connection.
+    var hasWaitingMediaServe: Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return waitingMediaServeFds.contains { !Self.peerHasClosed($0) }
+    }
+
     private func noteMediaRequest(peer: String?) {
         stateLock.lock(); servedMediaBytes = true; stateLock.unlock()
         guard let peer, Self.isReceiverPeer(peer, ownAddresses: Self.ownIPAddresses()) else { return }
@@ -1045,6 +1067,12 @@ final class HLSLocalServer: @unchecked Sendable {
             // closed-peer send still raises SIGPIPE on iOS.
             var on: Int32 = 1
             _ = setsockopt(clientFd, SOL_SOCKET, SO_NOSIGPIPE, &on,
+                           socklen_t(MemoryLayout<Int32>.size))
+            // A chunked serve is three sends per chunk (size line, bytes, CRLF). With Nagle on, the
+            // small ones wait for the ACK of the one before, which the client delays. No SO_SNDTIMEO
+            // here: `writeAll` treats every error but EINTR as fatal, and AVPlayer stops reading for
+            // as long as its buffer is full, so a send timeout would cut healthy paused connections.
+            _ = setsockopt(clientFd, IPPROTO_TCP, TCP_NODELAY, &on,
                            socklen_t(MemoryLayout<Int32>.size))
             let acceptedAt = Self.uptimeSeconds()
 
@@ -1572,6 +1600,9 @@ final class HLSLocalServer: @unchecked Sendable {
                     // ~3.5 s time-to-first-byte watchdog logs -12889 per silent request and three
                     // strikes fail the item (failedToPlayToEndTime, terminal from the couch).
                     let early = EarlyHeaderState()
+                    // Waiting on the producer only, never while writing: a write blocked on a
+                    // consumer that stopped reading is the dead loader the stall ladder replaces.
+                    beginWaitingMediaServe(fd)
                     let source = provider?.mediaSegmentSource(at: index, onSlow: { [weak self] in
                         guard let self, early.markSentOnce() else { return }
                         EngineLog.emit(
@@ -1581,6 +1612,7 @@ final class HLSLocalServer: @unchecked Sendable {
                                           data: Self.chunkedResponseHeader(contentType: "video/mp4"),
                                           path: "\(normalizedPath) [early header]")
                     })
+                    endWaitingMediaServe(fd)
                     // A segment being written: commit the chunked header (unless the slow-serve
                     // signal already did) and send each fragment as it lands. An abandoned segment
                     // ends the connection without the final chunk, so AVPlayer retries it rather
@@ -1682,7 +1714,11 @@ final class HLSLocalServer: @unchecked Sendable {
         let provider = self.provider
         var sent = 0
         while true {
-            switch reader.next() {
+            // A client that left mid-segment ends the serve at once, not when the producer is done.
+            beginWaitingMediaServe(fd)
+            let next = reader.next(isCancelled: { Self.peerHasClosed(fd) })
+            endWaitingMediaServe(fd)
+            switch next {
             case .bytes(let data):
                 guard writeAll(fd: fd, data: Self.chunkFrameHeader(size: data.count), path: "\(path) [chunk size]"),
                       writeAll(fd: fd, data: data, path: path),
@@ -1701,6 +1737,11 @@ final class HLSLocalServer: @unchecked Sendable {
                     "[HLSLocalServer] \(path): the producer abandoned this segment after \(sent) B sent; "
                     + "closing so AVPlayer asks for it again",
                     category: .hlsServer)
+                return false
+            case .cancelled:
+                EngineLog.emit(
+                    "[HLSLocalServer] \(path): the client closed the connection after \(sent) B sent",
+                    category: .hlsServer, level: .verbose)
                 return false
             }
         }

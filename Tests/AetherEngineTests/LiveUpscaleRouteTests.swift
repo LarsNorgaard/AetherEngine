@@ -13,7 +13,7 @@ struct LiveUpscaleRouteTests {
         SourceGeometry(width: w, height: h, sarNum: n, sarDen: d)
     }
 
-    /// 720p offered 1.5x and 2x, 1080p offered 2x: what an A15 hands out.
+    /// Sizes up to 1280 wide offered 1.5x and 2x, 1080p offered 2x: what an A15 hands out.
     private static func factors(_ w: Int, _ h: Int) -> [Float] {
         if w <= 1280 { return [1.5, 2] }
         if w <= 1920 { return [2] }
@@ -28,7 +28,7 @@ struct LiveUpscaleRouteTests {
     ) -> UpscaleRouteDecision {
         UpscaleRouteDecision.decide(
             preference: preference, osSupportsStage: true, metalFXSupported: metalFX,
-            source: source ?? geo(1280, 720), isSDR: true, isDolbyVision: false, isEightBit420: true,
+            source: source ?? geo(960, 540), isSDR: true, isDolbyVision: false, isEightBit420: true,
             display: display, wirelessAirPlayRoute: false, demuxedAudioLive: demuxedLive,
             mlScaleFactors: factors, fullHD: fullHD, fullHDSuperResolution: superResolution, frameRate: frameRate)
     }
@@ -40,12 +40,12 @@ struct LiveUpscaleRouteTests {
         let plan = try #require(decision.plan)
         #expect(plan.scaler == .automatic && plan.mlOnly)
         #expect(plan.mlScale == 2)
-        #expect(plan.mlOutputWidth == 2560 && plan.mlOutputHeight == 1440)
+        #expect(plan.mlOutputWidth == 1920 && plan.mlOutputHeight == 1080)
         #expect(plan.targetWidth == 3840 && plan.targetHeight == 2160, "the display fit stays the plan's target")
         #expect(!plan.needsMetalFX)
         let line = try #require(decision.logLine(frameRate: 50))
         #expect(line.contains("ML 2x only, no MetalFX (50 fps)"))
-        #expect(line.hasPrefix("[Upscale] taken: 1280x720 -> 2560x1440"))
+        #expect(line.hasPrefix("[Upscale] taken: 960x540 -> 1920x1080"))
     }
 
     @Test func at24FpsOrAnUnknownRateTheExistingPlanStays() throws {
@@ -53,9 +53,9 @@ struct LiveUpscaleRouteTests {
             let plan = try #require(decide(frameRate: rate).plan)
             #expect(!plan.mlOnly, "rate \(String(describing: rate))")
             #expect(plan.mlScale == 2 && plan.needsMetalFX)
-            #expect(plan.mlOutputWidth == 2560 && plan.targetWidth == 3840)
+            #expect(plan.mlOutputWidth == 1920 && plan.targetWidth == 3840)
         }
-        #expect(decide(frameRate: 24).logLine == "[Upscale] taken: 1280x720 -> 3840x2160 (ML 2x to 2560x1440, then MetalFX)")
+        #expect(decide(frameRate: 24).logLine == "[Upscale] taken: 960x540 -> 3840x2160 (ML 2x to 1920x1080, then MetalFX)")
     }
 
     @Test func theRateRuleIsStrictlyAbove30() {
@@ -74,7 +74,7 @@ struct LiveUpscaleRouteTests {
 
     @Test func theLargestFactorThatFitsTheDisplayIsTaken() throws {
         let plan = try #require(decide(frameRate: 50, display: CGSize(width: 1920, height: 1080)).plan)
-        #expect(plan.mlScale == 1.5 && plan.mlOnly)
+        #expect(plan.mlScale == 2 && plan.mlOnly)
         #expect(plan.mlOutputWidth == 1920 && plan.mlOutputHeight == 1080)
     }
 
@@ -142,9 +142,15 @@ struct LiveUpscaleRouteTests {
         #expect(low == .notTaken(.notBelow1080p), "the low-resolution option alone still refuses 1080p")
     }
 
+    /// AE#1229: 720p is above SD, so the automatic route gives it Lanczos at every frame rate.
+    @Test func a720pSourceOnTheAutomaticRouteRunsLanczos() throws {
+        let plan = try #require(decide(frameRate: 50, source: geo(1280, 720)).plan)
+        #expect(plan.scaler == .lanczos && plan.mlScale == nil && !plan.mlOnly)
+    }
+
     @Test func aLowResolutionSourceIsUnaffectedByTheOption() throws {
         let plan = try #require(decide(preference: true, fullHD: true, superResolution: true,
-                                       source: geo(1280, 720), frameRate: 24).plan)
+                                       source: geo(960, 540), frameRate: 24).plan)
         #expect(plan.scaler == .automatic && plan.mlScale == 2 && plan.needsMetalFX)
     }
 
