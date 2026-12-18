@@ -25,6 +25,8 @@ private struct FrameSideData: Sendable {
     let hdr10Data: Data?
     let dmNAL: [UInt8]?
     let baseLayerNAL: [UInt8]?
+    /// The frame's tone-map source values (not yet composed), for the FEL-to-HDR10 path.
+    let toneMap: DualLayerFrameToneMapMetadata?
 }
 
 /// What `DualLayerVideoDecoder` needs from its composer.
@@ -143,6 +145,22 @@ final class DualLayerVideoDecoder: VideoDecodingPipeline, @unchecked Sendable {
         get { orderedDelivery.currentOnFrame }
         set { orderedDelivery.setOnFrame(newValue) }
     }
+
+    /// The FEL-to-HDR10 output mode: the target peak in nit the host's tone-mapping stage maps
+    /// composed frames to. nil (the default) keeps the Dolby Vision output. Set by the host before
+    /// `open()` from the route decision's plan; scoped to this decoder, which the host builds fresh
+    /// per load, so the mode never survives into the next one. Forwarded to the ordered delivery
+    /// after `lock` is released, since that lock never nests inside this one.
+    var hdr10OutputTargetPeakNits: Double? {
+        get { lock.lock(); defer { lock.unlock() }; return _hdr10OutputTargetPeakNits }
+        set {
+            lock.lock()
+            _hdr10OutputTargetPeakNits = newValue
+            lock.unlock()
+            orderedDelivery.setHDR10Output(newValue != nil)
+        }
+    }
+    private var _hdr10OutputTargetPeakNits: Double?
 
     // Set once by the host before `open()`; guarded by `lock` so a late
     // reassignment cannot race a VideoToolbox callback reading it.
@@ -374,7 +392,7 @@ final class DualLayerVideoDecoder: VideoDecodingPipeline, @unchecked Sendable {
     private var elSPS: [UInt8]?
     private var elPPS: [UInt8]?
     /// Fixed-capacity side data ring for Dolby Vision metadata (dolby-vision-fel.md §5.3).
-    /// Stores `{ params, dmNAL }` keyed by canonical PTS, capacity 32, no sorting.
+    /// Stores `{ params, dmNAL, toneMap }` keyed by canonical PTS, capacity 32, no sorting.
     private var sideDataRing = FrameSideDataRing()
     /// Restamps each enhancement-layer packet with the time of the base-layer picture of the same POC,
     /// so pairing by time pairs by picture order even when the layers' GOPs differ. Guarded by `lock`.
@@ -501,6 +519,12 @@ final class DualLayerVideoDecoder: VideoDecodingPipeline, @unchecked Sendable {
     private var lastGoodDMNAL: [UInt8]?
     private var lastGoodBaseLayerNAL: [UInt8]?
     private var borrowedParamsRun = 0
+    /// The last tone-map source values from a real RPU, and how many frames in a row borrowed them.
+    /// Borrowed exactly like the parameters (a `use_prev_vdr_rpu_flag` frame keeps the previous
+    /// frame's display metadata with its mapping), on its own run so a frame with real parameters
+    /// but no display metadata of its own does not spend the parameters' budget. Guarded by `lock`.
+    private var lastGoodToneMap: DualLayerFrameToneMapMetadata?
+    private var borrowedToneMapRun = 0
     /// A frame whose RPU is missing or failed its CRC may borrow the previous frame's parameters
     /// for up to this many frames in a row. Reshaping and NLQ parameters are constant across a scene,
     /// so this beats dropping to the base layer; a longer run is not trusted.
@@ -932,7 +956,8 @@ final class DualLayerVideoDecoder: VideoDecodingPipeline, @unchecked Sendable {
             // compose time runs in completion order, which is not stream order.
             DoviDmPassthroughProbe.shared.noteSource(key: ptsKey, rpu: layers.rpuData)
             recordSideData(key: ptsKey, params: layers.rpuParams, dmNAL: layers.convertedRpu, baseLayerNAL: layers.baseLayerRpu,
-                           usesPrevious: layers.usesPreviousMapping, disableResidual: layers.disableResidual)
+                           usesPrevious: layers.usesPreviousMapping, disableResidual: layers.disableResidual,
+                           toneMap: layers.toneMapSource)
         }
 
         // The enhancement decoder opens for a classified FEL stream only
@@ -1268,6 +1293,8 @@ final class DualLayerVideoDecoder: VideoDecodingPipeline, @unchecked Sendable {
         let dmNAL: [UInt8]?
         /// The RPU with its mapping kept, for the base layer delivered in place of a composition that failed.
         let baseLayerNAL: [UInt8]?
+        /// The frame's tone-map source values (not yet composed), for the FEL-to-HDR10 path.
+        let toneMap: DualLayerFrameToneMapMetadata?
         /// Which arrival path produced this, for the compose-failure log.
         let arrived: String
         /// `composesIntoBaseBuffers`, read under `lock` when the frame was paired.
@@ -1302,7 +1329,8 @@ final class DualLayerVideoDecoder: VideoDecodingPipeline, @unchecked Sendable {
         let delivery = orderedDelivery
         let ticket = req.ticket
         let epoch = req.epoch
-        let frame = DeliveredFrame(buffer: SendableBuffer(value: req.buffer), pts: req.pts, hdr10Data: req.hdr10Data, dmNAL: req.dmNAL)
+        // A bypass is the raw base layer, so it carries no tone-map values: unmarked by construction.
+        let frame = DeliveredFrame(buffer: SendableBuffer(value: req.buffer), pts: req.pts, hdr10Data: req.hdr10Data, dmNAL: req.dmNAL, toneMap: nil)
         let queuedAt = DispatchTime.now().uptimeNanoseconds
         composeQueue.async { [self] in
             let waitedMs = Double(DispatchTime.now().uptimeNanoseconds &- queuedAt) / 1_000_000
@@ -1329,7 +1357,7 @@ final class DualLayerVideoDecoder: VideoDecodingPipeline, @unchecked Sendable {
         guard let composer else {
             orderedDelivery.fulfil(
                 ticket: req.ticket, epoch: req.epoch,
-                DeliveredFrame(buffer: SendableBuffer(value: req.base), pts: req.pts, hdr10Data: req.hdr10Data, dmNAL: req.baseLayerNAL)
+                DeliveredFrame(buffer: SendableBuffer(value: req.base), pts: req.pts, hdr10Data: req.hdr10Data, dmNAL: req.baseLayerNAL, toneMap: nil)
             )
             return
         }
@@ -1558,7 +1586,7 @@ final class DualLayerVideoDecoder: VideoDecodingPipeline, @unchecked Sendable {
             noteStalledBypass()
             orderedDelivery.fulfil(
                 ticket: req.ticket, epoch: req.epoch,
-                DeliveredFrame(buffer: SendableBuffer(value: req.base), pts: req.pts, hdr10Data: req.hdr10Data, dmNAL: req.baseLayerNAL)
+                DeliveredFrame(buffer: SendableBuffer(value: req.base), pts: req.pts, hdr10Data: req.hdr10Data, dmNAL: req.baseLayerNAL, toneMap: nil)
             )
             composeResultLock.lock(); composeRequestsHandedOff += 1; composeResultLock.unlock()
             return
@@ -1580,6 +1608,7 @@ final class DualLayerVideoDecoder: VideoDecodingPipeline, @unchecked Sendable {
         let hdr10Data = req.hdr10Data
         let dmNAL = req.dmNAL
         let baseLayerNAL = req.baseLayerNAL
+        let toneMap = req.toneMap
         let arrived = req.arrived
         let delivery = orderedDelivery
         if inPlace {
@@ -1605,7 +1634,8 @@ final class DualLayerVideoDecoder: VideoDecodingPipeline, @unchecked Sendable {
                     }
                     // `.baseIntact` is the raw base layer, so it carries the RPU that still holds the mapping.
                     delivery.fulfil(ticket: ticket, epoch: epoch, DeliveredFrame(buffer: fallback, pts: pts, hdr10Data: hdr10Data,
-                                                                                 dmNAL: result == .composed ? dmNAL : baseLayerNAL))
+                                                                                 dmNAL: result == .composed ? dmNAL : baseLayerNAL,
+                                                                                 toneMap: result == .composed ? Self.composedToneMap(toneMap) : nil))
                 case .baseCorrupted:
                     EngineLog.emit("[DualLayerVideoDecoder] compose failed after writing began (\(arrived)): pts=\(String(format: "%.3f", pts.seconds)); frame dropped", category: .swPlayback)
                     self?.recordInPlaceDrop()
@@ -1629,7 +1659,8 @@ final class DualLayerVideoDecoder: VideoDecodingPipeline, @unchecked Sendable {
             // The fallback is the raw base layer, so it carries the RPU that still holds the mapping.
             let buffer = SendableBuffer(value: composed ?? fallback.value)
             delivery.fulfil(ticket: ticket, epoch: epoch, DeliveredFrame(buffer: buffer, pts: pts, hdr10Data: hdr10Data,
-                                                                         dmNAL: composed != nil ? dmNAL : baseLayerNAL))
+                                                                         dmNAL: composed != nil ? dmNAL : baseLayerNAL,
+                                                                         toneMap: composed != nil ? Self.composedToneMap(toneMap) : nil))
             self?.composeResultLock.lock(); self?.composeRequestsHandedOff += 1; self?.composeResultLock.unlock()
         }
     }
@@ -1657,6 +1688,15 @@ final class DualLayerVideoDecoder: VideoDecodingPipeline, @unchecked Sendable {
         composeResultLock.lock()
         if success { summaryComposedFrames += 1; totalComposedFrames += 1 } else { summaryComposeFailures += 1 }
         composeResultLock.unlock()
+    }
+
+    /// The tone-map values for a delivered composed frame: the request's source values with the
+    /// composed marker set. nil when the frame resolved no values (no surveyed stream does this),
+    /// in which case the FEL-to-HDR10 path treats the frame as unmarked base-layer HDR10.
+    private static func composedToneMap(_ source: DualLayerFrameToneMapMetadata?) -> DualLayerFrameToneMapMetadata? {
+        guard var source else { return nil }
+        source.composed = true
+        return source
     }
 
     /// Times the compose queue entered stall mode (the GPU stopped completing), since this decoder was
@@ -1743,6 +1783,7 @@ final class DualLayerVideoDecoder: VideoDecodingPipeline, @unchecked Sendable {
                     key: key, ticket: ticket, epoch: epoch,
                     base: baseBuffer, enhancement: elBuffer, pts: pts,
                     hdr10Data: hdr10Data, dmNAL: dmNAL, baseLayerNAL: baseLayerNAL,
+                    toneMap: takeToneMap(key: key),
                     arrived: "base layer arrived last")
             } else if absentInAU {
                 // Nothing queued and the access unit carried no enhancement layer: nothing is coming,
@@ -1762,7 +1803,7 @@ final class DualLayerVideoDecoder: VideoDecodingPipeline, @unchecked Sendable {
                     displaced = BypassRequest(ticket: old.ticket, epoch: epoch, buffer: old.buffer, pts: old.pts, hdr10Data: old.side.hdr10Data, dmNAL: old.side.baseLayerNAL, reason: "duplicate-key")
                     noteSettledBaseLayer(key: key)
                 }
-                blFrameQueue[key] = (buffer: baseBuffer, pts: pts, ticket: ticket, seq: seq, side: FrameSideData(hdr10Data: hdr10Data, dmNAL: dmNAL, baseLayerNAL: baseLayerNAL), deadline: pts.isNumeric ? pts.seconds : .infinity, arrivedAt: renderClock != nil ? uptimeProvider() : 0)
+                blFrameQueue[key] = (buffer: baseBuffer, pts: pts, ticket: ticket, seq: seq, side: FrameSideData(hdr10Data: hdr10Data, dmNAL: dmNAL, baseLayerNAL: baseLayerNAL, toneMap: takeToneMap(key: key)), deadline: pts.isNumeric ? pts.seconds : .infinity, arrivedAt: renderClock != nil ? uptimeProvider() : 0)
                 let currentSkew = max(blFrameQueue.count, elFrameQueue.count)
                 if currentSkew > summaryMaxObservedSkew {
                     summaryMaxObservedSkew = currentSkew
@@ -1813,7 +1854,7 @@ final class DualLayerVideoDecoder: VideoDecodingPipeline, @unchecked Sendable {
                     key: mKey, ticket: waiting.ticket, epoch: _feedEpoch,
                     base: waiting.buffer, enhancement: elBuffer, pts: waiting.pts,
                     hdr10Data: waiting.side.hdr10Data, dmNAL: waiting.side.dmNAL,
-                    baseLayerNAL: waiting.side.baseLayerNAL,
+                    baseLayerNAL: waiting.side.baseLayerNAL, toneMap: waiting.side.toneMap,
                     arrived: "enhancement layer arrived last")
             } else {
                 // Base Layer frame has not arrived yet: queue EL frame under its own larger cap
@@ -1846,11 +1887,13 @@ final class DualLayerVideoDecoder: VideoDecodingPipeline, @unchecked Sendable {
     }
 
     /// Caller holds `lock`. Resolves RPU params for a paired BL+EL frame into either a compose
-    /// request or a missing-RPU bypass.
+    /// request or a missing-RPU bypass. `toneMap` is the frame's tone-map values, resolved with its
+    /// display metadata at base-layer arrival; the missing-RPU bypass carries none.
     private func resolveComposeOutcome(
         key: Int64, ticket: UInt64, epoch: UInt64,
         base: CVPixelBuffer, enhancement: CVPixelBuffer, pts: CMTime,
-        hdr10Data: Data?, dmNAL: [UInt8]?, baseLayerNAL: [UInt8]?, arrived: String
+        hdr10Data: Data?, dmNAL: [UInt8]?, baseLayerNAL: [UInt8]?,
+        toneMap: DualLayerFrameToneMapMetadata?, arrived: String
     ) -> PairingOutcome {
         guard let params = takeParams(key: key) else {
             // Missing RPU metadata: do NOT synthesize identity NLQ. Emit base layer directly.
@@ -1866,7 +1909,7 @@ final class DualLayerVideoDecoder: VideoDecodingPipeline, @unchecked Sendable {
         return .compose(ComposeRequest(
             ticket: ticket, epoch: epoch, base: base, enhancement: enhancement,
             params: params, frameIndex: frameIndex, pts: pts, hdr10Data: hdr10Data,
-            dmNAL: dmNAL, baseLayerNAL: baseLayerNAL, arrived: arrived,
+            dmNAL: dmNAL, baseLayerNAL: baseLayerNAL, toneMap: toneMap, arrived: arrived,
             composesIntoBase: composesIntoBaseBuffers))
     }
 
@@ -1891,7 +1934,9 @@ final class DualLayerVideoDecoder: VideoDecodingPipeline, @unchecked Sendable {
     /// - A missing or corrupt RPU may borrow the previous mapping for up to `maxBorrowedParamsRun` frames in
     ///   a row; reshaping and NLQ parameters are constant across a scene. Past that the frame carries none
     ///   and goes out as its base layer.
-    private func recordSideData(key: Int64, params: DoviMetalParams?, dmNAL: [UInt8]?, baseLayerNAL: [UInt8]? = nil, usesPrevious: Bool, disableResidual: Bool = false) {
+    /// - The tone-map values (`toneMap`) ride the same rule on their own run (`lastGoodToneMap`): a frame
+    ///   without display metadata of its own keeps the previous frame's, for as long as the parameters.
+    private func recordSideData(key: Int64, params: DoviMetalParams?, dmNAL: [UInt8]?, baseLayerNAL: [UInt8]? = nil, usesPrevious: Bool, disableResidual: Bool = false, toneMap: DualLayerFrameToneMapMetadata? = nil) {
         var resolvedParams = params
         var resolvedNAL = dmNAL
         var resolvedBaseLayerNAL = baseLayerNAL
@@ -1919,13 +1964,40 @@ final class DualLayerVideoDecoder: VideoDecodingPipeline, @unchecked Sendable {
                 EngineLog.emit("[DualLayerVideoDecoder] RPU missing for key=\(key); reusing the previous frame's parameters (\(borrowedParamsRun)/\(Self.maxBorrowedParamsRun))", category: .swPlayback, level: .verbose)
             }
         }
+        // The tone-map values ride the same rule on their own run: a `use_prev_vdr_rpu_flag` frame keeps
+        // the previous frame's display metadata with its mapping, and a missing one borrows it for as
+        // long as the parameters may be borrowed. A frame with real parameters but no display metadata
+        // of its own (no surveyed stream does this) borrows without spending their budget.
+        var resolvedToneMap = toneMap
+        if let toneMap {
+            lastGoodToneMap = toneMap
+            borrowedToneMapRun = 0
+        } else if let last = lastGoodToneMap {
+            if usesPrevious {
+                resolvedToneMap = last
+            } else if borrowedToneMapRun < Self.maxBorrowedParamsRun {
+                borrowedToneMapRun += 1
+                resolvedToneMap = last
+                if resolvedParams != nil {
+                    EngineLog.emit("[DualLayerVideoDecoder] RPU display metadata missing for key=\(key); reusing the previous frame's tone map", category: .swPlayback, level: .verbose)
+                }
+            }
+        }
         guard resolvedParams != nil || resolvedNAL != nil else { return }
-        sideDataRing.insert(key: key, params: resolvedParams, dmNAL: resolvedNAL, baseLayerNAL: resolvedBaseLayerNAL)
+        sideDataRing.insert(key: key, params: resolvedParams, dmNAL: resolvedNAL, baseLayerNAL: resolvedBaseLayerNAL,
+                            toneMap: resolvedToneMap)
     }
 
     /// The parameters `recordSideData` resolved for `key`, nil when the frame has none. The caller holds `lock`.
     private func takeParams(key: Int64) -> DoviMetalParams? {
         sideDataRing.removeParams(key: key)
+    }
+
+    /// The tone-map values `recordSideData` resolved for `key`, nil when the frame has none. Taken with
+    /// the display metadata at base-layer arrival, so the values travel with the frame's ticket. The
+    /// caller holds `lock`.
+    private func takeToneMap(key: Int64) -> DualLayerFrameToneMapMetadata? {
+        sideDataRing.removeToneMap(key: key)
     }
 
     /// Records a settled base-layer key and drops queued enhancement frames that
@@ -2298,6 +2370,8 @@ final class DualLayerVideoDecoder: VideoDecodingPipeline, @unchecked Sendable {
         lastGoodDMNAL = nil
         lastGoodBaseLayerNAL = nil
         borrowedParamsRun = 0
+        lastGoodToneMap = nil
+        borrowedToneMapRun = 0
         sideDataRing.removeAll()
         elAbsentKeys.removeAll()
         let epoch = _feedEpoch
@@ -2527,6 +2601,8 @@ final class DualLayerVideoDecoder: VideoDecodingPipeline, @unchecked Sendable {
         lastGoodDMNAL = nil
         lastGoodBaseLayerNAL = nil
         borrowedParamsRun = 0
+        lastGoodToneMap = nil
+        borrowedToneMapRun = 0
         sideDataRing.removeAll()
         composeResultLock.lock(); summaryComposedFrames = 0; summaryComposeFailures = 0; summaryInPlaceDropped = 0; summaryBypassComposeStalled = 0; summaryBypassQueueWaitMaxMs = 0; composeResultLock.unlock()
         summaryBypassNoELInAU = 0
@@ -2691,7 +2767,7 @@ final class DualLayerVideoDecoder: VideoDecodingPipeline, @unchecked Sendable {
         lock.unlock()
         orderedDelivery.fulfil(
             ticket: ticket, epoch: epoch,
-            DeliveredFrame(buffer: SendableBuffer(value: buffer), pts: pts, hdr10Data: nil, dmNAL: nil))
+            DeliveredFrame(buffer: SendableBuffer(value: buffer), pts: pts, hdr10Data: nil, dmNAL: nil, toneMap: nil))
     }
     #endif
 
@@ -2913,11 +2989,11 @@ final class DualLayerVideoDecoder: VideoDecodingPipeline, @unchecked Sendable {
 
     /// One call is one packet, in decode order: a nil `params` is a packet with a missing RPU (or, with
     /// `usesPrevious`, one that says to keep the previous mapping), resolved exactly as in production.
-    func seedRPUForTesting(pts: CMTime, params: DoviMetalParams?, displayMetadataNAL: [UInt8]?, baseLayerNAL: [UInt8]? = nil, usesPrevious: Bool = false, disableResidual: Bool = false) {
+    func seedRPUForTesting(pts: CMTime, params: DoviMetalParams?, displayMetadataNAL: [UInt8]?, baseLayerNAL: [UInt8]? = nil, usesPrevious: Bool = false, disableResidual: Bool = false, toneMap: DualLayerFrameToneMapMetadata? = nil) {
         lock.lock()
         defer { lock.unlock() }
         let key = Self.canonicalKey(pts: pts)
-        recordSideData(key: key, params: params, dmNAL: displayMetadataNAL, baseLayerNAL: baseLayerNAL, usesPrevious: usesPrevious, disableResidual: disableResidual)
+        recordSideData(key: key, params: params, dmNAL: displayMetadataNAL, baseLayerNAL: baseLayerNAL, usesPrevious: usesPrevious, disableResidual: disableResidual, toneMap: toneMap)
     }
 }
 #endif

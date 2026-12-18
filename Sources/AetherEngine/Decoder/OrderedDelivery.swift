@@ -36,6 +36,10 @@ struct DeliveredFrame: Sendable {
     /// The Profile 8.1 `unspec62` NAL (with its 2-byte header) for this frame,
     /// or nil if none was cached for its PTS. See `DoviDisplayMetadata.attach`.
     let dmNAL: [UInt8]?
+    /// The frame's tone-map metadata for the FEL-to-HDR10 path, with `composed` set. Present
+    /// only when composition actually succeeded; every bypass and fallback path delivers nil,
+    /// so an unmarked frame can never be mistaken for a composed one downstream.
+    let toneMap: DualLayerFrameToneMapMetadata?
 }
 
 /// Ordered, single-owner delivery of decoded and composed frames to the host
@@ -121,6 +125,12 @@ final class OrderedDelivery: @unchecked Sendable {
     private var pendingCount: Int = 0
     private var peakPendingCount: Int = 0
 
+    /// The FEL-to-HDR10 output mode, set by the decoder before its first frame. Guarded by its own
+    /// lock (a leaf, never held across `onFrame`), so the decoder can set it without touching the
+    /// delivery queue.
+    private let modeLock = NSLock()
+    private var hdr10Output = false
+
     private struct PendingEntry {
         /// Nil for a ticket that is given up on: it takes its place in line and emits nothing.
         let frame: DeliveredFrame?
@@ -155,6 +165,16 @@ final class OrderedDelivery: @unchecked Sendable {
         queue.async { [self] in
             onFrame = handler
         }
+    }
+
+    /// Selects the FEL-to-HDR10 output for every frame from here on: `emit` removes the Dolby
+    /// Vision RPU and compatibility attachments instead of attaching them, so the already-mapped
+    /// HDR10 PQ frames pass the display layer straight through. The decoder sets it from its own
+    /// HDR10 mode before its first frame; callable from any thread.
+    func setHDR10Output(_ enabled: Bool) {
+        modeLock.lock()
+        hdr10Output = enabled
+        modeLock.unlock()
     }
 
     /// Hands one frame's place in line to the queue. Callable from any thread
@@ -299,11 +319,34 @@ final class OrderedDelivery: @unchecked Sendable {
     /// type's. `onFrame` may take the decoder's lock for a moment; that cannot deadlock because
     /// no caller of `fulfil`/`resetAsync` holds a lock while waiting on `queue` (only `barrier()`
     /// and `reset()` wait, and they are called with no decoder lock held).
+    ///
+    /// The FEL-to-HDR10 marker goes on here too: a composed frame carries its tone-map values as
+    /// a non-propagating attachment for the host's tone-mapping stage, and every other frame has
+    /// the key removed, since delivery buffers are recycled from pools. Non-propagating, so the
+    /// Dolby Vision presentation path never sees it.
+    ///
+    /// In the FEL-to-HDR10 output mode the Dolby Vision attachments are removed from every frame
+    /// instead, composed or bypassed alike: a leftover RPU would make tvOS tone-map or convert
+    /// the already-mapped HDR10 PQ frames a second time. Only the two Dolby Vision keys are
+    /// touched; the colour tags and the HDR10 static metadata stay as the frame carries them.
     private func emit(_ frame: DeliveredFrame) {
         #if DEBUG
         dispatchPrecondition(condition: .onQueue(queue))
         #endif
-        DoviDisplayMetadata.attach(rpuNAL: frame.dmNAL, to: frame.buffer.value)
+        modeLock.lock()
+        let hdr10 = hdr10Output
+        modeLock.unlock()
+        if hdr10 {
+            CVBufferRemoveAttachment(frame.buffer.value, DoviDisplayMetadata.rpuDataKey as CFString)
+            CVBufferRemoveAttachment(frame.buffer.value, DoviDisplayMetadata.compatibilityIDKey as CFString)
+        } else {
+            DoviDisplayMetadata.attach(rpuNAL: frame.dmNAL, to: frame.buffer.value)
+        }
+        if let toneMap = frame.toneMap, toneMap.composed {
+            DualLayerToneMapAttachment.attach(toneMap, to: frame.buffer.value)
+        } else {
+            DualLayerToneMapAttachment.clear(from: frame.buffer.value)
+        }
         if DoviDmPassthroughProbe.shared.isOn {
             DoviDmPassthroughProbe.shared.observe(buffer: frame.buffer.value, key: DualLayerVideoDecoder.canonicalKey(pts: frame.pts), pts: frame.pts)
         }

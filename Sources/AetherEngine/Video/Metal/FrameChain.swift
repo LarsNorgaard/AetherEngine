@@ -42,7 +42,7 @@ final class FrameChain {
     /// One kernel from the input planes to the output planes, no RGB texture.
     let isRoundTripOnly: Bool
     /// The tone map the round-trip kernel runs on each sample, when a stage fuses one into it.
-    private let roundTripToneMap: FrameChainToneMapParams?
+    private var roundTripToneMap: FrameChainToneMapParams?
     private var outputPools: [OSType: CVPixelBufferPool] = [:]
 
     /// The formats the chain reads and writes: 8 and 10-bit bi-planar 4:2:0, video and full range.
@@ -100,6 +100,20 @@ final class FrameChain {
     /// The colour volume the chain's output fits in: the last stage that declares one sets it.
     var outputColorVolume: FrameChainColorVolume {
         FrameChainColorVolume.ofChain(stages.map(\.outputColorVolume))
+    }
+
+    /// Retargets the chain's fused tone map to a new curve and source without rebuilding: same
+    /// kernels, same textures, same pools, so the FEL-to-HDR10 path can pay it per frame. Throws
+    /// unless the chain runs as one round-trip kernel around a single tone-map stage (the only
+    /// shape the tone mapper builds at its own size).
+    func updateToneMap(curve: BT2390ToneCurve, source: HDR10StaticMetadata) throws {
+        guard isRoundTripOnly,
+              stages.count == 1,
+              let stage = stages.first as? ToneMapStage else {
+            throw Failure("chain is not a single fused tone map")
+        }
+        stage.update(curve: curve, source: source)
+        roundTripToneMap = stage.fusedToneMap
     }
 
     /// Gives `output` the attachments of `input`, minus its geometry keys, with the HDR10 metadata of
@@ -265,8 +279,8 @@ final class PassThroughStage: FrameChainStage {
 /// `toneMapsInRoundTrip`).
 @available(tvOS 26, iOS 26, macOS 26, visionOS 26, *)
 final class ToneMapStage: FrameChainStage {
-    let curve: BT2390ToneCurve
-    let outputColorVolume: FrameChainColorVolume
+    private(set) var curve: BT2390ToneCurve
+    private(set) var outputColorVolume: FrameChainColorVolume
     private var params: FrameChainToneMapParams
     private var pipeline: MTLComputePipelineState?
     private var output: MTLTexture?
@@ -274,6 +288,14 @@ final class ToneMapStage: FrameChainStage {
 
     /// `source` is the title's HDR10 metadata; the declared volume is that metadata after the curve.
     init(curve: BT2390ToneCurve, source: HDR10StaticMetadata) {
+        self.curve = curve
+        params = FrameChainToneMapParams(curve)
+        outputColorVolume = .hdr10(curve.outputMetadata(from: source))
+    }
+
+    /// Retargets the stage to a new curve without reallocating anything: the FEL-to-HDR10 path
+    /// runs a per-frame L1 peak through one chain rather than rebuilding it per frame.
+    func update(curve: BT2390ToneCurve, source: HDR10StaticMetadata) {
         self.curve = curve
         params = FrameChainToneMapParams(curve)
         outputColorVolume = .hdr10(curve.outputMetadata(from: source))

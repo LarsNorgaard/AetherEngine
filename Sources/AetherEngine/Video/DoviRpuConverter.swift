@@ -36,6 +36,9 @@ public enum DoviRpuConverter {
         /// does the reshaping the composer did not. Set whenever `convertedRpu` is and the RPU was
         /// parsed for the dual-layer route; nil otherwise.
         let baseLayerRpu: [UInt8]?
+        /// The frame's tone-mapping source values (per-frame L1 plus the `source_max_pq` fallback)
+        /// for the FEL-to-HDR10 path. Set with `rpuParams`; nil when the RPU carries neither.
+        let toneMapSource: DualLayerFrameToneMapMetadata?
         #endif
         let isFEL: Bool
         let isMEL: Bool
@@ -47,8 +50,9 @@ public enum DoviRpuConverter {
         let disableResidual: Bool
 
         #if DualLayerDolbyVision
-        init(elPacket: UnsafeMutablePointer<AVPacket>?, rpuData: [UInt8]?, convertedRpu: [UInt8]? = nil, baseLayerRpu: [UInt8]? = nil, rpuParams: DoviMetalParams? = nil, isFEL: Bool, isMEL: Bool = false, success: Bool, usesPreviousMapping: Bool = false, disableResidual: Bool = false) {
+        init(elPacket: UnsafeMutablePointer<AVPacket>?, rpuData: [UInt8]?, convertedRpu: [UInt8]? = nil, baseLayerRpu: [UInt8]? = nil, rpuParams: DoviMetalParams? = nil, toneMapSource: DualLayerFrameToneMapMetadata? = nil, isFEL: Bool, isMEL: Bool = false, success: Bool, usesPreviousMapping: Bool = false, disableResidual: Bool = false) {
             self.rpuParams = rpuParams
+            self.toneMapSource = toneMapSource
             self.elPacket = elPacket
             self.rpuData = rpuData
             self.convertedRpu = convertedRpu
@@ -193,6 +197,24 @@ public enum DoviRpuConverter {
         guard dovi_convert_rpu_with_mode(rpu, 2) == 0 else { return nil }
         return dovi_write_unspec62_nalu(rpu)
     }
+
+    /// The frame's tone-mapping source values out of its parsed RPU: the per-frame L1 statistics
+    /// plus the `source_max_pq` fallback (`DualLayerFrameToneMapMetadata`). Read before the mode-2
+    /// conversion rewrites the RPU in hand. nil when the RPU carries no display metadata at all;
+    /// a `use_prev_vdr_rpu_flag` frame borrows the previous frame's instead.
+    static func extractToneMapSource(rpu: OpaquePointer) -> DualLayerFrameToneMapMetadata? {
+        guard let dm = dovi_rpu_get_vdr_dm_data(rpu) else { return nil }
+        defer { dovi_rpu_free_vdr_dm_data(dm) }
+        var l1Max: UInt16?, l1Avg: UInt16?
+        if let l1 = dm.pointee.dm_data.level1 {
+            l1Max = l1.pointee.max_pq
+            l1Avg = l1.pointee.avg_pq
+        }
+        let sourceMax = dm.pointee.source_max_pq
+        guard l1Max != nil || sourceMax > 0 else { return nil }
+        return DualLayerFrameToneMapMetadata(l1MaxPQ: l1Max, l1AvgPQ: l1Avg, sourceMaxPQ: sourceMax,
+                                             composed: false)
+    }
     #endif
 
     /// Splits a Profile 7 packet into its layers in one walk.
@@ -232,6 +254,7 @@ public enum DoviRpuConverter {
         #if DualLayerDolbyVision
         var rpuParams: DoviMetalParams?
         var baseLayerRpuBytes: [UInt8]?
+        var toneMapSource: DualLayerFrameToneMapMetadata?
         #endif
         var converted = false
         var isFEL = false
@@ -260,6 +283,7 @@ public enum DoviRpuConverter {
                 defer { dovi_rpu_free(rpu) }
                 #if DualLayerDolbyVision
                 let thisParams: DoviMetalParams? = extractParams ? DoviFelComposer.parseRpuParameters(rpu: rpu) : nil
+                let thisToneMap: DualLayerFrameToneMapMetadata? = extractParams ? Self.extractToneMapSource(rpu: rpu) : nil
                 #endif
                 var thisPrevious = false, thisDisableResidual = false, thisFEL = false, thisMEL = false
                 // Only the dual-layer outputs read the header; the P8.1 rewrite drops what it yields.
@@ -315,6 +339,7 @@ public enum DoviRpuConverter {
                 #if DualLayerDolbyVision
                 rpuParams = thisParams
                 baseLayerRpuBytes = thisBaseLayer
+                toneMapSource = thisToneMap
                 #endif
                 usesPrevious = thisPrevious
                 disableResidual = thisDisableResidual
@@ -386,6 +411,7 @@ public enum DoviRpuConverter {
             convertedRpu: convertedRpuBytes,
             baseLayerRpu: baseLayerRpuBytes,
             rpuParams: rpuParams,
+            toneMapSource: toneMapSource,
             isFEL: isFEL && !isMEL,
             isMEL: isMEL,
             success: !degraded && !allocationFailed,

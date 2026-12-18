@@ -30,7 +30,7 @@ struct OrderedDeliveryTests {
     /// carrying the ticket itself (it deliberately does not — `emit` has no
     /// use for it).
     private static func frame(_ buffer: CVPixelBuffer, tag: Int64) -> DeliveredFrame {
-        DeliveredFrame(buffer: SendableBuffer(value: buffer), pts: CMTime(value: tag, timescale: 1), hdr10Data: nil, dmNAL: nil)
+        DeliveredFrame(buffer: SendableBuffer(value: buffer), pts: CMTime(value: tag, timescale: 1), hdr10Data: nil, dmNAL: nil, toneMap: nil)
     }
 
     private final class Recorder: @unchecked Sendable {

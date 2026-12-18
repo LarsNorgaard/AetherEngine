@@ -4,7 +4,7 @@ import Foundation
 
 /// Fixed-capacity ring buffer for Dolby Vision per-frame side data (dolby-vision-fel.md §5.3).
 ///
-/// Stores `{ params, dmNAL, baseLayerNAL }` keyed by canonical PTS.
+/// Stores `{ params, dmNAL, baseLayerNAL, toneMap }` keyed by canonical PTS.
 /// Fixed capacity of 32 entries (reorder depth plus maximum layer skew with margin).
 /// Insert overwrites the oldest entry when full.
 /// Lookup scans up to 32 entries for the nearest key within ±300 ticks.
@@ -42,12 +42,16 @@ struct FrameSideDataRing: Sendable {
         /// The same RPU with its mapping kept, for the frame if it goes out as its raw base layer
         /// (`DoviRpuConverter.DualLayerPacketResult.baseLayerRpu`); `dmNAL` is the composed frame's form.
         var baseLayerNAL: [UInt8]?
+        /// The frame's tone-mapping source values for the FEL-to-HDR10 path, not yet composed.
+        var toneMap: DualLayerFrameToneMapMetadata?
 
-        init(key: Int64, params: DoviMetalParams? = nil, dmNAL: [UInt8]? = nil, baseLayerNAL: [UInt8]? = nil) {
+        init(key: Int64, params: DoviMetalParams? = nil, dmNAL: [UInt8]? = nil, baseLayerNAL: [UInt8]? = nil,
+             toneMap: DualLayerFrameToneMapMetadata? = nil) {
             self.key = key
             self.params = params
             self.dmNAL = dmNAL
             self.baseLayerNAL = baseLayerNAL
+            self.toneMap = toneMap
         }
     }
 
@@ -80,10 +84,20 @@ struct FrameSideDataRing: Sendable {
         return result
     }
 
+    var toneMapCount: Int {
+        var result = 0
+        for i in 0..<entryCount {
+            let idx = (writeIndex - entryCount + i + Self.capacity) % Self.capacity
+            if buffer[idx]?.toneMap != nil { result += 1 }
+        }
+        return result
+    }
+
     /// Inserts or updates an entry for `key`.
     /// If an entry already exists for this exact key, updates its fields.
     /// Otherwise overwrites the oldest slot in the ring.
-    mutating func insert(key: Int64, params: DoviMetalParams? = nil, dmNAL: [UInt8]? = nil, baseLayerNAL: [UInt8]? = nil) {
+    mutating func insert(key: Int64, params: DoviMetalParams? = nil, dmNAL: [UInt8]? = nil, baseLayerNAL: [UInt8]? = nil,
+                         toneMap: DualLayerFrameToneMapMetadata? = nil) {
         // If an entry exists for the exact key, update in-place without consuming a new slot:
         for i in 0..<entryCount {
             let idx = (writeIndex - entryCount + i + Self.capacity) % Self.capacity
@@ -91,12 +105,14 @@ struct FrameSideDataRing: Sendable {
                 if let params { buffer[idx]?.params = params }
                 if let dmNAL { buffer[idx]?.dmNAL = dmNAL }
                 if let baseLayerNAL { buffer[idx]?.baseLayerNAL = baseLayerNAL }
+                if let toneMap { buffer[idx]?.toneMap = toneMap }
                 return
             }
         }
 
         // Otherwise write at writeIndex (overwriting the oldest if at capacity):
-        buffer[writeIndex] = Entry(key: key, params: params, dmNAL: dmNAL, baseLayerNAL: baseLayerNAL)
+        buffer[writeIndex] = Entry(key: key, params: params, dmNAL: dmNAL, baseLayerNAL: baseLayerNAL,
+                                   toneMap: toneMap)
         writeIndex = (writeIndex + 1) % Self.capacity
         if entryCount < Self.capacity {
             entryCount += 1
@@ -174,6 +190,29 @@ struct FrameSideDataRing: Sendable {
         guard let idx = bestIndex, let p = buffer[idx]?.params else { return nil }
         buffer[idx]?.params = nil
         return p
+    }
+
+    /// Removes and returns `toneMap` for `key` (or nearest within ±300 ticks). The tone-map
+    /// values travel with the compose parameters they were extracted with, so they are taken
+    /// together and a frame never pairs one RPU's curve with another's L1.
+    mutating func removeToneMap(key: Int64) -> DualLayerFrameToneMapMetadata? {
+        var bestIndex: Int?
+        var minDiff = UInt64.max
+
+        for i in 0..<entryCount {
+            let idx = (writeIndex - entryCount + i + Self.capacity) % Self.capacity
+            guard let entry = buffer[idx], entry.toneMap != nil else { continue }
+            guard let diff = Self.distance(entry.key, key) else { continue }
+            if diff <= UInt64(Self.jitterToleranceTicks) && diff < minDiff {
+                minDiff = diff
+                bestIndex = idx
+                if diff == 0 { break }
+            }
+        }
+
+        guard let idx = bestIndex, let t = buffer[idx]?.toneMap else { return nil }
+        buffer[idx]?.toneMap = nil
+        return t
     }
 
     /// Removes all entries from the ring.

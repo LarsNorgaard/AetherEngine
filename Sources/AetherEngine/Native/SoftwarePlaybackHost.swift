@@ -253,6 +253,11 @@ final class SoftwarePlaybackHost {
     /// #957: set by the load before `load(demuxer:...)`; non-nil runs the picture processing on every decoded frame.
     var videoProcessingPlan: VideoProcessingPlan?
 
+    /// Set by the load before `load(demuxer:...)` when the FEL-to-HDR10 route was taken; non-nil puts
+    /// the dual-layer decoder in HDR10 output (RPU stripped) and runs the tone-mapping stage on every
+    /// composed frame. Nil keeps the Dolby Vision output.
+    var dualLayerHDR10Plan: DualLayerHDR10Plan?
+
     /// The stage built for the current processing plan (a `FrameToneMapper`), nil when none was. Typed
     /// loosely for the same reason as `frameUpscaler`.
     private(set) var frameToneMapper: AnyObject?
@@ -1460,6 +1465,17 @@ final class SoftwarePlaybackHost {
         #endif
     }
 
+    /// Whether the dual-layer decoder attaches a Dolby Vision RPU to its frames: it does, unless the
+    /// FEL-to-HDR10 output mode strips them for an HDR10 display, in which case the route presents
+    /// HDR10. Always false without the trait.
+    nonisolated static func dualLayerAttachesDolbyVisionRPU(_ decoder: any VideoDecodingPipeline) -> Bool {
+        guard Self.isDualLayer(decoder) else { return false }
+        #if DualLayerDolbyVision
+        if let dual = decoder as? DualLayerVideoDecoder, dual.hdr10OutputTargetPeakNits != nil { return false }
+        #endif
+        return true
+    }
+
     var decodesDualLayer: Bool { Self.isDualLayer(videoDecoder) }
 
     /// Selects and instantiates the appropriate VideoDecodingPipeline based on stream and host options.
@@ -1501,6 +1517,7 @@ final class SoftwarePlaybackHost {
     /// Never for the dual-layer decoder (FEL sources are HDR and refused upstream).
     /// #957: the picture processing stage the same way for its own plan (HDR10 only, so never both).
     /// AE#957: without a plan, `AETHER_HDR10_PROBE` wraps it in the HDR10 pass-through probe instead.
+    /// (The FEL-to-HDR10 stage branch lands with the `FrameToneMapper` FEL mode, next.)
     func upscaledFrameHandler(
         _ handler: @escaping DecodedFrameHandler,
         decoder: any VideoDecodingPipeline,
@@ -1735,6 +1752,12 @@ final class SoftwarePlaybackHost {
             )
         }
 
+        #if DualLayerDolbyVision
+        // The FEL-to-HDR10 output follows the route decision's plan, and only it: a dual-layer
+        // decoder without a plan keeps the Dolby Vision output.
+        (videoDecoder as? DualLayerVideoDecoder)?.hdr10OutputTargetPeakNits = dualLayerHDR10Plan?.targetPeakNits
+        #endif
+
         // The parser is lazy and producer-owned; this copies only stream configuration. The
         // observer must be installed before open so libavcodec propagates opaque identities.
         let cacheTiming: SoftwarePacketCacheTiming?
@@ -1774,10 +1797,11 @@ final class SoftwarePlaybackHost {
             let trc = codecpar.pointee.color_trc
             let sourceIsHDR = trc == AVCOL_TRC_SMPTE2084 || trc == AVCOL_TRC_ARIB_STD_B67
             // An RPU on the frame is what makes the system present Dolby Vision rather than the PQ base:
-            // the dual-layer route attaches the composed frame's, and either AV1 decoder a 10.1's.
+            // the dual-layer route attaches the composed frame's (unless its HDR10 output strips them),
+            // and either AV1 decoder a 10.1's.
             presentedVideoFormat = AetherEngine.softwareRouteVideoFormat(
                 transfer: trc,
-                attachesDolbyVisionRPU: decodesDualLayer
+                attachesDolbyVisionRPU: Self.dualLayerAttachesDolbyVisionRPU(videoDecoder)
                     || Self.decoderAttachesAV1DolbyVisionRPU(videoDecoder, stream: vStream))
             if sourceIsHDR {
                 renderer.setHDROutput(true)

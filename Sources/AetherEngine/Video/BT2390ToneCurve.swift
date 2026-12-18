@@ -91,6 +91,10 @@ public enum ToneMapSourcePeak: String, Equatable, Sendable {
     case mastering
     /// MaxCLL, the brightest pixel in the title, when it is below the mastering peak.
     case maxCLL
+    /// The frame's RPU L1 `max_pq`: the brightest pixel in this frame (FEL-to-HDR10 only).
+    case l1Max
+    /// The RPU's `source_max_pq`, when the frame carries no L1 block (FEL-to-HDR10 only).
+    case sourceMaxPQ
 
     /// MaxCLL when it is known (above 0) and below the mastering peak, else the mastering peak. Nil when
     /// the source gives neither.

@@ -217,7 +217,8 @@ Notes:
 | `A53ReorderBuffer.swift` | Decode-to-presentation reorder for SEI caption groups (#131). |
 | `A53SEIParser.swift` | A53/GA94 cc_data extraction from H.264/HEVC SEI NALs (#131). |
 | `DualLayerPictureAlignment.swift` | Software FEL path (`DualLayerDolbyVision` trait): pairs each EL picture with the base picture of the same display slot (POC), falling back to access-unit pairing (#702). |
-| `FrameSideDataRing.swift` | Software FEL path (`DualLayerDolbyVision` trait): fixed ring of per-frame RPU parameters and display metadata, keyed by timestamp (#702). |
+| `FrameSideDataRing.swift` | Software FEL path (`DualLayerDolbyVision` trait): fixed ring of per-frame RPU parameters, display metadata and tone-map values, keyed by timestamp (#702). |
+| `DualLayerFrameToneMapMetadata.swift` | Software FEL path (`DualLayerDolbyVision` trait): per-frame L1 plus source_max_pq tone-map metadata, its source-peak selection, and the non-propagating buffer marker that binds it to its composed frame. |
 | `OrderedDelivery.swift` | Software FEL path (`DualLayerDolbyVision` trait): hands composed frames from the Metal completion queue to the renderer in decode order, with an epoch for seeks and a stall guard (#702). |
 | `CCDataParser.swift` | Parses the bare cc_data triplet stream from a demuxable CEA-608 caption track (#77). |
 | `CEA608Decoder.swift` | In-house CEA-608 line-21 decoder (field 1 / CC1), checked against FFmpeg `ccaption_dec.c` (#77). |
@@ -694,6 +695,7 @@ Notes:
 | `LanczosTaps.swift` | The Lanczos-3 taps of one resample axis (first source index and six normalised weights per output sample), which `LanczosPlaneScaler` uploads, optionally over a fractional window of the source (Sodalite#118). Pure, so its tests run in the simulator too. |
 | `UpscaleWindowTag.swift` | Sodalite#118: the zoom request the stage windows itself to (`UpscaleWindowRequest`) and the tag a windowed frame carries to the renderer and the view (`UpscaleWindowTag`: the window and the whole picture's size). |
 | `VideoProcessingRouteDecision.swift` | #957: whether a load takes the picture processing route, the plan (curve and declared metadata), and the process-wide failure memory. |
+| `DualLayerHDR10RouteDecision.swift` | Whether a Profile 7 FEL load takes the FEL-to-HDR10 path (compose, tone map to the target, present HDR10), and the plan. |
 
 ### `Video/FelCurves/`
 
