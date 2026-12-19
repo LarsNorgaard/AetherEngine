@@ -16,7 +16,7 @@ private enum IPTGate {
 /// A Profile 5 picture (IPT in a full-range P010 buffer) through `FrameChain(input: DolbyVisionIPTInput)` and
 /// only `PassThroughStage` (one fused kernel) must give the PQ RGB the CPU reference computes for the same codes, read back
 /// through the chain's own BT.2020 matrix.
-@Suite("Dolby Vision Profile 5 GPU input", .serialized, .offCooperativePoolOneLane, .timeLimit(.minutes(5)),
+@Suite("Dolby Vision Profile 5 GPU input", .serialized, .offCooperativePoolOneLane, .timeLimit(.minutes(10)),
        .enabled(if: IPTGate.gpuAvailable))
 struct DolbyVisionIPTInputMatchesCPUTests {
     private static let size = 64

@@ -6,6 +6,7 @@ import Testing
 
 @Suite("Dolby Vision Profile 5 reshaping table")
 struct DolbyVisionIPTReshapeTableMatchesCurveTests {
+    @available(macOS 26, iOS 26, tvOS 26, visionOS 26, *)
     private static func table(_ curve: DoviPolynomialParams, blMax: UInt32) -> [Float]? {
         var out = [Float](repeating: -1, count: DolbyVisionIPTInput.lutCodes)
         let ok = out.withUnsafeMutableBufferPointer {
@@ -14,6 +15,7 @@ struct DolbyVisionIPTReshapeTableMatchesCurveTests {
         return ok ? out : nil
     }
 
+    @available(macOS 26, iOS 26, tvOS 26, visionOS 26, *)
     @Test("the table equals the CPU reference's curve for every code of the fixture's polynomial components")
     func tableMatchesReference() throws {
         let params = try #require(DolbyVisionIPTFixture.params())
@@ -34,6 +36,7 @@ struct DolbyVisionIPTReshapeTableMatchesCurveTests {
         #expect(checked >= 1)
     }
 
+    @available(macOS 26, iOS 26, tvOS 26, visionOS 26, *)
     @Test("an MMR curve, an inverted pivot range and a code range past the table are not tabulated")
     func unusableCurvesAreRefused() {
         var mmr = DoviPolynomialParams()
@@ -51,6 +54,7 @@ struct DolbyVisionIPTReshapeTableMatchesCurveTests {
         #expect(Self.table(DoviPolynomialParams(), blMax: 4095) == nil)
     }
 
+    @available(macOS 26, iOS 26, tvOS 26, visionOS 26, *)
     @Test("a curve with no usable pivots is the identity, code over bl_max + 1")
     func identityCurve() throws {
         let table = try #require(Self.table(DoviPolynomialParams(), blMax: 1023))
