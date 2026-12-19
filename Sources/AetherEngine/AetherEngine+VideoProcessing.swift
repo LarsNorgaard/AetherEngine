@@ -232,6 +232,33 @@ extension AetherEngine {
         settleOwedUpscaleNativeReturn()
     }
 
+    /// The one load line that says which way a Dolby Vision Profile 5 source went, so a log answers it
+    /// without reading the route decision: `[DV P5] own conversion taken` or `[DV P5] native dvh1 path`
+    /// with the reason. Nil for any other source.
+    nonisolated static func dolbyVisionProfile5VerdictLine(
+        isHEVCProfile5: Bool, conversionAsked: Bool, conversionBuilt: Bool,
+        decision: VideoProcessingRouteDecision
+    ) -> String? {
+        guard isHEVCProfile5 else { return nil }
+        if case let .taken(plan) = decision, plan.ipt {
+            return String(format: "[DV P5] own conversion taken: IPT reconstruction on the GPU, %@ to %g nit",
+                          plan.curve == nil ? "no tone map" : (plan.followsLevel1 ? "per-scene L1 tone map"
+                                                                                  : "title tone map"),
+                          plan.targetPeakNits)
+        }
+        let why: String
+        if !conversionAsked {
+            why = "the host leaves Profile 5 to Apple's decoder"
+        } else if !conversionBuilt {
+            why = "built without the DualLayerDolbyVision trait"
+        } else if case let .notTaken(reason) = decision {
+            why = reason.text
+        } else {
+            why = "the route took no Profile 5 plan"
+        }
+        return "[DV P5] native dvh1 path (Apple's decoder): \(why)"
+    }
+
     /// Frames without RPU parameters, since the last seek or flush, at which a Profile 5 conversion hands over.
     nonisolated static let profile5ParamlessFrameLimit = 48
 

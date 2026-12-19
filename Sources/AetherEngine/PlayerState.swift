@@ -2775,11 +2775,17 @@ public struct VideoProcessingOptions: Sendable, Equatable {
     /// Profile 5 title always plays native.
     public var convertsDolbyVisionProfile5: Bool = true
 
+    /// Whether an HDR10 title brighter than `targetPeakNits` is tone mapped. false leaves HDR10 to the display,
+    /// as with `videoProcessing` nil, so a host can ask for the Dolby Vision Profile 5 conversion alone.
+    /// Dolby Vision sources are unaffected.
+    public var tonemapsHDR10: Bool = true
+
     public init(targetPeakNits: Double, followsDolbyVisionLevel1: Bool = true,
-                convertsDolbyVisionProfile5: Bool = true) {
+                convertsDolbyVisionProfile5: Bool = true, tonemapsHDR10: Bool = true) {
         self.targetPeakNits = targetPeakNits
         self.followsDolbyVisionLevel1 = followsDolbyVisionLevel1
         self.convertsDolbyVisionProfile5 = convertsDolbyVisionProfile5
+        self.tonemapsHDR10 = tonemapsHDR10
     }
 }
 

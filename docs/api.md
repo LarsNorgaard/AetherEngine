@@ -3869,7 +3869,7 @@ Which scaler the upscale stage runs while `upscalesLowResolutionVideo` is on (AE
 
 #### `videoProcessing`
 
-Opt in to picture processing for HDR10 titles brighter than the display (#957). A `VideoProcessingOptions` with `targetPeakNits`, the display's peak luminance, and `followsDolbyVisionLevel1` (default true, Dolby Vision Profile 5 only: see [Profile 5 on an HDR10 display](formats.md#profile-5-on-an-hdr10-display)) and `convertsDolbyVisionProfile5` (default true; false leaves a Profile 5 title to Apple's decoder on the native route and still tone maps HDR10). nil (the default) is off.
+Opt in to picture processing for HDR10 titles brighter than the display (#957). A `VideoProcessingOptions` with `targetPeakNits`, the display's peak luminance, and `followsDolbyVisionLevel1` (default true, Dolby Vision Profile 5 only: see [Profile 5 on an HDR10 display](formats.md#profile-5-on-an-hdr10-display)) and `convertsDolbyVisionProfile5` (default true; false leaves a Profile 5 title to Apple's decoder on the native route and still tone maps HDR10) and `tonemapsHDR10` (default true; false leaves HDR10 titles to the display, so a host can ask for the Profile 5 conversion alone; the log says `not taken (the host leaves HDR10 tone mapping to the display)`). nil (the default) is off.
 
 **What it costs.** A processed title plays on `SoftwarePlaybackHost`, not AVPlayer:
 
@@ -3974,7 +3974,7 @@ So correcting it through `reloadAtCurrentPosition(applying:)` does nothing. Call
 | `UpscaleScaler` | `.automatic`, `.lineArt` or `.lanczos`, the scaler `LoadOptions.upscaleScaler` selects (`.lanczos` is also what `upscalesFullHDVideo` runs). See [`upscaleScaler`](#upscalescaler). |
 | `EWALanczosSettings` | `filter` (an `EWALanczosSettings.Filter`, default `.ewaLanczos`), `antiringing` (nil for the filter's own value, or 0 to 1), `sigmoid` (default false). `LoadOptions.ewaLanczos`; see [`ewaLanczos`](#ewalanczos). |
 | `EWALanczosSettings.Filter` | `.ewaLanczos`, `.ewaLanczosSharp`, `.ewaLanczos4Sharpest`, libplacebo's three EWA Lanczos presets; `libplaceboName` gives `ewa_lanczos`, `ewa_lanczossharp`, `ewa_lanczos4sharpest`. |
-| `VideoProcessingOptions` | `targetPeakNits`, the display's peak in nit; `followsDolbyVisionLevel1`, whether a Profile 5 title maps each scene from its own Level 1 peak; `convertsDolbyVisionProfile5`, whether the engine converts a Profile 5 title at all. `LoadOptions.videoProcessing`; see [`videoProcessing`](#videoprocessing). |
+| `VideoProcessingOptions` | `targetPeakNits`, the display's peak in nit; `followsDolbyVisionLevel1`, whether a Profile 5 title maps each scene from its own Level 1 peak; `convertsDolbyVisionProfile5`, whether the engine converts a Profile 5 title at all; `tonemapsHDR10`, whether an HDR10 title is tone mapped. `LoadOptions.videoProcessing`; see [`videoProcessing`](#videoprocessing). |
 | `VideoProcessingStatus` | `stages` (`[VideoProcessingStage]`), `sourcePeakNits`, `sourcePeak` (a `ToneMapSourcePeak`), `targetPeakNits`, `convertsDolbyVisionProfile5` (a Profile 5 source reconstructed from IPT), `disabledReason` (set when the processing switched itself off mid-session). See [Picture processing status](#picture-processing-status). |
 | `VideoProcessingStage` | `.toneMap`, the BT.2390 tone map. |
 | `ToneMapSourcePeak` | `.mastering`, `.maxCLL`, `.l1Max` / `.sourceMaxPQ` (FEL-to-HDR10) or `.dolbyVisionL1` (Profile 5 scenes): which of the source's values set the peak the tone map starts from. |

@@ -32,6 +32,13 @@ the public-API contract.
   every Profile 5 title on an HDR10 display for the engine's own conversion, with no way to opt out of just that.
   `VideoProcessingOptions.convertsDolbyVisionProfile5` (default true) false plays Profile 5 native, as without
   `videoProcessing`; HDR10 titles are tone mapped as before.
+- **A host can ask for the Dolby Vision Profile 5 conversion alone.** Turning on `videoProcessing` for Profile 5
+  also tone mapped every HDR10 title brighter than the target. `VideoProcessingOptions.tonemapsHDR10` (default
+  true) false leaves HDR10 to the display, as with `videoProcessing` nil, and still converts Profile 5.
+- **A Dolby Vision Profile 5 load logs which route it took.** The log said "native dvh1 path" for every
+  Profile 5 title, even one the own conversion was about to take. Each Profile 5 load now logs one line:
+  `[DV P5] own conversion taken` (with the tone map and target) or `[DV P5] native dvh1 path (Apple's decoder)`
+  with the reason.
 - **Profile 7 FEL plays as HDR10 on an HDR10-only display (FEL-to-HDR10).** With
   `LoadOptions.videoProcessing` set, a Profile 7 FEL load the dual-layer route took composes both
   layers and tone maps each composed frame to `targetPeakNits` with its own per-frame RPU L1 peak

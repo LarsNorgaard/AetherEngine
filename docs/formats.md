@@ -829,6 +829,17 @@ Set it to false to map every frame from the title's peak.
 
 **Leaving it to Apple.** `VideoProcessingOptions.convertsDolbyVisionProfile5` (default true) false skips this route for Profile 5: the title plays native, as without `videoProcessing`, and Apple's decoder handles it. HDR10 tone mapping stays on. A host uses it to let a user compare Apple's Dolby Vision against this conversion.
 
+**Profile 5 alone.** `VideoProcessingOptions.tonemapsHDR10` false keeps this route and leaves HDR10 titles to the display, as with `videoProcessing` nil.
+
+**Which route a load took.** Every Profile 5 HEVC load logs one `[DV P5]` line after the route decision (`dolbyVisionProfile5VerdictLine`):
+
+| Line | Meaning |
+|---|---|
+| `[DV P5] own conversion taken: IPT reconstruction on the GPU, per-scene L1 tone map to <n> nit` | This route. `title tone map` with Level 1 off, `no tone map` when the peak is at or below the target. |
+| `[DV P5] native dvh1 path (Apple's decoder): <reason>` | Kept native. The reason is the host's choice, a build without the trait, or the `not taken` reason below. |
+
+While a host asks for the conversion, the routing gate's line reads `the own Profile 5 conversion is decided below` instead of `native dvh1 path is the only correct decode`, so `native dvh1 path` appears only when the title really plays native.
+
 **Kept native.**
 
 - A display that takes Dolby Vision always keeps Apple's Dolby Vision (`[VideoProcessing] not taken (Dolby Vision source)`).

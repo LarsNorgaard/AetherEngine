@@ -84,6 +84,8 @@ enum VideoProcessingRouteDecision: Equatable {
         /// A Dolby Vision Profile 5 source the host leaves to Apple's decoder
         /// (`VideoProcessingOptions.convertsDolbyVisionProfile5` false).
         case profile5LeftToApple
+        /// An HDR10 source the host leaves to the display (`VideoProcessingOptions.tonemapsHDR10` false).
+        case hdr10LeftToDisplay
         case demuxedAudioLive
         case stageFailedEarlier
     }
@@ -137,6 +139,8 @@ enum VideoProcessingRouteDecision: Equatable {
             return .taken(plan)
         }
         guard isPQ else { return .notTaken(.notHDR10) }
+        // A host that asked for the Profile 5 conversion alone leaves HDR10 to the display.
+        guard options.tonemapsHDR10 else { return .notTaken(.hdr10LeftToDisplay) }
         guard !carriesHDR10Plus else { return .notTaken(.hdr10Plus) }
         guard displayTakesHDR10 else { return .notTaken(.displayNotHDR10) }
         guard let declared,
@@ -218,6 +222,7 @@ extension VideoProcessingRouteDecision.Reason {
         case .wirelessAirPlayRoute: return "a wireless AirPlay receiver holds the audio route"
         case .hardwareHEVCDecodeUnavailable: return "VideoToolbox does not hardware-decode this stream"
         case .profile5LeftToApple: return "Dolby Vision Profile 5 is left to Apple's decoder by the host"
+        case .hdr10LeftToDisplay: return "the host leaves HDR10 tone mapping to the display"
         case .demuxedAudioLive: return "live stream with demuxed audio"
         case .stageFailedEarlier: return "the processing disabled itself for this title earlier in this process"
         }

@@ -7183,9 +7183,14 @@ public final class AetherEngine: ObservableObject {
                     category: .engine
                 )
             } else if detectedCodecID == AV_CODEC_ID_HEVC, VideoRoutingPolicy.hevcDolbyVisionHasIPTBase(dvProfile) {
+                // A host that asks for the own Profile 5 conversion gets its verdict from the
+                // `[DV P5]` line below; this line must not read as the route already being native.
                 EngineLog.emit(
-                    "[AetherEngine] DV Profile \(dvProfile ?? 5): VT probe skipped, native dvh1 path is the only "
-                    + "correct decode (#176)",
+                    options.videoProcessing?.convertsDolbyVisionProfile5 == true
+                        ? "[AetherEngine] DV Profile \(dvProfile ?? 5): VT probe skipped, the own Profile 5 "
+                            + "conversion is decided below (#176)"
+                        : "[AetherEngine] DV Profile \(dvProfile ?? 5): VT probe skipped, native dvh1 path is the only "
+                            + "correct decode (#176)",
                     category: .engine
                 )
             }
@@ -7369,6 +7374,14 @@ public final class AetherEngine: ObservableObject {
                     isLive: options.isLive,
                     hasCompanionAudioReader: (customReader as? LiveIngestSourceInfo)?.companionAudioReader != nil))
         if let line = processingDecision.logLine {
+            EngineLog.emit(line, category: .engine)
+        }
+        if let line = Self.dolbyVisionProfile5VerdictLine(
+            isHEVCProfile5: probeOpened && detectedCodecID == AV_CODEC_ID_HEVC
+                && (correctedDVProfile ?? detectedDVProfileNum) == 5,
+            conversionAsked: options.videoProcessing?.convertsDolbyVisionProfile5 == true,
+            conversionBuilt: OptionalComponent.dualLayerDolbyVision.isBuiltIn,
+            decision: processingDecision) {
             EngineLog.emit(line, category: .engine)
         }
         sourceVideoProcessingPlan = processingDecision.plan
