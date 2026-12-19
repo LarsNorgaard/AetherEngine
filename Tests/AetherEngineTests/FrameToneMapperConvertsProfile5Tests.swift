@@ -17,7 +17,7 @@ private enum Profile5Gate {
 /// A Profile 5 plan reconstructs each frame from its own RPU parameters, tone maps it when the plan has a
 /// curve, and drops a frame that has no parameters. A plan that is not Profile 5 behaves as before.
 @Suite("Picture processing converts Dolby Vision Profile 5", .serialized, .offCooperativePoolOneLane,
-       .timeLimit(.minutes(10)), .enabled(if: Profile5Gate.gpuAvailable))
+       .timeLimit(.minutes(20)), .enabled(if: Profile5Gate.gpuAvailable))
 struct FrameToneMapperConvertsProfile5Tests {
 
     private static let master = HDR10StaticMetadata(maxCLL: 1000, maxFALL: 400, masteringPeakNits: 1000,

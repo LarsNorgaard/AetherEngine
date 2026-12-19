@@ -18,7 +18,7 @@ private enum FusedGate {
 /// the passes, because the fused kernel rounds each sample to half where that texture would. With a tone map
 /// both map on the IPT intensity inside the input kernel; the two-pass chain skips the stage's own
 /// per-channel pass for an IPT input.
-@Suite("Dolby Vision Profile 5 one-kernel chain", .serialized, .offCooperativePoolOneLane, .timeLimit(.minutes(10)),
+@Suite("Dolby Vision Profile 5 one-kernel chain", .serialized, .offCooperativePoolOneLane, .timeLimit(.minutes(20)),
        .enabled(if: FusedGate.gpuAvailable))
 struct DolbyVisionIPTFusedRoundTripMatchesTwoPassTests {
     private static let size = 64

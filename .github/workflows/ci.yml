@@ -101,7 +101,7 @@ jobs:
   test-macos-all-traits:
     name: swift test (macOS, all traits)
     runs-on: xcode-27
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -116,9 +116,13 @@ jobs:
 
       # The all-traits suite carries every optional component's tests, including the Profile 5 GPU
       # suites (DolbyVisionIPTInput, fused round trip, FrameToneMapper) that compile Metal shaders at
-      # runtime. The step took 8 to 10 min before those suites landed (see the default job's note);
-      # the watchdog was raised from 15 to 25 so a slow shader compile on the runner does not kill a
-      # green run. The job timeout stays at 30, so a real hang is still sampled and killed.
+      # runtime. Those suites share the one lane with every other .offCooperativePoolOneLane suite,
+      # and the lane wait counts against each case's .timeLimit, so the one-lane suites carry
+      # .minutes(20) (Scripts/check-test-hygiene.py, CONTRIBUTING.md). The watchdog was raised from
+      # 15 to 25 so a slow shader compile on the runner does not kill a green run. The job timeout is
+      # 45, not 30: the watchdog's 25 min is measured from this step's start, and the job timeout
+      # also covers checkout, the cache restore and the all-traits build, so at 30 the runner would
+      # kill a hung step before the watchdog could sample it.
       - name: swift test (all traits)
         run: Scripts/ci-hang-watchdog.sh 25 swift test --enable-all-traits --skip-build
 
