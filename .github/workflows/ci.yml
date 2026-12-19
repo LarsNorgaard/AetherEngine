@@ -114,8 +114,13 @@ jobs:
       - name: swift build --build-tests (all traits)
         run: swift build --enable-all-traits --build-tests
 
+      # The all-traits suite carries every optional component's tests, including the Profile 5 GPU
+      # suites (DolbyVisionIPTInput, fused round trip, FrameToneMapper) that compile Metal shaders at
+      # runtime. The step took 8 to 10 min before those suites landed (see the default job's note);
+      # the watchdog was raised from 15 to 25 so a slow shader compile on the runner does not kill a
+      # green run. The job timeout stays at 30, so a real hang is still sampled and killed.
       - name: swift test (all traits)
-        run: Scripts/ci-hang-watchdog.sh 15 swift test --enable-all-traits --skip-build
+        run: Scripts/ci-hang-watchdog.sh 25 swift test --enable-all-traits --skip-build
 
   build-tvos:
     name: xcodebuild (tvOS Simulator)
