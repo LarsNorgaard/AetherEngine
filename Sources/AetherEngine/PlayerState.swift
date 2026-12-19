@@ -759,10 +759,18 @@ public struct LoadOptions: Sendable, Equatable {
     /// (MaxCLL when it is below the mastering peak, else the mastering peak) to
     /// `VideoProcessingOptions.targetPeakNits`, and the frame goes out with HDR10 metadata that says the
     /// target, so the display does not tone map it again. Needs tvOS / iOS / macOS 26. These keep their
-    /// usual route: Dolby Vision, a source that is not HDR10 (SDR, HLG), a display that does not take
-    /// HDR10, a source whose container declares no mastering display and no MaxCLL, a source peak at or
-    /// below the target, a wireless AirPlay route and a demuxed-audio live stream. The load logs one
+    /// usual route: Dolby Vision other than a Profile 7 FEL load the dual-layer route took (which takes
+    /// the FEL-to-HDR10 route below instead), a source that is not HDR10 (SDR, HLG), a display that does
+    /// not take HDR10, a source whose container declares no mastering display and no MaxCLL, a source peak
+    /// at or below the target, a wireless AirPlay route and a demuxed-audio live stream. The load logs one
     /// `[VideoProcessing]` line saying which.
+    ///
+    /// The same option drives FEL-to-HDR10: a Profile 7 FEL load the dual-layer route took, on a display
+    /// that takes HDR10 but not Dolby Vision, composes both layers and tone maps each composed frame to
+    /// the target with its own per-frame RPU L1 peak, strips the Dolby Vision attachments, and presents
+    /// HDR10. A frame at or below the target takes the same HDR10 handoff without a curve. Any failure or
+    /// overrun falls back to the base layer within the software host — never to the Apple picture engine —
+    /// and the load logs one `[DualLayerHDR10]` line saying which.
     ///
     /// The processing never stops playback: a frame it cannot process is delivered as decoded, and
     /// repeated failures, a sustained overrun of the frame budget or HDR10+ metadata in the stream switch
@@ -2808,6 +2816,15 @@ public struct VideoProcessingStatus: Sendable, Equatable {
         let base = current ?? VideoProcessingStatus(plan: plan)
         return VideoProcessingStatus(stages: base.stages, sourcePeakNits: base.sourcePeakNits,
                                      sourcePeak: base.sourcePeak, targetPeakNits: base.targetPeakNits,
+                                     disabledReason: reason)
+    }
+
+    /// An FEL-to-HDR10 disable keeps what was published and adds the reason. nil when nothing was
+    /// published yet: the FEL peak is per-frame and none was measured, so there is no honest status.
+    static func afterFELDisable(reason: String, current: VideoProcessingStatus?) -> VideoProcessingStatus? {
+        guard let current else { return nil }
+        return VideoProcessingStatus(stages: current.stages, sourcePeakNits: current.sourcePeakNits,
+                                     sourcePeak: current.sourcePeak, targetPeakNits: current.targetPeakNits,
                                      disabledReason: reason)
     }
 }

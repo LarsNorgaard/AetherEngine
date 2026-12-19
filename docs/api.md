@@ -3887,7 +3887,7 @@ Status is published as `$activeVideoProcessing`.
 
 **Not taken** for these; they keep their usual route:
 
-- Dolby Vision (the native route keeps Apple's Dolby Vision)
+- Dolby Vision (the native route keeps Apple's Dolby Vision) — other than a Profile 7 FEL load the dual-layer route took, which takes the FEL-to-HDR10 route below instead
 - a source that is not HDR10 (SDR, HLG)
 - HDR10+ found before the route is decided (see below for HDR10+ found later)
 - a display that does not take HDR10, or a panel the load routes as SDR
@@ -3914,6 +3914,8 @@ The load logs one `[VideoProcessing] taken: <size>, tone map <source> nit (<mast
 **Going back to native.** As for the upscaler: a URL VOD session that only the processing put on the software path reloads at the current position on the native path once it switches itself off (logged as `[VideoProcessing] processing disabled on a session it alone put on the software path: ...`). A custom `IOReader` source and a live session stay on the software path, with frames delivered as decoded.
 
 **Correcting it.** A tuning field, correctable through `reloadAtCurrentPosition(applying:)` on a URL source, which re-runs `load()` and decides the route again. On a custom `IOReader` source, turning it off is honoured in place. Turning it on, or changing `targetPeakNits` while it is on, is refused with `SessionReloadRefusal.videoProcessingRouteNeedsFreshLoad`.
+
+**FEL-to-HDR10.** The same option drives a Profile 7 FEL load the dual-layer route took, on a display that takes HDR10 but not Dolby Vision: it composes both layers and tone maps each composed frame to `targetPeakNits` with its own per-frame RPU L1 peak (`source_max_pq` when a frame carries no L1, never L6), strips the Dolby Vision attachments, and presents HDR10 with the target as the mastering peak. A frame at or below the target takes the same HDR10 handoff without a curve, and the base layer passes through as decoded. The peak never refuses the route; the load logs one `[DualLayerHDR10] taken: ...` / `not taken (<reason>)` line either way. Differences from the HDR10 route above: only the first delivery publishes `$activeVideoProcessing` (the L1 peak varies frame to frame); a disable latches the decoder to the base layer instead of the failure memory, never returns to the native route, and a rebuilt host re-arms the stage. Design: [dolby-vision-fel.md, 5.13](dolby-vision-fel.md#513-fel-to-hdr10-on-an-hdr10-only-display).
 
 #### `autoplay`
 

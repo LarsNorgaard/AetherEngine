@@ -15,8 +15,29 @@ import Metal
 /// peak at or below the target) passes through, logged once. Repeated failures, a sustained overrun of the
 /// frame budget, or HDR10+ metadata in the stream switch it off for good, logged once: a display applies
 /// HDR10+ to the picture it receives, which would then be mapped twice.
+///
+/// In FEL mode (`.fel`) the stage maps composed FEL frames to the plan's target instead: each marked
+/// frame carries its own per-frame RPU peak, so the one chain is retargeted per frame rather than rebuilt
+/// per title. Unmarked frames are the base layer and pass through as decoded; marked frames are mapped,
+/// handed off with rewritten HDR10 attachments when they need no curve, or dropped — never passed through
+/// raw, since their pixels are graded for the master peak, not the target. The host's pipeline drops a
+/// marked frame its completion never mapped (its pass-through gate), so a failure or overrun can never
+/// deliver an unmapped composed frame; disabling also latches the decoder to the base layer at once.
 @available(tvOS 26, iOS 26, macOS 26, visionOS 26, *)
 final class FrameToneMapper: @unchecked Sendable {
+
+    /// Which frames the stage maps and where their source peak comes from. Fixed at creation: a stage
+    /// never runs both modes.
+    enum Mode: Sendable {
+        /// An HDR10 title's frames (#957): the source peak is each frame's own HDR10 metadata, falling
+        /// back to the plan's declaration.
+        case hdr10(VideoProcessingPlan)
+#if DualLayerDolbyVision
+        /// Composed FEL frames (FEL-to-HDR10): the source peak is each marked frame's own RPU values,
+        /// and unmarked base-layer frames pass through.
+        case fel(DualLayerHDR10Plan)
+#endif
+    }
 
     struct Stats: Equatable, Sendable {
         var framesProcessed = 0
@@ -27,7 +48,8 @@ final class FrameToneMapper: @unchecked Sendable {
 
     enum Event: Sendable {
         /// The first processed frame, and every later one whose curve differs from the last published
-        /// (its own metadata rebuilt the chain).
+        /// (its own metadata rebuilt the chain). In FEL mode the first delivery only: the L1 peak
+        /// varies frame to frame, so every change would churn the published status.
         case processed(VideoProcessingStatus)
         case disabled(reason: String, cause: DisableCause, stats: Stats)
     }
@@ -45,7 +67,17 @@ final class FrameToneMapper: @unchecked Sendable {
     /// Timing lines logged, one per budget window.
     static let timingLines = 10
 
-    let plan: VideoProcessingPlan
+    let mode: Mode
+
+    /// The target peak the stage maps to, whichever mode it runs in.
+    var targetPeakNits: Double {
+        switch mode {
+        case .hdr10(let plan): plan.curve.targetPeakNits
+#if DualLayerDolbyVision
+        case .fel(let felPlan): felPlan.targetPeakNits
+#endif
+        }
+    }
 
     var onEvent: (@Sendable (Event) -> Void)? {
         get { stateLock.lock(); defer { stateLock.unlock() }; return _onEvent }
@@ -61,7 +93,8 @@ final class FrameToneMapper: @unchecked Sendable {
         return _disabledReason.map { ($0, _disabledCause) }
     }
 
-    /// What the last published frame ran (the first processed one, or one that rebuilt the curve), nil before it.
+    /// What the last published frame ran (the first processed one, or one that rebuilt the curve; in
+    /// FEL mode always the first delivery), nil before it.
     var delivered: VideoProcessingStatus? { stateLock.lock(); defer { stateLock.unlock() }; return _delivered }
 
     var stats: Stats { stateLock.lock(); defer { stateLock.unlock() }; return _stats }
@@ -72,8 +105,38 @@ final class FrameToneMapper: @unchecked Sendable {
         return Self.budgetFraction * frameInterval * 1000
     }
 
+    /// `[VideoProcessing]`, or `[DualLayerHDR10]` in FEL mode, so the stage's lines group with its route's.
+    private var logPrefix: String {
+#if DualLayerDolbyVision
+        if case .fel = mode { return "[DualLayerHDR10]" }
+#endif
+        return "[VideoProcessing]"
+    }
+
+    /// Why HDR10+ in the stream switches the stage off: on the HDR10 path the display would map the
+    /// mapped picture again, while on the FEL path the base layer carries the HDR10+ to the display
+    /// from here, which is the correct single-layer picture.
+    private var hdr10PlusDisableReason: String {
+#if DualLayerDolbyVision
+        if case .fel = mode {
+            return "HDR10+ metadata in the stream (the base layer carries it to the display from here)"
+        }
+#endif
+        return "HDR10+ metadata in the stream (the display would map the mapped picture again)"
+    }
+
     private let stateLock = NSLock()
     private var _onEvent: (@Sendable (Event) -> Void)?
+#if DualLayerDolbyVision
+    /// The host's synchronous decoder latch on the FEL path, called with the disable reason when the
+    /// stage disables itself, so no new composition is queued after that. Set by the host at creation,
+    /// before the first frame.
+    var onFELDisable: (@Sendable (String) -> Void)? {
+        get { stateLock.lock(); defer { stateLock.unlock() }; return _onFELDisable }
+        set { stateLock.lock(); _onFELDisable = newValue; stateLock.unlock() }
+    }
+    private var _onFELDisable: (@Sendable (String) -> Void)?
+#endif
     private var _disabledReason: String?
     private var _disabledCause = DisableCause.failures
     private var _delivered: VideoProcessingStatus?
@@ -82,6 +145,9 @@ final class FrameToneMapper: @unchecked Sendable {
     private let processLock = NSLock()
     private let device: MTLDevice?
     private let queue: MTLCommandQueue?
+    /// True in FEL mode: the L1 peak varies frame to frame, so only the first delivery publishes a
+    /// status. False on the HDR10 path, where every curve rebuild republishes.
+    private let firstStatusOnly: Bool
     private let configuredInterval: Double
     private var frameInterval: Double
     private var recentPTS: [Double] = []
@@ -105,13 +171,31 @@ final class FrameToneMapper: @unchecked Sendable {
     }
 
     init(plan: VideoProcessingPlan, frameInterval: Double, device: MTLDevice? = MTLCreateSystemDefaultDevice()) {
-        self.plan = plan
+        self.mode = .hdr10(plan)
         self.device = device
         queue = device?.makeCommandQueue()
+        firstStatusOnly = false
         configuredInterval = frameInterval
         self.frameInterval = frameInterval
     }
 
+#if DualLayerDolbyVision
+    /// The FEL-to-HDR10 stage: maps the composed frames of `felPlan`'s load to its target. The host
+    /// sets `onFELDisable` to the decoder's `forceBaseLayer` and runs this through a pipeline whose
+    /// pass-through gate drops marked frames, so the contract in the type doc holds.
+    init(felPlan: DualLayerHDR10Plan, frameInterval: Double, device: MTLDevice? = MTLCreateSystemDefaultDevice()) {
+        self.mode = .fel(felPlan)
+        self.device = device
+        queue = device?.makeCommandQueue()
+        firstStatusOnly = true
+        configuredInterval = frameInterval
+        self.frameInterval = frameInterval
+    }
+#endif
+
+    /// `begin` start to finish on the calling thread. nil means the caller delivers the original
+    /// frame — except a dropped FEL frame, which also reads nil here, so production FEL delivery goes
+    /// through `begin` and the pipeline's pass-through gate, never this. Tests only, in practice.
     func process(_ input: CVPixelBuffer, pts: CMTime, carriesHDR10Plus: Bool) -> CVPixelBuffer? {
         let start = DispatchTime.now().uptimeNanoseconds
         switch begin(input, pts: pts, carriesHDR10Plus: carriesHDR10Plus) {
@@ -125,14 +209,16 @@ final class FrameToneMapper: @unchecked Sendable {
     }
 
     /// `process` without the commit and the wait (AE#957). The completion records the frame with the time
-    /// it held the caller's thread, which the overrun check compares with the frame interval.
+    /// it held the caller's thread, which the overrun check compares with the frame interval. In FEL mode
+    /// a marked frame that cannot be mapped is dropped (`.drop`), never passed through: the host's
+    /// pipeline delivers it as nothing, and the pass-through gate drops a marked frame whose completion
+    /// never mapped it, so neither failure nor overrun delivers an unmapped composed frame.
     func begin(_ input: CVPixelBuffer, pts: CMTime, carriesHDR10Plus: Bool) -> PipelinedFrameStage.Begun {
         processLock.lock()
         defer { processLock.unlock() }
         guard !isDisabled else { return .passThrough }
         if carriesHDR10Plus {
-            disable(reason: "HDR10+ metadata in the stream (the display would map the mapped picture again)",
-                    cause: .hdr10Plus)
+            disable(reason: hdr10PlusDisableReason, cause: .hdr10Plus)
             return .passThrough
         }
         if pts.isNumeric {
@@ -155,6 +241,12 @@ final class FrameToneMapper: @unchecked Sendable {
             notePassThrough("picture \(picture.width)x\(picture.height) is odd")
             return .passThrough
         }
+        #if DualLayerDolbyVision
+        if case .fel = mode {
+            return beginFEL(input, picture: picture)
+        }
+        #endif
+        guard case .hdr10(let plan) = mode else { return .passThrough }
         let source = HDR10StaticMetadata(
             masteringDisplayColorVolume: CVBufferCopyAttachment(input, kCVImageBufferMasteringDisplayColorVolumeKey, nil) as? Data,
             contentLightLevel: CVBufferCopyAttachment(input, kCVImageBufferContentLightLevelInfoKey, nil) as? Data)
@@ -196,7 +288,7 @@ final class FrameToneMapper: @unchecked Sendable {
     /// this source's peak gives no curve to the target.
     private func chain(for source: HDR10StaticMetadata, width: Int, height: Int) throws
         -> (chain: FrameChain, status: VideoProcessingStatus)? {
-        let target = plan.curve.targetPeakNits
+        let target = targetPeakNits
         guard let peak = ToneMapSourcePeak.choose(masteringPeakNits: source.masteringPeakNits, maxCLL: source.maxCLL),
               let curve = BT2390ToneCurve(sourcePeakNits: peak.nits, targetPeakNits: target) else {
             notePassThrough("the frame's metadata gives no curve to the \(String(format: "%g", target)) nit target")
@@ -223,6 +315,80 @@ final class FrameToneMapper: @unchecked Sendable {
         return (built, status)
     }
 
+#if DualLayerDolbyVision
+    /// One frame on the FEL-to-HDR10 path. Unmarked frames are the base layer and pass through as
+    /// decoded, silently: bypassing is this path's designed fallback, and the decoder's summaries
+    /// already say why each frame bypassed. Marked frames are composed FEL pixels, graded for the master
+    /// peak: one above the target is mapped to it with its own per-frame curve, one at or below it (or
+    /// with an unknown peak) takes the no-curve handoff, and one that cannot be encoded is dropped and
+    /// counted as a failure. A marked frame is never passed through raw; the shared checks above already
+    /// returned `.passThrough` for one that is not PQ, not 4:2:0 or odd-sized, and the host pipeline's
+    /// pass-through gate drops it there too. The caller holds `processLock`.
+    private func beginFEL(_ input: CVPixelBuffer, picture: FrameUpscaler.PictureRegion) -> PipelinedFrameStage.Begun {
+        guard let toneMap = DualLayerToneMapAttachment.read(from: input), toneMap.composed else {
+            return .passThrough
+        }
+        let source = toneMap.hdr10Source()
+        guard let peak = toneMap.sourcePeak(),
+              let curve = BT2390ToneCurve(sourcePeakNits: peak.nits, targetPeakNits: targetPeakNits) else {
+            // The no-curve handoff: no highlight compression, but the same HDR10 output — the frame's
+            // own light levels with the target as the mastering peak, so the display never sees the
+            // master's ceiling on this path. No GPU work, so no stats; the first handoff with a known
+            // peak still publishes the status, since a dark title may never map a frame.
+            let output = toneMap.hdr10Output(targetPeakNits: targetPeakNits)
+            CVBufferSetAttachment(input, kCVImageBufferMasteringDisplayColorVolumeKey,
+                                  output.masteringDisplayColorVolume as CFData, .shouldPropagate)
+            CVBufferSetAttachment(input, kCVImageBufferContentLightLevelInfoKey,
+                                  output.contentLightLevel as CFData, .shouldPropagate)
+            lastPassThroughNote = nil
+            if let peak = toneMap.sourcePeak() {
+                let handoff = VideoProcessingStatus(stages: [.toneMap], sourcePeakNits: peak.nits,
+                                                    sourcePeak: peak.from, targetPeakNits: targetPeakNits)
+                if let handler = publishDelivered(handoff) { handler(.processed(handoff)) }
+            }
+            return .ready(input)
+        }
+        let status = VideoProcessingStatus(stages: [.toneMap], sourcePeakNits: curve.sourcePeakNits,
+                                           sourcePeak: peak.from, targetPeakNits: targetPeakNits)
+        do {
+            let built = try felChain(for: curve, source: source, width: picture.width, height: picture.height)
+            let (output, work) = try built.encode(input, picture: picture)
+            built.attach(from: input, to: output)
+            lastPassThroughNote = nil
+            let delivered = UncheckedSendable(output)
+            return .gpu(work) { [weak self] holdMs in
+                self?.complete(work, output: delivered.value, status: status, holdMs: holdMs)
+            }
+        } catch {
+            recordFailure(error)
+            return .drop
+        }
+    }
+
+    /// The FEL chain for this frame's curve at this size: built once, then retargeted per frame
+    /// (`FrameChain.updateToneMap`), which reallocates nothing; rebuilt only when the size changes.
+    /// Throws when there is no Metal device, like the HDR10 chain.
+    private func felChain(for curve: BT2390ToneCurve, source: HDR10StaticMetadata, width: Int, height: Int) throws
+        -> FrameChain {
+        if let chain, chainSize.map({ $0 == (width, height) }) == true {
+            try chain.updateToneMap(curve: curve, source: source)
+            return chain
+        }
+        guard let device, let queue else { throw FrameToneMapperError.noMetalDevice }
+        let built = try FrameChain(device: device, queue: queue, sourceWidth: width, sourceHeight: height,
+                                   targetWidth: width, targetHeight: height,
+                                   stages: [ToneMapStage(curve: curve, source: source)])
+        let rebuilt = chain != nil
+        chain = built
+        chainSize = (width, height)
+        EngineLog.emit(String(format: "[DualLayerHDR10] chain %@ for %dx%d: tone map per-frame L1 to %g nit, %@",
+                              rebuilt ? "rebuilt" : "built", width, height, curve.targetPeakNits,
+                              built.isRoundTripOnly ? "one kernel" : "two passes"),
+                       category: .swPlayback)
+        return built
+    }
+#endif
+
     private func recordSuccess(_ ms: Double, status: VideoProcessingStatus) {
         consecutiveFailures = 0
         totalMs += ms
@@ -233,16 +399,13 @@ final class FrameToneMapper: @unchecked Sendable {
         _stats.meanMs = totalMs / Double(_stats.framesProcessed)
         _stats.maxMs = max(_stats.maxMs, ms)
         let frames = _stats.framesProcessed
-        let changed = _delivered != status
-        if changed { _delivered = status }
-        let handler = _onEvent
         stateLock.unlock()
-        if changed { handler?(.processed(status)) }
+        if let handler = publishDelivered(status) { handler(.processed(status)) }
 
         let windowMean = recentMs.reduce(0, +) / Double(recentMs.count)
         if frames % Self.budgetWindow == 0, timingLinesLogged < Self.timingLines {
             timingLinesLogged += 1
-            EngineLog.emit(String(format: "[VideoProcessing] timing: %.2f ms mean over %d frames at %.1f ms interval",
+            EngineLog.emit(String(format: "\(logPrefix) timing: %.2f ms mean over %d frames at %.1f ms interval",
                                   windowMean, recentMs.count, frameInterval * 1000), category: .swPlayback)
         }
         let budgetMs = Self.budgetFraction * frameInterval * 1000
@@ -275,20 +438,43 @@ final class FrameToneMapper: @unchecked Sendable {
     private func notePassThrough(_ note: String) {
         guard note != lastPassThroughNote else { return }
         lastPassThroughNote = note
-        EngineLog.emit("[VideoProcessing] passing frames through: \(note)", category: .swPlayback)
+        EngineLog.emit("\(logPrefix) passing frames through: \(note)", category: .swPlayback)
+    }
+
+    /// Records `status` as the last published one when the mode calls for it — every change on the
+    /// HDR10 path, the first delivery on the FEL path, whose L1 peak varies frame to frame — and returns
+    /// the event handler when it did. Takes `stateLock`; the caller holds `processLock`, the same order
+    /// `recordSuccess` has always locked in.
+    private func publishDelivered(_ status: VideoProcessingStatus) -> (@Sendable (Event) -> Void)? {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        guard firstStatusOnly ? _delivered == nil : _delivered != status else { return nil }
+        _delivered = status
+        return _onEvent
     }
 
     private func disable(reason: String, cause: DisableCause) {
         guard !isDisabled else { return }
         isDisabled = true
         chain = nil
+#if DualLayerDolbyVision
+        if case .fel = mode {
+            // First, synchronously: the decoder must stop composing before anything downstream observes
+            // the disable. Under `processLock`, and the decoder's lock never nests back into this one
+            // (the decoder never calls into the stage), so the order cannot deadlock.
+            stateLock.lock()
+            let felLatch = _onFELDisable
+            stateLock.unlock()
+            felLatch?(reason)
+        }
+#endif
         stateLock.lock()
         _disabledReason = reason
         _disabledCause = cause
         let stats = _stats
         let handler = _onEvent
         stateLock.unlock()
-        EngineLog.emit(String(format: "[VideoProcessing] disabled: %@ (frames %d, failures %d, mean %.2f ms, max %.2f ms)",
+        EngineLog.emit(String(format: "\(logPrefix) disabled: %@ (frames %d, failures %d, mean %.2f ms, max %.2f ms)",
                               reason, stats.framesProcessed, stats.failures, stats.meanMs, stats.maxMs),
                        category: .swPlayback)
         handler?(.disabled(reason: reason, cause: cause, stats: stats))

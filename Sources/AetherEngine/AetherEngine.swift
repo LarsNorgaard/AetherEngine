@@ -864,6 +864,11 @@ public final class AetherEngine: ObservableObject {
     /// #957: the routing would have played this session natively, and only the processing took it to software.
     var sourceSoftwareOnlyForVideoProcessing = false
 
+    /// The FEL-to-HDR10 plan the load decided, carried to every software host this session builds. Set
+    /// only for a Profile 7 FEL load the dual-layer route took on a display that takes HDR10 but not
+    /// Dolby Vision; mutually exclusive with `sourceVideoProcessingPlan`, which refuses Dolby Vision.
+    var sourceDualLayerHDR10Plan: DualLayerHDR10Plan? = nil
+
     /// Whether the loaded source's Dolby Vision has a base layer `LoadOptions.dolbyVisionHandling =
     /// .baseLayerOnly` can present (`VideoRoutingPolicy.dolbyVisionBaseLayerIsPresentable`), decided
     /// on the probe stream for the same reason as `sourceDVBLCompatID`: a correction that turns the
@@ -7276,7 +7281,9 @@ public final class AetherEngine: ObservableObject {
         // one wants SDR, the other HDR10. The route reads the settled panel, so a load that may take it
         // settles the panel here (AE#348's gate otherwise still runs beside a VOD load).
         if !panelRoutingSettled, Self.videoProcessingSettlesPanelFirst(
-               processingOn: options.videoProcessing != nil, effectiveFormat: effectiveFormat) {
+               processingOn: options.videoProcessing != nil, effectiveFormat: effectiveFormat)
+               || Self.dualLayerHDR10SettlesPanelFirst(
+                   processingOn: options.videoProcessing != nil, dualLayerTaken: dualLayerDecision.isTaken) {
             try await settlePanelRouting(ownsProbe: true)
         }
         let processingDecision = options.videoProcessing == nil
@@ -7298,6 +7305,28 @@ public final class AetherEngine: ObservableObject {
         sourceVideoProcessingPlan = processingDecision.plan
         sourceSoftwareOnlyForVideoProcessing = sourceVideoProcessingPlan != nil && !useSoftwarePath
         if sourceVideoProcessingPlan != nil { useSoftwarePath = true }
+        // The FEL-to-HDR10 route, decided with the same settled panel: a Profile 7 FEL load the
+        // dual-layer route took, on a display that takes HDR10 but not Dolby Vision, composes both
+        // layers and tone maps to the target instead of keeping the Dolby Vision output. Never with the
+        // processing above, which refuses Dolby Vision sources.
+        let felDecision = dualLayerHDR10RouteDecision(
+            options: options,
+            videoStream: probeOpened ? probe.stream(at: probe.videoStreamIndex) : nil,
+            dualLayerTaken: dualLayerDecision.isTaken,
+            avPlayerOutputRoute: runsOnAVPlayerOutput,
+            displayTakesDolbyVision: sessionDisplayCaps.supportsDolbyVision,
+            displayTakesHDR10: Self.dualLayerHDR10DisplayTakesHDR10(
+                panelRoutingSettled: panelRoutingSettled, routingPanelHDR: routingPanelHDR),
+            geometry: dualLayerGeometry,
+            wirelessAirPlayRoute: wirelessAirPlayRoute,
+            demuxedAudioLive: SessionOptionCorrection.isDemuxedAudioLive(
+                isLive: options.isLive,
+                hasCompanionAudioReader: (customReader as? LiveIngestSourceInfo)?.companionAudioReader != nil))
+        if let line = felDecision.logLine {
+            EngineLog.emit(line, category: .engine)
+        }
+        sourceDualLayerHDR10Plan = felDecision.plan
+        if sourceDualLayerHDR10Plan != nil { useSoftwarePath = true }
         // The transcode route, after every decision that can put the source on the software host: it
         // takes what the receiver would otherwise get no picture of.
         var videoTranscodeCodec: VideoTranscodeCodec?
@@ -9023,6 +9052,7 @@ public final class AetherEngine: ObservableObject {
         sourceVideoProcessingDisabled = nil
         sourceSoftwareOnlyForVideoProcessing = false
         sourceVideoProcessingFrameRate = nil
+        sourceDualLayerHDR10Plan = nil
         sourceDolbyVisionRPUProfile = nil
         sourceMeasuredFrameRate = nil
         sessionPanelHDRReadout = nil

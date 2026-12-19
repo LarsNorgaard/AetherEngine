@@ -10,6 +10,18 @@ the public-API contract.
 
 ## [Unreleased]
 
+### Added
+
+- **Profile 7 FEL plays as HDR10 on an HDR10-only display (FEL-to-HDR10).** With
+  `LoadOptions.videoProcessing` set, a Profile 7 FEL load the dual-layer route took composes both
+  layers and tone maps each composed frame to `targetPeakNits` with its own per-frame RPU L1 peak
+  (`source_max_pq` when a frame carries no L1, never L6), strips the Dolby Vision attachments, and
+  presents HDR10 with the target as the mastering peak. Frames at or below the target take the same
+  HDR10 handoff without a curve, and any failure or overrun falls back to the base layer within the
+  software host — never to the Apple picture engine. On a display that takes Dolby Vision the route
+  still serves the composed Dolby Vision output. Unit-tested only; shadow, midtone and highlight
+  accuracy against the master is unverified until a run on the Apple TV 4K into the Samsung S95C.
+
 ### Changed
 
 - **Fill with the upscaler on scales only the part on screen, in one pass (Sodalite#118, proposed by classicjazz).**

@@ -1057,6 +1057,138 @@ struct FrameToneMapperTests {
     }
 }
 
+#if DualLayerDolbyVision
+/// The tone-mapping stage in FEL mode, as the session runs it: a marked frame is mapped with its own
+/// per-frame L1 curve through one retargeted chain and goes out with the target's metadata; the first
+/// delivery publishes the only status; unmarked base frames pass through; and an overrun switches it
+/// off and fires the decoder latch. (Handoffs, drops and the host gate need no GPU: `FELHostDeliveryTests`.)
+@Suite("Tone-mapping stage in FEL mode", .serialized, .offCooperativePoolOneLane, .timeLimit(.minutes(10)),
+       .enabled(if: ChainGate.gpuAvailable))
+struct FELToneMapperStageTests {
+
+    private static let felPlan = DualLayerHDR10Plan(width: 320, height: 180, targetPeakNits: 600)
+
+    /// A 10-bit ramp from about 6 to about 990 nit, tagged PQ, marked with `values` when given.
+    private func frame(values: DualLayerFrameToneMapMetadata? = nil) throws -> CVPixelBuffer {
+        let pb = try ChainFrames.gradient(320, 180, tenBit: true)
+        CVBufferSetAttachment(pb, kCVImageBufferTransferFunctionKey,
+                              kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ, .shouldPropagate)
+        if let values {
+            DualLayerToneMapAttachment.attach(values, to: pb)
+        }
+        return pb
+    }
+
+    private static func metadata(of pb: CVPixelBuffer) -> HDR10StaticMetadata? {
+        HDR10StaticMetadata(
+            masteringDisplayColorVolume: CVBufferCopyAttachment(pb, kCVImageBufferMasteringDisplayColorVolumeKey, nil) as? Data,
+            contentLightLevel: CVBufferCopyAttachment(pb, kCVImageBufferContentLightLevelInfoKey, nil) as? Data)
+    }
+
+    @available(macOS 26, iOS 26, tvOS 26, visionOS 26, *)
+    private final class EventBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var events: [FrameToneMapper.Event] = []
+        func append(_ e: FrameToneMapper.Event) { lock.lock(); events.append(e); lock.unlock() }
+        func count(where match: (FrameToneMapper.Event) -> Bool) -> Int {
+            lock.lock(); defer { lock.unlock() }
+            return events.filter(match).count
+        }
+    }
+
+    @available(macOS 26, iOS 26, tvOS 26, visionOS 26, *)
+    private final class LatchReasons: @unchecked Sendable {
+        private let lock = NSLock()
+        private var reasons: [String] = []
+        func append(_ reason: String) { lock.lock(); reasons.append(reason); lock.unlock() }
+        var snapshot: [String] { lock.lock(); defer { lock.unlock() }; return reasons }
+    }
+
+    @Test
+    @available(macOS 26, iOS 26, tvOS 26, visionOS 26, *)
+    func aMarkedFrameIsMappedWithItsOwnL1AndSaysTheTarget() throws {
+        // L1 3079 is ~1000 nit: above the 600 nit target, so it maps.
+        let values = DualLayerFrameToneMapMetadata(l1MaxPQ: 3079, l1AvgPQ: 1500, sourceMaxPQ: 3500,
+                                                  composed: true)
+        let stage = FrameToneMapper(felPlan: Self.felPlan, frameInterval: 1.0 / 24)
+        let input = try frame(values: values)
+        let output = try #require(stage.process(input, pts: CMTime(value: 0, timescale: 24),
+                                                carriesHDR10Plus: false))
+        #expect(ChainFrames.lumaRange(output).upperBound < ChainFrames.lumaRange(input).upperBound)
+        #expect(ChainFrames.lumaRange(output).lowerBound == ChainFrames.lumaRange(input).lowerBound)
+        let peak = try #require(values.sourcePeak())
+        let curve = try #require(BT2390ToneCurve(sourcePeakNits: peak.nits,
+                                                targetPeakNits: Self.felPlan.targetPeakNits))
+        #expect(Self.metadata(of: output) == curve.outputMetadata(from: values.hdr10Source()))
+        #expect(Self.metadata(of: output)?.masteringPeakNits == Self.felPlan.targetPeakNits)
+        #expect(DualLayerToneMapAttachment.read(from: output) == nil,
+                "a mapped output is a fresh buffer: unmarked, so the host gate never drops it")
+        #expect(stage.delivered == VideoProcessingStatus(stages: [.toneMap], sourcePeakNits: peak.nits,
+                                                         sourcePeak: .l1Max, targetPeakNits: 600))
+        #expect(stage.disabledReason == nil)
+    }
+
+    /// Two marked frames with different L1 peaks map through the one chain, retargeted per frame: the
+    /// higher peak maps harder. Only the first delivery publishes a status.
+    @Test
+    @available(macOS 26, iOS 26, tvOS 26, visionOS 26, *)
+    func perFrameL1PeaksRetargetTheOneChain() throws {
+        let stage = FrameToneMapper(felPlan: Self.felPlan, frameInterval: 1.0 / 24)
+        let events = EventBox()
+        stage.onEvent = { events.append($0) }
+        let lower = DualLayerFrameToneMapMetadata(l1MaxPQ: 3079, l1AvgPQ: 1500, sourceMaxPQ: 3500,
+                                                 composed: true)
+        // L1 3500 is ~2570 nit: a higher peak maps the same ramp harder.
+        let higher = DualLayerFrameToneMapMetadata(l1MaxPQ: 3500, l1AvgPQ: 1500, sourceMaxPQ: 3500,
+                                                  composed: true)
+        let first = try #require(stage.process(try frame(values: lower), pts: .zero, carriesHDR10Plus: false))
+        let second = try #require(stage.process(try frame(values: higher), pts: .zero, carriesHDR10Plus: false))
+        #expect(ChainFrames.lumaRange(second).upperBound < ChainFrames.lumaRange(first).upperBound)
+        #expect(Self.metadata(of: second)?.masteringPeakNits == Self.felPlan.targetPeakNits)
+        #expect(stage.stats.framesProcessed == 2)
+        let peak = try #require(lower.sourcePeak())
+        #expect(stage.delivered == VideoProcessingStatus(stages: [.toneMap], sourcePeakNits: peak.nits,
+                                                         sourcePeak: .l1Max, targetPeakNits: 600))
+        #expect(events.count(where: { if case .processed = $0 { true } else { false } }) == 1,
+                "the first delivery only, not every peak")
+    }
+
+    @Test
+    @available(macOS 26, iOS 26, tvOS 26, visionOS 26, *)
+    func anUnmarkedFramePassesThrough() throws {
+        let stage = FrameToneMapper(felPlan: Self.felPlan, frameInterval: 1.0 / 24)
+        #expect(stage.process(try frame(), pts: .zero, carriesHDR10Plus: false) == nil)
+        #expect(stage.disabledReason == nil, "passing the base layer through is no failure")
+        let values = DualLayerFrameToneMapMetadata(l1MaxPQ: 3079, l1AvgPQ: 1500, sourceMaxPQ: 3500,
+                                                  composed: true)
+        #expect(stage.process(try frame(values: values), pts: .zero, carriesHDR10Plus: false) != nil)
+    }
+
+    /// A frame interval no frame can meet: the 48-frame window fills, its mean is over 90% of it, and the
+    /// stage switches itself off once — firing the decoder latch with the reason — and maps nothing after.
+    @Test
+    @available(macOS 26, iOS 26, tvOS 26, visionOS 26, *)
+    func aSustainedOverrunSwitchesItOffAndLatches() throws {
+        let stage = FrameToneMapper(felPlan: Self.felPlan, frameInterval: 1e-6)
+        let latch = LatchReasons()
+        stage.onFELDisable = { latch.append($0) }
+        let values = DualLayerFrameToneMapMetadata(l1MaxPQ: 3079, l1AvgPQ: 1500, sourceMaxPQ: 3500,
+                                                  composed: true)
+        let input = try frame(values: values)
+        for _ in 0 ..< FrameToneMapper.budgetWindow - 1 {
+            #expect(stage.process(input, pts: .invalid, carriesHDR10Plus: false) != nil)
+        }
+        #expect(stage.disabledReason == nil)
+        _ = stage.process(input, pts: .invalid, carriesHDR10Plus: false)
+        #expect(stage.disabled?.cause == .overrun)
+        #expect(stage.disabledReason?.hasPrefix("over budget") == true)
+        #expect(latch.snapshot.count == 1)
+        #expect(latch.snapshot.first == stage.disabledReason)
+        #expect(stage.process(input, pts: .invalid, carriesHDR10Plus: false) == nil)
+    }
+}
+#endif
+
 /// 8-bit (420v) and 10-bit (x420) BT.709 video-range test frames. 10-bit samples sit in the high bits of 16.
 private enum ChainFrames {
     struct Failure: Error {}

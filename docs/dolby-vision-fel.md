@@ -116,6 +116,8 @@ A frame with no RPU has both attachments removed. Output buffers are recycled fr
 
 **Who consumes it.** `HDRProcessing.framework` inside **backboardd**, on CoreAnimation's external display thread, on every vsync (§4.1). Nothing in the app's own process reads it, so no in-process instrument can observe consumption.
 
+**HDR10-only displays.** Where the display takes HDR10 but not Dolby Vision, the FEL-to-HDR10 route serves a different contract instead: composed frames tone mapped to the configured target, the Dolby Vision attachments stripped, HDR10 metadata mastering at the target (§5.13).
+
 ## 3. Current implementation
 
 ```mermaid
@@ -764,6 +766,33 @@ log stream --level debug --predicate 'subsystem == "de.superuser404.AetherEngine
 | I13 | Process suspension cannot cause a stall verdict: it is a count of timed-out waits, not an elapsed time | `DualLayerGpuSlotWaitTests.aLateWaitIsOneTimedOutWait`, `progressWithinTheSlicesIsNotAStall` |
 | I14 | A stall that does not recover ends in a reported stop, never an endless base-layer fallback: `composerStalled` is reported once, outside every lock, after `maxComposeStallBypassFrames` frames in one stall or more than `maxComposeStallEpisodes` verdicts without a healthy stretch; packets are refused afterwards | `DualLayerGpuSlotWaitTests.endlessStallIsReported`, `repeatedStallsAreReported`, `healthyStretchResetsTheEpisodeCount` |
 | I15 | After an in-place frame fails on the GPU, every later frame of that decoder takes the pool path, so a failure shows the base layer instead of dropping the frame | `DoviFelInPlaceComposeTests.corruptFrameTurnsInPlaceOff` |
+| I16 | A composed frame's tone-map marker (per-frame RPU L1, `source_max_pq` fallback, never L6) belongs to exactly that frame's PTS/sequence; every bypass and fallback arrives unmarked | `FELToneMapMetadataCorrelationTests` |
+| I17 | On the FEL-to-HDR10 path a composed frame is mapped, handed off with the target's HDR10 metadata, or dropped — never delivered unmapped — and any disable latches the decoder to the base layer for the session | `FELToneMapperStageTests`, `FELHostDeliveryTests`, `FELForceBaseLayerTests`, `FELHDR10OutputPolicyTests` |
+
+### 5.13 FEL-to-HDR10 on an HDR10-only display
+
+With `LoadOptions.videoProcessing` set, a Profile 7 FEL load the dual-layer route took, on a display that takes HDR10 but not Dolby Vision, composes both layers and tone maps the composition to `targetPeakNits` instead of keeping the Dolby Vision output. It is the same option as the HDR10 picture processing, and the two routes are mutually exclusive by construction: the HDR10 route refuses Dolby Vision sources, this one requires the dual-layer route. On a display that takes Dolby Vision the route is not taken and the composed Dolby Vision output is unchanged.
+
+**Route.** `load()` asks `DualLayerHDR10RouteDecision` once, after the panel settles (an opted-in dual-layer load waits for the switch, as the HDR10 route does). Taken only when the dual-layer route was taken on the software host, the display takes HDR10 but not Dolby Vision, the source is 8 or 10-bit 4:2:0 of known size with no HDR10+ at load, on OS 26+, not a wireless AirPlay route and not demuxed-audio live. The peak never refuses the route: it is per-frame RPU L1, and a frame at or below the target takes the no-curve handoff. The load logs one `[DualLayerHDR10] taken: ...` / `not taken (<reason>)` line either way.
+
+**Per-frame values.** Each composed frame carries its own `DualLayerFrameToneMapMetadata`: the frame's L1 peak, `source_max_pq` when a frame carries no L1, never L6. The values travel RPU → ring → side data → compose → `DeliveredFrame`, bound to the exact frame PTS/sequence; the composed marker is attached only when composition actually succeeded, and every bypass, stall and fallback path arrives unmarked (I16).
+
+**Stage.** `FrameToneMapper` in FEL mode runs the same one-kernel round trip as the HDR10 path, retargeted per frame (`FrameChain.updateToneMap`) instead of rebuilt per title:
+
+- a marked frame above the target is mapped to it with its own curve and goes out with HDR10 metadata mastering at the target; below the BT.2390 knee it is unchanged to the code value, as on the HDR10 path;
+- a marked frame at or below the target (or with an unknown peak) takes the no-curve handoff: the same buffer, its own light levels (zeros when unknown) with the target as the mastering peak, so the display never sees the master's ceiling;
+- an unmarked frame is the base layer and passes through as decoded;
+- a marked frame that cannot be encoded is dropped and counted as a failure.
+
+A marked frame is never passed through raw: its pixels are graded for the master peak, not the target. The host pipeline's pass-through gate (`SoftwarePlaybackHost.felPassThroughGate`) drops a marked frame its completion never mapped, so a failed completion or an overrun cannot deliver unmapped composed pixels either.
+
+**Precision.** The composed frame is 10-bit PQ in a pixel buffer; the tone-map kernel decodes it to float in registers, applies BT.2390, and encodes 10-bit PQ out. The FEL chain's single stage fuses into the one kernel, so there is no intermediate texture; multi-stage chains use `rgba16Float` intermediates.
+
+**Failure.** Three failures in a row, a sustained overrun of the frame budget, or HDR10+ in the stream switches the stage off for the session (logged once as `[DualLayerHDR10] disabled: ...`). Disabling synchronously latches the decoder to the base layer (`DualLayerVideoDecoder.forceBaseLayer(reason:)`): waiting base frames bypass now under their own tickets, queued enhancement frames are dropped, the enhancement decoder is closed and never reopens. The latch is session-scoped — a seek keeps it, `close()` clears it, and the host builds the decoder fresh per load. Already-composed frames in flight are dropped by the pass-through gate. Unlike the HDR10 path there is no failure memory and no return to the native route: the plan stays for the session, so a rebuilt host re-arms the stage on a fresh decoder, and playback never hands the stream to the Apple picture engine.
+
+**Status.** `$activeVideoProcessing` publishes on the first delivery only (the L1 peak varies frame to frame, so every change would churn it), with that frame's peak and its source (`.l1Max` / `.sourceMaxPQ`). A disable before any delivery publishes nothing: no peak was measured yet.
+
+**Accuracy.** Unit-tested only. Shadow, midtone and highlight accuracy against the master is unverified until a run on the Apple TV 4K into the Samsung S95C; nothing here claims a measured Delta E.
 
 ---
 
@@ -772,7 +801,7 @@ log stream --level debug --predicate 'subsystem == "de.superuser404.AetherEngine
 **Unit tests.** The GPU suites need a Metal device and skip without one.
 
 ```bash
-swift test --filter "Dovi|DualLayer|OrderedDelivery|FrameSideDataRing"
+swift test --filter "Dovi|DualLayer|FEL|OrderedDelivery|FrameSideDataRing"
 ```
 
 | Suite | Covers |
@@ -785,6 +814,12 @@ swift test --filter "Dovi|DualLayer|OrderedDelivery|FrameSideDataRing"
 | `DoviLayoutProbeTests` | GPU reads every parameter sub-block at the Swift offset |
 | `DoviShaderSyncTests` | every kernel present, parameter block size, one pipeline per process |
 | `DoviRpuConverterTests` | NAL surgery, framing, degradation to HDR10 |
+| `DualLayerHDR10RouteDecisionTests` | the FEL-to-HDR10 route's every exit, its settled-panel read, rebuilds, the disable status |
+| `FELToneMapMetadataCorrelationTests` | per-frame tone-map values bound to the exact frame; bypasses unmarked |
+| `FELToneMapperStageTests` | per-frame L1 mapping on the GPU, first-only status, the base layer through, overrun to latch |
+| `FELHostDeliveryTests` | handoffs, drops and the pass-through gate through the host's pipeline, with no GPU |
+| `FELForceBaseLayerTests` | the decoder's base-layer latch: sweep, no reopen, seek keeps it, close clears it |
+| `FELHDR10OutputPolicyTests` | RPU stripped on every frame, the target's HDR10 metadata, the route reports HDR10 |
 
 **CLI** ([cli.md](cli.md)): `aetherctl feltest` (pixel and metadata verdicts, exit codes 0 to 5), `dvsurvey`, `dovitest`, and `play --cycle-el` to flip the residual on a timer.
 

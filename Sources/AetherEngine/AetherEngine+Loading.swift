@@ -2642,6 +2642,10 @@ extension AetherEngine {
             sessionPlan: sourceVideoProcessingPlan, optionOn: loadedOptions.videoProcessing != nil,
             disabled: sourceVideoProcessingDisabled)
         host.videoProcessingPlan = processingRebuild.plan
+        // The FEL-to-HDR10 plan stays for the session: a disable latches the outgoing decoder to the
+        // base layer instead of refusing the route, so a rebuilt host re-arms the stage on a fresh one.
+        host.dualLayerHDR10Plan = DualLayerHDR10RouteDecision.forRebuild(
+            sessionPlan: sourceDualLayerHDR10Plan, optionOn: loadedOptions.videoProcessing != nil)
         host.elType = elType ?? sourceElType
         host.objectAudioRendering = loadedOptions.objectAudioRendering
         host.bitstreamPassthrough = bitstreamPolicy
@@ -2916,6 +2920,7 @@ extension AetherEngine {
         wireUpscaleStatus(from: host)
         if let status = processingRebuild.status { activeVideoProcessing = status }
         wireVideoProcessingStatus(from: host)
+        wireDualLayerHDR10Status(from: host)
         // The audio route is settled by `load`: an object-audio one keeps the HDMI link in Atmos.
         if !audioOutputWaitsForPlayGate { followAtmosOutput() }
     }

@@ -162,6 +162,54 @@ final class DualLayerVideoDecoder: VideoDecodingPipeline, @unchecked Sendable {
     }
     private var _hdr10OutputTargetPeakNits: Double?
 
+    /// Latches the decoder to the base layer: the FEL-to-HDR10 tone-mapping stage gave up (repeated
+    /// failures or a sustained overrun), so composing more frames would only produce pictures nothing
+    /// maps. Every frame from here on goes out as its base layer: waiting base frames bypass now under
+    /// their own tickets, queued enhancement frames are dropped, the enhancement decoder is closed, and
+    /// no enhancement decoder opens or pairs again. Already-composed frames still in flight are the
+    /// host's to drop (its pipeline's pass-through gate drops marked frames the stage never mapped);
+    /// the bypasses here carry no tone-map values, so they deliver unmarked. Session-scoped:
+    /// `flush()` (a seek) keeps the latch and `close()` clears it, and the host builds this decoder
+    /// fresh per load, so the next load starts unlatched. Callable from any thread; the stage calls it
+    /// synchronously when it disables itself, so no new composition is queued after that.
+    func forceBaseLayer(reason: String) {
+        lock.lock()
+        guard !isClosed else { lock.unlock(); return }
+        let firstLatch = forcedBaseLayer == nil
+        if firstLatch { forcedBaseLayer = reason }
+        var due: [BypassRequest] = []
+        for key in blFrameQueue.keys.sorted() {
+            guard let entry = blFrameQueue.removeValue(forKey: key) else { continue }
+            noteSettledBaseLayer(key: key)
+            due.append(BypassRequest(ticket: entry.ticket, epoch: _feedEpoch, buffer: entry.buffer,
+                                     pts: entry.pts, hdr10Data: entry.side.hdr10Data,
+                                     dmNAL: entry.side.baseLayerNAL, reason: "forced-base-layer"))
+        }
+        // Whatever enhancement frames remain queued (their base never arrived) can never pair now.
+        let prunedEL = elFrameQueue.count
+        elFrameQueue.removeAll()
+        summaryPrunedEL += prunedEL
+        // Nothing waits anymore: retire the armed sweep with the queue, as `flush()` does.
+        deadlineSweepScheduled = false
+        sweepGeneration &+= 1
+        // Swap the enhancement decoder out under the lock and close it after releasing it, as
+        // `close()` does: VideoToolbox callbacks may still be delivering into
+        // `handleEnhancementLayerFrame`, which the latch now drops.
+        let el = enhancementDecoder
+        enhancementDecoder = nil
+        lock.unlock()
+        if firstLatch {
+            EngineLog.emit("[DualLayerVideoDecoder] forced to the base layer (\(reason)): "
+                           + "\(due.count) waiting frame(s) bypassed, enhancement decoder closed",
+                           category: .swPlayback)
+        }
+        for req in due { fulfilBypass(req) }
+        el?.close()
+    }
+
+    /// The reason `forceBaseLayer` latched with, nil until it does. For the logs and tests.
+    var forcedBaseLayerReason: String? { lock.lock(); defer { lock.unlock() }; return forcedBaseLayer }
+
     // Set once by the host before `open()`; guarded by `lock` so a late
     // reassignment cannot race a VideoToolbox callback reading it.
     var onFirstHDR10PlusDetected: (@Sendable () -> Void)? {
@@ -378,6 +426,11 @@ final class DualLayerVideoDecoder: VideoDecodingPipeline, @unchecked Sendable {
     private var enhancementOpenFailure: Error?
     /// The error that stopped the enhancement decoder from opening, if any.
     var enhancementDecoderOpenError: Error? { lock.lock(); defer { lock.unlock() }; return enhancementOpenFailure }
+    /// Latched by `forceBaseLayer(reason:)` with its reason: the FEL-to-HDR10 tone-mapping stage gave
+    /// up, so every frame goes out as its base layer. Session-scoped like `enhancementOpenFailure`:
+    /// `flush()` (a seek) keeps it, `close()` clears it, and the host builds this decoder fresh per
+    /// load. Guarded by `lock`.
+    private var forcedBaseLayer: String?
     /// Builds the enhancement-layer session. Replaced by tests only, before the first packet.
     var makeEnhancementDecoder: () -> any SingleLayerVideoDecoder = {
         let decoder = HardwareVideoDecoder()
@@ -964,7 +1017,7 @@ final class DualLayerVideoDecoder: VideoDecodingPipeline, @unchecked Sendable {
         // (dolby-vision-fel.md §5.2): MEL never opens it, and the EL keeps decoding across RPUs
         // with `disable_residual_flag` set.
         // Also require a composer; without one, never engage the EL decoder.
-        let engageEL = isFEL && !isMEL && composer != nil
+        let engageEL = isFEL && !isMEL && composer != nil && forcedBaseLayer == nil
         if engageEL, let data = packet.pointee.data {
             // `separateDualLayers` left the packet intact (custom block source), so both layers are
             // still in it. Every unit is read, with or without an EL, to keep the POC state current.
@@ -1152,7 +1205,8 @@ final class DualLayerVideoDecoder: VideoDecodingPipeline, @unchecked Sendable {
         // Never open the EL decoder without a composer. In production this is
         // redundant (`engageEL` in `decode()` already gates on `composer != nil`), but
         // it makes the invariant explicit and safe against future refactors.
-        guard enhancementDecoder == nil, !isClosed, composer != nil, enhancementOpenFailure == nil else { lock.unlock(); return }
+        guard enhancementDecoder == nil, !isClosed, composer != nil, enhancementOpenFailure == nil,
+              forcedBaseLayer == nil else { lock.unlock(); return }
         var v = elVPS
         var s = elSPS
         var p = elPPS
@@ -1738,8 +1792,9 @@ final class DualLayerVideoDecoder: VideoDecodingPipeline, @unchecked Sendable {
             // Pre-seek frame drained by `flush()`: drop before it can
             // take a ticket or occupy a queue slot meant for post-seek frames.
             guard !draining else { return (.queued, []) }
-            guard isFEL, !isMEL, enhancementDecoder != nil, composer != nil else {
-                // Not a FEL stream or secondary decoder not engaged (e.g. MEL or P8.1 fallback): emit Base Layer directly
+            guard isFEL, !isMEL, enhancementDecoder != nil, composer != nil, forcedBaseLayer == nil else {
+                // Not a FEL stream, secondary decoder not engaged (e.g. MEL or P8.1 fallback), or the
+                // tone-mapping stage forced the base layer: emit Base Layer directly
                 EngineLog.emit("[DualLayerVideoDecoder] bypass, single layer: isFEL=\(isFEL), isMEL=\(isMEL), enhDecoder=\(enhancementDecoder != nil)", category: .swPlayback, level: .verbose)
                 if isFEL && !isMEL && enhancementDecoder == nil {
                     summaryBypassNoELDecoder += 1
@@ -1835,6 +1890,9 @@ final class DualLayerVideoDecoder: VideoDecodingPipeline, @unchecked Sendable {
             // Pre-seek frame drained by `flush()`: drop before it can
             // pair or occupy a queue slot meant for post-seek frames.
             guard !draining else { return .queued }
+            // Latched to the base layer: nothing pairs anymore, so a frame decoded from a packet fed
+            // before the latch (or drained out of the closed enhancement session) is dropped quietly.
+            guard forcedBaseLayer == nil else { return .queued }
             guard composer != nil else { return .queued }
             let key = Self.canonicalKey(pts: pts)
             // No timestamp, no partner: it cannot pair with anything.
@@ -2637,6 +2695,7 @@ final class DualLayerVideoDecoder: VideoDecodingPipeline, @unchecked Sendable {
         elSPS = nil
         elPPS = nil
         enhancementOpenFailure = nil
+        forcedBaseLayer = nil
         timeBase = AVRational(num: 1, den: 90000)
         streamFrameRate = nil
         _skipUntilPTS = nil
@@ -2854,12 +2913,12 @@ final class DualLayerVideoDecoder: VideoDecodingPipeline, @unchecked Sendable {
 
     var streamClassificationForTesting: DoviRpuConverter.StreamKind { streamClassification }
 
-    /// The decode-path gate for opening and feeding the enhancement decoder: only a classified FEL stream with a composer engages it; MEL or
-    /// no composer never does.
+    /// The decode-path gate for opening and feeding the enhancement decoder: only a classified FEL stream with a composer engages it; MEL,
+    /// no composer, or the `forceBaseLayer` latch never does.
     func engagesEnhancementLayerForTesting() -> Bool {
         lock.lock()
         defer { lock.unlock() }
-        return isFEL && !isMEL && composer != nil
+        return isFEL && !isMEL && composer != nil && forcedBaseLayer == nil
     }
 
     /// Stream state `close()` must reset: classification latch,
@@ -2875,6 +2934,7 @@ final class DualLayerVideoDecoder: VideoDecodingPipeline, @unchecked Sendable {
         var primaryDecoderInitialized: Bool
         var frameIndex: UInt32
         var enhancementEngaged: Bool
+        var forcedBaseLayer: Bool
         var blQueueCount: Int
         var elQueueCount: Int
         var rpuCacheCount: Int
@@ -2911,6 +2971,7 @@ final class DualLayerVideoDecoder: VideoDecodingPipeline, @unchecked Sendable {
         let primaryDecoderInitialized = self.primaryDecoderInitialized
         let frameIndex = self.frameIndex
         let enhancementEngaged = isFEL && !isMEL && enhancementDecoder != nil && composer != nil
+        let forcedBaseLayer = self.forcedBaseLayer != nil
         let blQueueCount = blFrameQueue.count
         let elQueueCount = elFrameQueue.count
         let rpuCacheCount = sideDataRing.paramsCount
@@ -2938,6 +2999,7 @@ final class DualLayerVideoDecoder: VideoDecodingPipeline, @unchecked Sendable {
             primaryDecoderInitialized: primaryDecoderInitialized,
             frameIndex: frameIndex,
             enhancementEngaged: enhancementEngaged,
+            forcedBaseLayer: forcedBaseLayer,
             blQueueCount: blQueueCount,
             elQueueCount: elQueueCount,
             rpuCacheCount: rpuCacheCount,

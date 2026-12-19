@@ -1476,6 +1476,19 @@ final class SoftwarePlaybackHost {
         return true
     }
 
+    /// The FEL pipeline's pass-through gate: a marked frame the stage never mapped — an encode
+    /// failure, a failed completion, an overrun or a disable — is dropped (nil), never delivered as
+    /// unmapped composed pixels. Mapped outputs and no-curve handoffs arrive as the entry's own output
+    /// instead, so the gate never sees them, and unmarked base-layer frames pass through as decoded,
+    /// including in the background, where refused GPU work drops composed frames and keeps the base
+    /// layer. Pure so the delivery contract tests without a GPU; always pass-through without the trait.
+    nonisolated static func felPassThroughGate(_ buffer: CVPixelBuffer) -> CVPixelBuffer? {
+        #if DualLayerDolbyVision
+        if DualLayerToneMapAttachment.read(from: buffer)?.composed == true { return nil }
+        #endif
+        return buffer
+    }
+
     var decodesDualLayer: Bool { Self.isDualLayer(videoDecoder) }
 
     /// Selects and instantiates the appropriate VideoDecodingPipeline based on stream and host options.
@@ -1516,8 +1529,10 @@ final class SoftwarePlaybackHost {
     /// #846: `handler` wrapped in the upscale stage when a plan is set and a stage builds, else unchanged.
     /// Never for the dual-layer decoder (FEL sources are HDR and refused upstream).
     /// #957: the picture processing stage the same way for its own plan (HDR10 only, so never both).
+    /// The FEL-to-HDR10 stage the same way for its own plan, on the dual-layer decoder only: the
+    /// tone-mapping stage in FEL mode, whose disable latches the decoder to the base layer at once,
+    /// through a pipeline whose pass-through gate drops a marked frame the stage never mapped.
     /// AE#957: without a plan, `AETHER_HDR10_PROBE` wraps it in the HDR10 pass-through probe instead.
-    /// (The FEL-to-HDR10 stage branch lands with the `FrameToneMapper` FEL mode, next.)
     func upscaledFrameHandler(
         _ handler: @escaping DecodedFrameHandler,
         decoder: any VideoDecodingPipeline,
@@ -1528,6 +1543,27 @@ final class SoftwarePlaybackHost {
         (decoder as? SoftwareVideoDecoder)?.handsPoolFramesToStage = false
         framePipeline?.settle()
         framePipeline = nil
+        #if DualLayerDolbyVision
+        if let felPlan = dualLayerHDR10Plan, let dual = decoder as? DualLayerVideoDecoder {
+            #if !targetEnvironment(simulator)
+            if #available(tvOS 26, iOS 26, macOS 26, visionOS 26, *) {
+                let interval = frameRate.flatMap { $0.isFinite && $0 > 0 ? 1 / $0 : nil } ?? 1.0 / 25
+                let stage = FrameToneMapper(felPlan: felPlan, frameInterval: interval)
+                // Synchronous, with the disable's reason: no new composition is queued once the stage
+                // gives up. Both die with this host; weakly all the same.
+                stage.onFELDisable = { [weak dual] reason in dual?.forceBaseLayer(reason: reason) }
+                frameToneMapper = stage
+                let strips = stripsHDR10Plus
+                let pipeline = makeFramePipeline(handler, passThroughCopy: Self.felPassThroughGate) { buffer, pts, hdr10Plus in
+                    stage.begin(buffer, pts: pts, carriesHDR10Plus: hdr10Plus != nil && !strips)
+                }
+                framePipeline = pipeline
+                return pipeline.frameHandler
+            }
+            #endif
+            return handler
+        }
+        #endif
         if let plan = videoProcessingPlan, upscalePlan == nil, !Self.isDualLayer(decoder) {
             #if !targetEnvironment(simulator)
             if #available(tvOS 26, iOS 26, macOS 26, visionOS 26, *) {

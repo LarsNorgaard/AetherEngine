@@ -438,6 +438,8 @@ A title whose processing gave up earlier in this process (`VideoProcessingFailur
 
 - If only the processing had put a URL VOD session on the software path, the session is then rebuilt on the native path, by the upscaler's rule (`upscaleDisableReturnsToNative`).
 
+The same option drives FEL-to-HDR10: a Profile 7 FEL load the dual-layer route took, on a display that takes HDR10 but not Dolby Vision, is decided by `DualLayerHDR10RouteDecision` instead, and `FrameToneMapper` runs in FEL mode — the one chain retargeted per frame from each composed frame's own RPU L1, the Dolby Vision attachments stripped, HDR10 presented. A disable latches the decoder to the base layer (`DualLayerVideoDecoder.forceBaseLayer`) instead of the failure memory, and never returns to the native route. See [dolby-vision-fel.md, 5.13](dolby-vision-fel.md#513-fel-to-hdr10-on-an-hdr10-only-display).
+
 ### Dolby Vision Profile 7 FEL
 
 Profile 7 Dolby Vision (UHD Blu-ray) carries two video layers: a base layer, and an enhancement layer whose residual refines the picture. A FEL (full enhancement layer) carries real picture data in that residual.
@@ -462,7 +464,7 @@ See [dolby-vision-fel.md, section 7](dolby-vision-fel.md#7-curve-fold-on-the-nat
   - The forward window is capped at 10 segments so the enhancement-layer ring still covers the playhead.
   - The route stands down when AirPlay or an external display takes the picture.
 
-See [dolby-vision-fel.md, 5.2 Routing](dolby-vision-fel.md#52-routing) and [5.2.4 The AVPlayer-output route](dolby-vision-fel.md#524-the-avplayer-output-route).
+See [dolby-vision-fel.md, 5.2 Routing](dolby-vision-fel.md#52-routing) and [5.2.4 The AVPlayer-output route](dolby-vision-fel.md#524-the-avplayer-output-route). Where the display takes HDR10 but not Dolby Vision, `LoadOptions.videoProcessing` takes the software-host route to FEL-to-HDR10 instead of the Dolby Vision output ([5.13](dolby-vision-fel.md#513-fel-to-hdr10-on-an-hdr10-only-display)).
 
 ### Two frames in flight on the GPU
 
