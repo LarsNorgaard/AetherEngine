@@ -1,4 +1,5 @@
 import Foundation
+import AetherLibavcodec
 import AetherLibavformat
 import AetherLibavutil
 
@@ -38,9 +39,64 @@ extension AetherEngine {
         panelRoutingSettled && routingPanelHDR
     }
 
+    /// A Profile 5 plan compiles its Metal pipelines off the decode thread, so the first frame does not pay
+    /// for them inside the overrun window (the FEL composer's `prewarmDualLayerDolbyVision` does the same).
+    nonisolated static func prewarmDolbyVisionProfile5Pipelines() {
+        #if DualLayerDolbyVision && !targetEnvironment(simulator)
+        if #available(tvOS 26, iOS 26, macOS 26, visionOS 26, *) {
+            BlockingWork.detached(priority: .utility) { DolbyVisionIPTInput.prewarmPipelines() }
+        }
+        #endif
+    }
+
+    /// Whether the load may take the Dolby Vision Profile 5 route for this source (the flag `decide` reads;
+    /// the display and the first RPU are asked after it). Only a URL source (a rebuild of a custom-reader
+    /// session builds its host without the plan, which would show raw IPT), only HEVC Profile 5, and only
+    /// where the display's Dolby Vision support is observable: on macOS without that, a Dolby Vision panel
+    /// cannot be told from one without, and the route would replace Apple's Dolby Vision.
+    nonisolated static func videoProcessingMayTakeDolbyVisionProfile5(
+        processingOn: Bool, probeOpened: Bool, isURLSource: Bool, isHEVC: Bool, profile: Int?,
+        capabilitiesObservable: Bool, routedSoftware: Bool
+    ) -> Bool {
+        // A session routing already put on the software path has no native route to return to when the
+        // conversion stops, so it keeps failing fast as it did before the route existed.
+        !routedSoftware && processingOn && probeOpened && isURLSource && isHEVC && profile == 5
+            && capabilitiesObservable
+    }
+
+    /// Whether the load completes the probe's hvcC from the stream head before the Profile 5 hardware check. A
+    /// Profile 5 source with in-band parameter sets (`hev1`, an empty hvcC) is unclassifiable to the strict
+    /// verdict and would stay native for that reason alone, the same hole Profile 7 FEL had. Only a source the
+    /// route may take, and only one the scan can read and rewind.
+    nonisolated static func videoProcessingCompletesInBandRecord(
+        isDolbyVisionProfile5: Bool, displayTakesHDR10: Bool, effectiveFormatIsDolbyVision: Bool,
+        probeOpened: Bool, hasVideoStream: Bool, isLive: Bool, sourceSeekable: Bool
+    ) -> Bool {
+        isDolbyVisionProfile5 && displayTakesHDR10 && !effectiveFormatIsDolbyVision
+            && probeOpened && hasVideoStream && !isLive && sourceSeekable
+    }
+
+    /// The software host's own guard (every build of one, rebuilds included): a Profile 5 source whose host
+    /// has no Profile 5 plan would show raw IPT, so the host is refused. `softwarePathCannotRepresent` with
+    /// the session's state, which a reload judges the same way (`decodePathRefusal`).
+    nonisolated static func softwareHostCannotRepresentDolbyVision(
+        codecID: AVCodecID, sourceDVProfile: Int?, rpuProfile: Int?, blCompatID: Int?,
+        baseLayerOnly: Bool, baseLayerPresentable: Bool, hostPlanIsProfile5: Bool
+    ) -> Bool {
+        VideoRoutingPolicy.softwarePathCannotRepresent(
+            codecID: codecID,
+            dvProfile: DolbyVisionRecordAudit.correctedProfile(record: sourceDVProfile, rpu: rpuProfile) ?? sourceDVProfile,
+            dvBlCompatID: blCompatID,
+            presentsDolbyVisionBaseLayer: baseLayerOnly && baseLayerPresentable,
+            reconstructsDolbyVisionProfile5: hostPlanIsProfile5)
+    }
+
     func videoProcessingRouteDecision(
         options: LoadOptions, videoStream: UnsafeMutablePointer<AVStream>?, dvProfile: Int?,
-        displayTakesHDR10: Bool, wirelessAirPlayRoute: Bool, demuxedAudioLive: Bool
+        displayTakesHDR10: Bool, displayTakesDolbyVision: Bool = false,
+        isDolbyVisionProfile5: Bool = false, dolbyVisionIPT: FrameIPTParams? = nil,
+        hardwareDecodesHEVC: Bool = true,
+        wirelessAirPlayRoute: Bool, demuxedAudioLive: Bool
     ) -> VideoProcessingRouteDecision {
         guard options.videoProcessing != nil else { return .notTaken(.preferenceOff) }
 
@@ -75,6 +131,8 @@ extension AetherEngine {
             displayTakesHDR10: displayTakesHDR10, declared: declared, width: width, height: height,
             isFourTwoZero: isFourTwoZero, wirelessAirPlayRoute: wirelessAirPlayRoute,
             demuxedAudioLive: demuxedAudioLive,
+            isDolbyVisionProfile5: isDolbyVisionProfile5, dolbyVisionIPT: dolbyVisionIPT,
+            hardwareDecodesHEVC: hardwareDecodesHEVC, displayTakesDolbyVision: displayTakesDolbyVision,
             stageFailedEarlier: { VideoProcessingFailureMemory.contains($0, frameRate: frameRate) })
     }
 
@@ -147,15 +205,58 @@ extension AetherEngine {
         activeVideoProcessing = status
         sourceVideoProcessingDisabled = status
         VideoProcessingFailureMemory.record(plan, frameRate: anyFrameRate ? nil : sourceVideoProcessingFrameRate)
+        // A Profile 5 plan asks for its one native reload here, whichever event (a disable, or frames without
+        // RPU parameters) got here first; a second one finds the flag set and stops.
+        if plan.ipt {
+            guard !profile5NativeFallbackRequested else { return }
+            profile5NativeFallbackRequested = true
+        }
         // The upscaler's rule, for the same reasons: a URL VOD session the processing alone moved.
         guard Self.upscaleDisableReturnsToNative(
             softwareOnlyForUpscale: sourceSoftwareOnlyForVideoProcessing, isCustomSource: isCustomSource,
             isLive: loadedOptions.isLive)
-        else { return }
+        else {
+            // No native return exists and the dropped frames would freeze the picture silently: say so, as
+            // the load's own Profile 5 fail-fast does.
+            if plan.ipt {
+                EngineLog.emit("[VideoProcessing] Dolby Vision Profile 5 conversion stopped and the session "
+                               + "cannot return to the native route", category: .engine)
+                publishError(.dolbyVisionRequiresHardware,
+                             "Dolby Vision Profile 5 requires a hardware playback path on this device")
+            }
+            return
+        }
         guard upscaleNativeReturnOwed != loadGeneration else { return }
         upscaleNativeReturnOwed = loadGeneration
         nativeReturnOwedBy = "[VideoProcessing] processing"
         settleOwedUpscaleNativeReturn()
+    }
+
+    /// Frames without RPU parameters, since the last seek or flush, at which a Profile 5 conversion hands over.
+    nonisolated static let profile5ParamlessFrameLimit = 48
+
+    /// Whether a Dolby Vision Profile 5 conversion hands the session to the native route: the plan is an
+    /// IPT one and its processing has switched itself off, or its frames have kept lacking RPU parameters.
+    nonisolated static func profile5FallbackNeeded(
+        plan: VideoProcessingPlan, disabled: Bool, framesWithoutParams: Int
+    ) -> Bool {
+        plan.ipt && (disabled || framesWithoutParams >= profile5ParamlessFrameLimit)
+    }
+
+    /// The tap reported frames without parameters. Records the plan in the failure memory, so the reload's
+    /// route decision is `.stageFailedEarlier`, and owes the same URL VOD return to native a disable owes
+    /// (`settleOwedUpscaleNativeReturn`, which calls `reloadAtCurrentPosition()` and so re-runs `load()`;
+    /// never a software-host rebuild, which refuses a Profile 5 host without a plan). Once per session.
+    func handleProfile5ParamsStarved(framesWithoutParams: Int) {
+        guard let plan = sourceVideoProcessingPlan, sourceVideoProcessingDisabled == nil,
+              !profile5NativeFallbackRequested,
+              Self.profile5FallbackNeeded(plan: plan, disabled: false, framesWithoutParams: framesWithoutParams)
+        else { return }
+        EngineLog.emit("[VideoProcessing] Dolby Vision Profile 5 frames lack RPU parameters "
+                       + "(\(framesWithoutParams) frames): handing over to the native route", category: .engine)
+        // The disable publishes the status, records the plan (no frame rate: this is no overrun) and owes
+        // the URL VOD return, and sets `sourceVideoProcessingDisabled`, which stops a later disable event.
+        latchVideoProcessingDisabled(reason: "RPU parameters missing", anyFrameRate: true, plan: plan)
     }
 
     /// The FEL-to-HDR10 side of `wireVideoProcessingStatus`: the FEL stage `host`'s load built reports

@@ -2618,6 +2618,26 @@ extension AetherEngine {
             await activateRendererAudioSession(audioSourceStreamIndex: audioSourceStreamIndex)
             try checkLoadCurrent(generation)
         }
+        let processingRebuild = VideoProcessingRouteDecision.forRebuild(
+            sessionPlan: sourceVideoProcessingPlan, optionOn: loadedOptions.videoProcessing != nil,
+            disabled: sourceVideoProcessingDisabled)
+        // Every software host, a rebuild included: IPT-PQ-c2 shown without its plan is green and purple, and a
+        // rebuild can hand the host no plan (the processing switched itself off, or the option went off).
+        if Self.softwareHostCannotRepresentDolbyVision(
+            codecID: lastDetectedVideoCodec, sourceDVProfile: sourceDVProfile,
+            rpuProfile: sourceDolbyVisionRPUProfile, blCompatID: sourceDVBLCompatID,
+            baseLayerOnly: loadedOptions.dolbyVisionHandling == .baseLayerOnly,
+            baseLayerPresentable: sourceDolbyVisionBaseLayerPresentable,
+            hostPlanIsProfile5: processingRebuild.plan?.ipt == true) {
+            let profileLabel = lastDetectedVideoCodec == AV_CODEC_ID_AV1 ? "10.0" : "5"
+            EngineLog.emit(
+                "[AetherEngine] software host for a Dolby Vision Profile \(profileLabel) source without a Profile 5 plan; "
+                + "IPT-PQ-c2 would render green/purple, failing fast (#176)",
+                category: .engine)
+            publishError(.dolbyVisionRequiresHardware,
+                         "Dolby Vision Profile \(profileLabel) requires a hardware playback path on this device")
+            throw AetherEngineError.dolbyVisionUnplayableOnSoftwarePath(profile: profileLabel)
+        }
         // Drop the previous session's sinks BEFORE anything wires this one's. Standing further down,
         // between two groups of `.store(in:)` calls, this cancelled everything wired above it: the
         // SW-PiP cue mirror never delivered a cue after the frame compositor was armed. Both halves
@@ -2638,9 +2658,6 @@ extension AetherEngine {
         host.stripsHDR10Plus = loadedOptions.hdr10PlusHandling == .strip
         host.upscalePlan = upscaleRebuild.plan
         host.upscaleSizePolicy = UpscaleSizePolicy(loadedOptions)
-        let processingRebuild = VideoProcessingRouteDecision.forRebuild(
-            sessionPlan: sourceVideoProcessingPlan, optionOn: loadedOptions.videoProcessing != nil,
-            disabled: sourceVideoProcessingDisabled)
         host.videoProcessingPlan = processingRebuild.plan
         // The FEL-to-HDR10 plan stays for the session: a disable latches the outgoing decoder to the
         // base layer instead of refusing the route, so a rebuilt host re-arms the stage on a fresh one.
@@ -2690,6 +2707,12 @@ extension AetherEngine {
             Task { @MainActor in
                 guard let self, let host, self.softwareHost === host else { return }
                 self.handleHDR10PlusDetected()
+            }
+        }
+        host.onIPTParamsStarved = { [weak self, weak host] framesWithoutParams in
+            Task { @MainActor in
+                guard let self, let host, self.softwareHost === host else { return }
+                self.handleProfile5ParamsStarved(framesWithoutParams: framesWithoutParams)
             }
         }
         host.onDecodedVideoFormat = { [weak self, weak host] format in

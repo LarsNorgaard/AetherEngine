@@ -231,6 +231,32 @@ public enum DolbyVisionRecordAudit {
         }
     }
 
+    #if DualLayerDolbyVision
+    /// Walks the first video packets of an open demuxer for the first RPU of a Profile 5 source and parses
+    /// its picture parameters (the load's source peak for the Profile 5 route). nil when no packet in the
+    /// budget carries a usable one, which plays the source native as before.
+    ///
+    /// The same walk, ceilings and caller duty as `probeEnhancementLayerType`: it takes the session's own
+    /// probe demuxer, so the caller rewinds it afterwards.
+    static func probeFirstIPTParams(
+        demuxer: Demuxer, streamIndex: Int32, packetBudget: Int = auditPacketBudget,
+        byteBudget: Int64 = Int64(walkByteBudget)
+    ) -> DolbyVisionIPTParams? {
+        walkVideoPackets(
+            demuxer: demuxer, streamIndex: streamIndex,
+            packetBudget: packetBudget, byteBudget: byteBudget
+        ) { packet, framing in
+            guard let data = packet.pointee.data, packet.pointee.size > 2 else { return nil }
+            var parsed: DolbyVisionIPTParams?
+            A53SEIParser.forEachNAL(data, Int(packet.pointee.size), framing) { nal, len in
+                guard parsed == nil, len > 2, (nal[0] >> 1) & 0x3F == nalTypeRPU else { return }
+                parsed = DolbyVisionIPTParams.parse(rpuNAL: nal, length: len)
+            }
+            return parsed
+        }
+    }
+    #endif
+
     private static func walkVideoPackets<T>(
         demuxer: Demuxer,
         streamIndex: Int32,

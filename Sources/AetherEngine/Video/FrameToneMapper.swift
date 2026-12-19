@@ -72,7 +72,7 @@ final class FrameToneMapper: @unchecked Sendable {
     /// The target peak the stage maps to, whichever mode it runs in.
     var targetPeakNits: Double {
         switch mode {
-        case .hdr10(let plan): plan.curve.targetPeakNits
+        case .hdr10(let plan): plan.targetPeakNits
 #if DualLayerDolbyVision
         case .fel(let felPlan): felPlan.targetPeakNits
 #endif
@@ -155,6 +155,20 @@ final class FrameToneMapper: @unchecked Sendable {
     private var chainSize: (width: Int, height: Int)?
     /// The source metadata the chain's curve was built from; a frame with other values rebuilds it.
     private var chainSource: HDR10StaticMetadata?
+    /// The `DolbyVisionIPTInput` of a Profile 5 plan's chain (typed loosely: the class exists only with the trait).
+    private var iptInput: AnyObject?
+    private var droppedWithoutParametersNoted = false
+    /// A Profile 5 plan that follows Level 1: which params each frame gets. Nil for any other plan.
+    private var sceneSelector: SceneToneMapSelector?
+    private var sceneLinesLogged = 0
+    /// Scene lines logged per title; a title with many shots would otherwise fill the log.
+    static let sceneLines = 30
+    /// The frame that built a Profile 5 chain holds the decode thread for the chain's setup, not its work:
+    /// it is left out of the overrun window.
+    private var excludeNextFromTiming = false
+    /// How many frames the pipeline driving this stage keeps in flight; the IPT input keeps that many
+    /// parameter slots, so the host hands the same value to its `PipelinedFrameStage`.
+    let pipelineDepth: Int
     private var recentMs: [Double] = []
     private var totalMs = 0.0
     private var timingLinesLogged = 0
@@ -170,8 +184,10 @@ final class FrameToneMapper: @unchecked Sendable {
         set { processLock.lock(); _forcedCommandBufferError = newValue; processLock.unlock() }
     }
 
-    init(plan: VideoProcessingPlan, frameInterval: Double, device: MTLDevice? = MTLCreateSystemDefaultDevice()) {
+    init(plan: VideoProcessingPlan, frameInterval: Double, pipelineDepth: Int = PipelinedFrameStage.defaultDepth,
+         device: MTLDevice? = MTLCreateSystemDefaultDevice()) {
         self.mode = .hdr10(plan)
+        self.pipelineDepth = max(1, pipelineDepth)
         self.device = device
         queue = device?.makeCommandQueue()
         firstStatusOnly = false
@@ -185,6 +201,7 @@ final class FrameToneMapper: @unchecked Sendable {
     /// pass-through gate drops marked frames, so the contract in the type doc holds.
     init(felPlan: DualLayerHDR10Plan, frameInterval: Double, device: MTLDevice? = MTLCreateSystemDefaultDevice()) {
         self.mode = .fel(felPlan)
+        self.pipelineDepth = PipelinedFrameStage.defaultDepth
         self.device = device
         queue = device?.makeCommandQueue()
         firstStatusOnly = true
@@ -196,9 +213,10 @@ final class FrameToneMapper: @unchecked Sendable {
     /// `begin` start to finish on the calling thread. nil means the caller delivers the original
     /// frame — except a dropped FEL frame, which also reads nil here, so production FEL delivery goes
     /// through `begin` and the pipeline's pass-through gate, never this. Tests only, in practice.
-    func process(_ input: CVPixelBuffer, pts: CMTime, carriesHDR10Plus: Bool) -> CVPixelBuffer? {
+    func process(_ input: CVPixelBuffer, pts: CMTime, carriesHDR10Plus: Bool,
+                 ipt: FrameIPTParams? = nil) -> CVPixelBuffer? {
         let start = DispatchTime.now().uptimeNanoseconds
-        switch begin(input, pts: pts, carriesHDR10Plus: carriesHDR10Plus) {
+        switch begin(input, pts: pts, carriesHDR10Plus: carriesHDR10Plus, ipt: ipt) {
         case .passThrough, .later, .drop: return nil
         case let .ready(output): return output
         case let .gpu(work, complete):
@@ -213,10 +231,18 @@ final class FrameToneMapper: @unchecked Sendable {
     /// a marked frame that cannot be mapped is dropped (`.drop`), never passed through: the host's
     /// pipeline delivers it as nothing, and the pass-through gate drops a marked frame whose completion
     /// never mapped it, so neither failure nor overrun delivers an unmapped composed frame.
-    func begin(_ input: CVPixelBuffer, pts: CMTime, carriesHDR10Plus: Bool) -> PipelinedFrameStage.Begun {
+    ///
+    /// `ipt` is this frame's Dolby Vision Profile 5 parameters; it is read for a Profile 5 plan only (nil
+    /// there drops the frame, and is no failure) and ignored for any other. A Profile 5 frame is never
+    /// passed through: as decoded it is IPT, not a picture.
+    func begin(_ input: CVPixelBuffer, pts: CMTime, carriesHDR10Plus: Bool,
+               ipt: FrameIPTParams? = nil) -> PipelinedFrameStage.Begun {
         processLock.lock()
         defer { processLock.unlock() }
-        guard !isDisabled else { return .passThrough }
+        let iptPlan: Bool
+        if case .hdr10(let plan) = mode, plan.ipt { iptPlan = true } else { iptPlan = false }
+        guard !isDisabled else { return iptPlan ? .drop : .passThrough }
+        if iptPlan { return beginIPT(input, pts: pts, ipt: ipt) }
         if carriesHDR10Plus {
             disable(reason: hdr10PlusDisableReason, cause: .hdr10Plus)
             return .passThrough
@@ -315,7 +341,117 @@ final class FrameToneMapper: @unchecked Sendable {
         return (built, status)
     }
 
+    /// A Dolby Vision Profile 5 plan's frame. Caller holds `processLock`. No HDR10+ rule and no PQ check: the
+    /// frame is IPT coded and the chain's input kernel makes it PQ. A frame without parameters is dropped (the
+    /// original is not a picture) and is no GPU failure; so is every frame the stage cannot take.
+    private func beginIPT(_ input: CVPixelBuffer, pts: CMTime, ipt: FrameIPTParams?) -> PipelinedFrameStage.Begun {
+        guard let ipt else {
+            if !droppedWithoutParametersNoted {
+                droppedWithoutParametersNoted = true
+                EngineLog.emit("[VideoProcessing] dropping a Dolby Vision Profile 5 frame without parameters",
+                               category: .swPlayback)
+            }
+            return .drop
+        }
+        if pts.isNumeric {
+            recentPTS = FrameUpscaler.recentPTS(recentPTS, adding: pts.seconds)
+            frameInterval = FrameUpscaler.liveInterval(deltas: FrameUpscaler.framePeriods(recentPTS),
+                                                       configured: configuredInterval)
+        }
+        let format = CVPixelBufferGetPixelFormatType(input)
+        guard format == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
+            || format == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange else {
+            notePassThrough("pixel format \(format) is not 10-bit 4:2:0", verb: "dropping frames")
+            return .drop
+        }
+        let picture = FrameUpscaler.pictureRegion(of: input)
+        guard picture.width % 2 == 0, picture.height % 2 == 0 else {
+            notePassThrough("picture \(picture.width)x\(picture.height) is odd", verb: "dropping frames")
+            return .drop
+        }
+        #if DualLayerDolbyVision
+        do {
+            guard let params = ipt.payload as? DolbyVisionIPTParams else {
+                notePassThrough("the frame's parameters are not Dolby Vision Profile 5 parameters",
+                                verb: "dropping frames")
+                return .drop
+            }
+            let built = try iptChain(width: picture.width, height: picture.height)
+            // Right before this frame's encode, after the pipeline gave it its slot: one set per encode.
+            built.input.setParams(params)
+            if var selector = sceneSelector {
+                let (selection, changed) = selector.select(l1MaxPQ: params.l1MaxPQ)
+                sceneSelector = selector
+                built.chain.setToneMap(selection.params)
+                if changed { logScene(selection, l1MaxPQ: params.l1MaxPQ) }
+            }
+            let (output, work) = try built.chain.encode(input, picture: picture)
+            built.chain.attach(from: input, to: output)
+            lastPassThroughNote = nil
+            let delivered = UncheckedSendable(output)
+            let status = built.status
+            return .gpu(work) { [weak self] holdMs in
+                self?.complete(work, output: delivered.value, status: status, holdMs: holdMs)
+            }
+        } catch {
+            recordFailure(error)
+            return .drop
+        }
+        #else
+        _ = ipt
+        notePassThrough("Dolby Vision Profile 5 reconstruction is not built in", verb: "dropping frames")
+        return .drop
+        #endif
+    }
+
 #if DualLayerDolbyVision
+    private func logScene(_ selection: SceneToneMapSelector.Selection, l1MaxPQ: Double?) {
+        guard sceneLinesLogged < Self.sceneLines else { return }
+        sceneLinesLogged += 1
+        EngineLog.emit(String(format: "[VideoProcessing] P5 scene peak %g nit (L1 max %.4f PQ)%@",
+                              selection.scenePeakNits, l1MaxPQ ?? 0, selection.toneMaps ? "" : ", no tone map"),
+                       category: .swPlayback)
+    }
+
+    /// The Profile 5 chain at this size, built when the size changed. Its curve is the plan's; a plan that
+    /// follows Level 1 swaps the params per frame (`beginIPT`), the kernel and the declared output stay as built.
+    private func iptChain(width: Int, height: Int) throws
+        -> (chain: FrameChain, input: DolbyVisionIPTInput, status: VideoProcessingStatus) {
+        guard case .hdr10(let plan) = mode else { throw FrameToneMapperError.noMetalDevice }
+        let status = VideoProcessingStatus(plan: plan)
+        if let chain, let input = iptInput as? DolbyVisionIPTInput,
+           chainSize.map({ $0 == (width, height) }) == true {
+            return (chain, input, status)
+        }
+        guard let device, let queue else { throw FrameToneMapperError.noMetalDevice }
+        let input = try DolbyVisionIPTInput(device: device, slotCount: pipelineDepth)
+        let stage: any FrameChainStage
+        if let curve = plan.curve {
+            stage = ToneMapStage(curve: curve, source: plan.source)
+        } else {
+            stage = PassThroughStage()
+        }
+        let built = try FrameChain(device: device, queue: queue, sourceWidth: width, sourceHeight: height,
+                                   targetWidth: width, targetHeight: height, stages: [stage], input: input)
+        let rebuilt = chain != nil
+        if sceneSelector == nil, plan.followsLevel1, let curve = plan.curve {
+            sceneSelector = SceneToneMapSelector(curve: curve, followsLevel1: true)
+        }
+        chain = built
+        iptInput = input
+        chainSize = (width, height)
+        excludeNextFromTiming = true
+        EngineLog.emit(String(format: "[VideoProcessing] P5 own conversion: chain %@ for %dx%d, Dolby Vision Profile 5 "
+                              + "(IPT, reshaping + MMR) to PQ, %@%@, %@",
+                              rebuilt ? "rebuilt" : "built", width, height,
+                              plan.curve.map { String(format: "tone map %g nit to %g nit on IPT intensity",
+                                                      $0.sourcePeakNits, $0.targetPeakNits) } ?? "no tone map",
+                              plan.followsLevel1 ? ", following Dolby Vision L1" : "",
+                              built.isRoundTripOnly ? "one kernel" : "two passes"),
+                       category: .swPlayback)
+        return (built, input, status)
+    }
+
     /// One frame on the FEL-to-HDR10 path. Unmarked frames are the base layer and pass through as
     /// decoded, silently: bypassing is this path's designed fallback, and the decoder's summaries
     /// already say why each frame bypassed. Marked frames are composed FEL pixels, graded for the master
@@ -391,16 +527,23 @@ final class FrameToneMapper: @unchecked Sendable {
 
     private func recordSuccess(_ ms: Double, status: VideoProcessingStatus) {
         consecutiveFailures = 0
-        totalMs += ms
-        recentMs.append(ms)
-        if recentMs.count > Self.budgetWindow { recentMs.removeFirst() }
+        let excludedFromTiming = excludeNextFromTiming
+        excludeNextFromTiming = false
+        if !excludedFromTiming {
+            totalMs += ms
+            recentMs.append(ms)
+            if recentMs.count > Self.budgetWindow { recentMs.removeFirst() }
+        }
         stateLock.lock()
         _stats.framesProcessed += 1
-        _stats.meanMs = totalMs / Double(_stats.framesProcessed)
-        _stats.maxMs = max(_stats.maxMs, ms)
+        if !excludedFromTiming {
+            _stats.meanMs = totalMs / Double(max(1, _stats.framesProcessed))
+            _stats.maxMs = max(_stats.maxMs, ms)
+        }
         let frames = _stats.framesProcessed
         stateLock.unlock()
         if let handler = publishDelivered(status) { handler(.processed(status)) }
+        if excludedFromTiming || recentMs.isEmpty { return }
 
         let windowMean = recentMs.reduce(0, +) / Double(recentMs.count)
         if frames % Self.budgetWindow == 0, timingLinesLogged < Self.timingLines {
@@ -435,10 +578,11 @@ final class FrameToneMapper: @unchecked Sendable {
         }
     }
 
-    private func notePassThrough(_ note: String) {
+    /// `verb` is what happens to the frame: a Profile 5 plan drops it, every other plan passes it through.
+    private func notePassThrough(_ note: String, verb: String = "passing frames through") {
         guard note != lastPassThroughNote else { return }
         lastPassThroughNote = note
-        EngineLog.emit("\(logPrefix) passing frames through: \(note)", category: .swPlayback)
+        EngineLog.emit("\(logPrefix) \(verb): \(note)", category: .swPlayback)
     }
 
     /// Records `status` as the last published one when the mode calls for it — every change on the
@@ -457,6 +601,7 @@ final class FrameToneMapper: @unchecked Sendable {
         guard !isDisabled else { return }
         isDisabled = true
         chain = nil
+        iptInput = nil
 #if DualLayerDolbyVision
         if case .fel = mode {
             // First, synchronously: the decoder must stop composing before anything downstream observes

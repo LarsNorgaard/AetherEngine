@@ -12,6 +12,26 @@ the public-API contract.
 
 ### Added
 
+- **A Dolby Vision Profile 5 title plays as HDR10 on a display without Dolby Vision (`LoadOptions.videoProcessing`).**
+  A Profile 5 source has no HDR10 base layer, so a panel that takes HDR10 but not Dolby Vision got
+  AVPlayer's own conversion, with no say over its brightness. With the option on and the
+  `DualLayerDolbyVision` trait built in, the engine now reads the first RPU at load, reconstructs each frame from
+  IPT to PQ BT.2020 on the GPU with its own RPU, tone maps it to `targetPeakNits` on the IPT intensity and shows HDR10.
+  A display that takes Dolby Vision keeps Apple's Dolby Vision, and so does every other Dolby Vision profile. A frame that cannot
+  be converted is dropped, never shown as raw IPT. `VideoProcessingStatus.convertsDolbyVisionProfile5` is true
+  for it. The route needs a URL source and HEVC that VideoToolbox hardware-decodes, and is not taken on macOS.
+  A conversion that switches itself off, or whose frames lack RPU parameters for 48 in a row, hands the session
+  over to the native route: it reloads at the current position once, and plays Apple's own conversion.
+- **Dolby Vision Profile 5 to HDR10 follows each scene's own peak.** The tone curve was fixed for the whole
+  title, so a dim scene was rolled off as if it were the brightest one. The engine now reads the RPU's Level 1
+  `max_pq` per frame: a scene at or below the display's peak passes unchanged, and a brighter one is mapped from
+  its own peak. The title's peak stays the ceiling, and the published `VideoProcessingStatus` does not change
+  from scene to scene (`sourcePeak` is the new `.dolbyVisionL1`). `VideoProcessingOptions.followsDolbyVisionLevel1`
+  (default true) turns it off.
+- **A host can leave Dolby Vision Profile 5 to Apple's decoder while still tone mapping HDR10.** `videoProcessing` took
+  every Profile 5 title on an HDR10 display for the engine's own conversion, with no way to opt out of just that.
+  `VideoProcessingOptions.convertsDolbyVisionProfile5` (default true) false plays Profile 5 native, as without
+  `videoProcessing`; HDR10 titles are tone mapped as before.
 - **Profile 7 FEL plays as HDR10 on an HDR10-only display (FEL-to-HDR10).** With
   `LoadOptions.videoProcessing` set, a Profile 7 FEL load the dual-layer route took composes both
   layers and tone maps each composed frame to `targetPeakNits` with its own per-frame RPU L1 peak

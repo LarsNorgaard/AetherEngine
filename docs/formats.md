@@ -791,6 +791,54 @@ On hardware-AV1 hosts the cross-compatible profiles (10.1, 10.4) are signaled th
 - Measured with a pulse clip (constant pixels under an RPU that alternates): it pulses on an Apple TV 4K (3rd generation, tvOS 27) into an LG CX, and on macOS 27 (M5 Pro), where it composites to within 0.0001 PQ of the same RPU played as HEVC 8.1 through AVPlayer. A null-RPU clip stays steady.
 - Profile 10.0 (no base layer) and 10.4 (its HLG base is unmeasured) keep the plain path.
 
+#### Profile 5 on an HDR10 display
+
+A Profile 5 base layer is IPTPQc2, not YCbCr, so relabelling it does not make it HDR10. Undoing it takes the RPU's own data: the reshaping curves, the `ycc_to_rgb` and `rgb_to_lms` matrices and the mastering range (`source_min_pq`, `source_max_pq`, L6 MaxCLL when present). With the `DualLayerDolbyVision` trait, `DolbyVisionIPTParams` parses these from one RPU. Its `reconstructPQ` turns base-layer codes into PQ-coded BT.2020 RGB in these steps:
+
+1. Reshape each component with its curve.
+2. Remove the neutral offset.
+3. Apply `ycc_to_rgb`, which gives PQ-coded LMS.
+4. Apply the PQ EOTF.
+5. Apply `lms_to_rgb * rgb_to_lms` in linear light.
+6. Apply the PQ OETF.
+
+It is the CPU reference a GPU kernel has to match. It applies no tone map unless the caller gives it the curve (`toneMap:`), which the tests do to match the GPU. An RPU whose reshaping curve cannot be parsed is refused rather than shown as raw IPT.
+
+**Where the tone map runs.** The engine maps a Profile 5 picture on the IPT intensity, not on each RGB channel. Before step 3 the BT.2390 curve is applied to I, and the two chroma components are scaled by the same ratio (I' over I), so hue and saturation hold in bright, saturated colours where a per-channel map would shift them. Below the knee the scale is exactly 1 and the picture is unchanged. Afterwards each PQ channel is limited to the curve's top (the roll-off at x = 1), for a saturated colour whose intensity is under the knee while one channel is over the target's peak. The map is part of the input kernel (`dovi_ipt_to_pq_rgb`), in the one-kernel chain and in the two-pass chain alike. HDR10 and HLG sources keep the per-channel map.
+
+**When the engine plays it as HDR10.** With the `DualLayerDolbyVision` trait and `LoadOptions.videoProcessing` on, the load takes the Profile 5 route when all of these hold:
+
+- the source is Dolby Vision Profile 5 HEVC (a record the RPU contradicts, #532, is not Profile 5 here)
+- the display takes HDR10 but not Dolby Vision, and the panel routes as HDR once the load has settled it
+- routing has not already put the title on the software path (`LoadOptions.preferredDecodePath` `.software`): that session has no native route to hand back to, so it fails fast as before
+- the load read a usable first RPU from its own probe demuxer (no second open; it reads at most 16 video packets and rewinds). The RPU gives the source peak, so no container metadata is needed
+- VideoToolbox proves it can hardware-decode the stream (`VTCapabilityProbe.opensHardwareDecoder`)
+- the source is a URL (a custom `IOReader` source keeps its route, because a rebuild of its session cannot carry the plan), 8 or 10-bit 4:2:0, VOD and seekable, not a wireless AirPlay route, and OS 26 or later
+- the platform can observe the display's Dolby Vision support (tvOS, iOS). On macOS that cannot be told, so the route is not taken and Apple's Dolby Vision plays
+
+The session then runs on the software host. Each frame is reconstructed to PQ BT.2020 on the GPU with its own RPU, tone mapped to `targetPeakNits` when the peak is above it, and shown as HDR10. The video is decoded by VideoToolbox (`HardwareVideoDecoder`, never libavcodec), and the RPU of each packet is read as the packet goes in. Interlace handling is off for this session, because Profile 5 is progressive.
+
+**Per-scene peak (Level 1).** The tone curve starts from the title's peak (L6 MaxCLL, else `source_max_pq`). With `VideoProcessingOptions.followsDolbyVisionLevel1` on (the default), each frame instead starts from the peak of its own scene, the RPU's Level 1 `max_pq`:
+
+- A scene whose peak is at or below `targetPeakNits` passes unchanged (identity params, same kernel).
+- A brighter scene gets the BT.2390 curve for its own peak, so it is compressed only as much as it needs.
+- The title's peak is the ceiling, and an RPU without Level 1 uses it.
+- The params change only when Level 1 changes between frames. The declared HDR10 metadata and `VideoProcessingStatus` stay the title's (`sourcePeak` is `.dolbyVisionL1`), so nothing repaints at a scene cut. The log has `[VideoProcessing] P5 scene peak ...` lines, at most 30 per title.
+
+Set it to false to map every frame from the title's peak.
+
+**Leaving it to Apple.** `VideoProcessingOptions.convertsDolbyVisionProfile5` (default true) false skips this route for Profile 5: the title plays native, as without `videoProcessing`, and Apple's decoder handles it. HDR10 tone mapping stays on. A host uses it to let a user compare Apple's Dolby Vision against this conversion.
+
+**Kept native.**
+
+- A display that takes Dolby Vision always keeps Apple's Dolby Vision (`[VideoProcessing] not taken (Dolby Vision source)`).
+- Dolby Vision Profile 20, AV1 Profile 10, Profile 7 and Profile 8 keep their usual route.
+- A stream VideoToolbox does not hardware-decode plays native, as without the option. The log says `not taken (VideoToolbox does not hardware-decode this stream)`.
+- A first RPU that cannot be read (or a source that cannot be rewound after the read, or a live source) plays native, as without the option. The log says `not taken (the source declares no mastering display and no MaxCLL)`.
+- With `videoProcessing` nil, or a build without the trait, Profile 5 behaves as before.
+
+**Fallback.** A frame that fails, or that cannot be reconstructed, is dropped and never shown as IPT. If processing then switches itself off, the status carries the reason (`$activeVideoProcessing`) and a URL VOD session that only the processing put on the software path reloads native, see [`videoProcessing`](api.md#videoprocessing). The same reload happens when the conversion cannot get RPU parameters: 48 frames in a row without RPU parameters (counted since the last seek, before the first usable RPU) switch the processing off. The plan is recorded as failed, the frames stop, and the session reloads at the current position once, through `reloadAtCurrentPosition()`, which decides the route again and plays native (`[VideoProcessing] Dolby Vision Profile 5 frames lack RPU parameters`). A custom source or a live session has no such reload and stays frozen.
+
 #### Profile 7
 
 Profile 7 (dual-layer, the common UHD Blu-ray remux profile) is handled according to two options: `LoadOptions.preferDualLayerDolbyVision` (default `false`, so dual-layer composition is opt-in) and `LoadOptions.dolbyVisionHandling`. The dual-layer composer is an optional component, compiled only with the `DualLayerDolbyVision` package trait (off by default, [Installation › Optional components](installation.md#optional-components)). Built without it, `preferDualLayerDolbyVision` changes nothing and every Profile 7 source takes the single-layer conversion.

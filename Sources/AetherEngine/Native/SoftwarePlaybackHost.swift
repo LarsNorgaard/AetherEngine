@@ -262,6 +262,12 @@ final class SoftwarePlaybackHost {
     /// loosely for the same reason as `frameUpscaler`.
     private(set) var frameToneMapper: AnyObject?
 
+    #if DualLayerDolbyVision
+    /// A Dolby Vision Profile 5 plan's per-frame parameters: fed every video packet by the decoder (right
+    /// before it decodes, `reset()` on every flush) and asked for by the frame handler. Nil for any other plan.
+    private(set) var iptFrameTap: DolbyVisionIPTFrameTap?
+    #endif
+
     /// AE#957: the queue the upscaler or the tone map runs in, two frames on the GPU at once. Nil when no
     /// GPU stage wraps the frame handler. Settled after every decoder flush or drain (`settleFramePipeline`).
     private(set) var framePipeline: PipelinedFrameStage?
@@ -309,6 +315,11 @@ final class SoftwarePlaybackHost {
 
     /// #800: every hold of the clock by the preroll and its end, forwarded from `AudioOutput`, off-main.
     nonisolated(unsafe) var onClockHoldTransition: (@Sendable (AudioOutput.PrerollTransition) -> Void)?
+
+    /// A Dolby Vision Profile 5 plan's frames kept lacking RPU parameters: fires once per host, off-main, with the
+    /// count of frames without parameters since the tap's last reset. Hooked by `AetherEngine` to hand the session
+    /// over to the native route. Never fires without the `DualLayerDolbyVision` trait.
+    nonisolated(unsafe) var onIPTParamsStarved: (@Sendable (Int) -> Void)?
 
     /// AE#658: forwarded from the video decoder, off-main.
     nonisolated(unsafe) var onDecodedVideoFormat: (@Sendable (DecodedVideoFormat) -> Void)?
@@ -1526,6 +1537,27 @@ final class SoftwarePlaybackHost {
         }
     }
 
+    /// A Dolby Vision Profile 5 plan reads each frame's RPU from its own packet. The hook is the decoder's
+    /// own `decode(packet:)` (after its epoch check) and `flush()`, the one place every video packet of
+    /// this host passes in decode order, whichever decoder `selectVideoDecoder` chose. Other plans and a
+    /// build without the trait leave the decoders untouched.
+    private func installIPTFrameTap(stream: UnsafeMutablePointer<AVStream>) {
+        #if DualLayerDolbyVision
+        iptFrameTap = nil
+        (videoDecoder as? SoftwareVideoDecoder)?.iptFrameTap = nil
+        (videoDecoder as? HardwareVideoDecoder)?.iptFrameTap = nil
+        guard videoProcessingPlan?.ipt == true, !Self.isDualLayer(videoDecoder) else { return }
+        let codecpar = stream.pointee.codecpar
+        let framing = A53SEIParser.nalFraming(
+            codec: .hevc, extradata: codecpar?.pointee.extradata,
+            size: Int(codecpar?.pointee.extradata_size ?? 0))
+        let tap = DolbyVisionIPTFrameTap(framing: framing)
+        iptFrameTap = tap
+        (videoDecoder as? SoftwareVideoDecoder)?.iptFrameTap = tap
+        (videoDecoder as? HardwareVideoDecoder)?.iptFrameTap = tap
+        #endif
+    }
+
     /// #846: `handler` wrapped in the upscale stage when a plan is set and a stage builds, else unchanged.
     /// Never for the dual-layer decoder (FEL sources are HDR and refused upstream).
     /// #957: the picture processing stage the same way for its own plan (HDR10 only, so never both).
@@ -1571,8 +1603,31 @@ final class SoftwarePlaybackHost {
                 let stage = FrameToneMapper(plan: plan, frameInterval: interval)
                 frameToneMapper = stage
                 let strips = stripsHDR10Plus
-                let pipeline = makeFramePipeline(handler) { buffer, pts, hdr10Plus in
-                    stage.begin(buffer, pts: pts, carriesHDR10Plus: hdr10Plus != nil && !strips)
+                #if DualLayerDolbyVision
+                let tap = plan.ipt ? iptFrameTap : nil
+                let starvation = IPTStarvationLatch()
+                #endif
+                // @Sendable so the closure is not MainActor isolated: it runs on the decoder's callback thread, and
+                // an isolated closure that captures `self` traps there in Swift's executor check.
+                let pipeline = makeFramePipeline(handler, depth: stage.pipelineDepth, dropsFailedFrames: plan.ipt) { @Sendable [weak self] buffer, pts, hdr10Plus in
+                    #if DualLayerDolbyVision
+                    // Once the engine has been told the conversion is starved, no further frame is enqueued: the
+                    // session is about to reload on the native route.
+                    if starvation.isReported { return .drop }
+                    // A frame the tap has no parameters for is dropped by the stage (never shown as IPT).
+                    let params = tap?.params(forPTS: pts)
+                    if params == nil, let tap {
+                        let missing = tap.framesWithoutParams
+                        if missing >= AetherEngine.profile5ParamlessFrameLimit, starvation.report() {
+                            self?.onIPTParamsStarved?(missing)
+                            return .drop
+                        }
+                    }
+                    let ipt = params.map { FrameIPTParams($0) }
+                    return stage.begin(buffer, pts: pts, carriesHDR10Plus: hdr10Plus != nil && !strips, ipt: ipt)
+                    #else
+                    return stage.begin(buffer, pts: pts, carriesHDR10Plus: hdr10Plus != nil && !strips)
+                    #endif
                 }
                 framePipeline = pipeline
                 return pipeline.frameHandler
@@ -1612,11 +1667,14 @@ final class SoftwarePlaybackHost {
     /// because at delivery the demux loop may already read packets of the next position.
     private func makeFramePipeline(
         _ handler: @escaping DecodedFrameHandler,
+        depth: Int = PipelinedFrameStage.defaultDepth,
+        dropsFailedFrames: Bool = false,
         passThroughCopy: @escaping (CVPixelBuffer) -> CVPixelBuffer? = { $0 },
         takeHold: @escaping (CVPixelBuffer) -> AnyObject? = { _ in nil },
         begin: @escaping (CVPixelBuffer, CMTime, Data?) -> PipelinedFrameStage.Begun
     ) -> PipelinedFrameStage {
-        PipelinedFrameStage(stamp: { [weak self] in self?.decodeGeneration ?? 0 },
+        PipelinedFrameStage(depth: depth, dropsFailedGPUFrames: dropsFailedFrames,
+                            stamp: { [weak self] in self?.decodeGeneration ?? 0 },
                             isCurrent: { [weak self] generation in self?.seekGeneration == generation },
                             deliver: handler, passThroughCopy: passThroughCopy, takeHold: takeHold, begin: begin)
     }
@@ -1704,12 +1762,13 @@ final class SoftwarePlaybackHost {
         // A Profile 7 FEL session on a freshly opened demuxer (the load's probe completes its own) still
         // has the empty hvcC of an in-band-parameter-set source: complete it, or the verdict below sends
         // the stream to libavcodec and the enhancement layer is never composed. No-op otherwise.
+        // A Profile 5 plan needs the same completion: HardwareVideoDecoder builds from the hvcC alone.
         if !isLive,
            Self.shouldUseDualLayerDecoder(
                dvProfile: configuredDVProfile ?? AetherEngine.dvProfile(stream: vStream),
                elType: elType,
                preferDualLayerDolbyVision: preferDualLayerDolbyVision,
-               dolbyVisionHandling: dolbyVisionHandling) {
+               dolbyVisionHandling: dolbyVisionHandling) || videoProcessingPlan?.ipt == true {
             // A split source's enhancement layer joins the video packets (a no-op once the load joined it).
             dem.enableDolbyVisionEnhancementLayerJoin()
             let vIdx = dem.videoStreamIndex
@@ -1730,7 +1789,10 @@ final class SoftwarePlaybackHost {
         if let codecpar = vStream.pointee.codecpar,
            codecpar.pointee.codec_id == AV_CODEC_ID_VP9
             || (codecpar.pointee.codec_id == AV_CODEC_ID_HEVC
-                && VTCapabilityProbe.hardwareDecodeVerdict(codecpar: codecpar).opensHardwareDecoder) {
+                // A Profile 5 plan is HardwareVideoDecoder's alone: the load only takes it when VideoToolbox
+                // opens the stream, and a failed open is an error, never a libavcodec fallback.
+                && (videoProcessingPlan?.ipt == true
+                    || VTCapabilityProbe.hardwareDecodeVerdict(codecpar: codecpar).opensHardwareDecoder)) {
             videoDecoder.close()
             let dvProfile = configuredDVProfile ?? AetherEngine.dvProfile(stream: vStream)
             let chosen = selectVideoDecoder(
@@ -1831,7 +1893,9 @@ final class SoftwarePlaybackHost {
         // Flip display layer into HDR mode before frames arrive; without this preferredDynamicRange stays .standard and PQ/HLG renders desaturated.
         if let codecpar = vStream.pointee.codecpar {
             let trc = codecpar.pointee.color_trc
+            // A Profile 5 plan's frames leave the tone mapper as PQ, though the stream's VUI names no transfer.
             let sourceIsHDR = trc == AVCOL_TRC_SMPTE2084 || trc == AVCOL_TRC_ARIB_STD_B67
+                || videoProcessingPlan?.ipt == true
             // An RPU on the frame is what makes the system present Dolby Vision rather than the PQ base:
             // the dual-layer route attaches the composed frame's (unless its HDR10 output strips them),
             // and either AV1 decoder a 10.1's.
@@ -1893,6 +1957,7 @@ final class SoftwarePlaybackHost {
         let stagedFrameRate = deinterlaceConfig.inverseTelecine
             ? deinterlaceConfig.sourceFrameRate.framesPerSecond.map { $0 * 0.8 }
             : AetherEngine.detectFrameRate(stream: vStream)
+        installIPTFrameTap(stream: vStream)
         let onFrame = upscaledFrameHandler(baseOnFrame, decoder: videoDecoder, frameRate: stagedFrameRate)
         Self.prepareForPlayback(videoDecoder)
 
@@ -2283,7 +2348,7 @@ final class SoftwarePlaybackHost {
         return EmbeddedSubtitleDecoder(stream: stream,
                                        sourceVideoWidth: w > 0 ? w : 1920,
                                        sourceVideoHeight: h > 0 ? h : 1080,
-                                       sourceIsPQ: vpar?.pointee.color_trc == AVCOL_TRC_SMPTE2084,
+                                       sourceIsPQ: vpar?.pointee.color_trc == AVCOL_TRC_SMPTE2084 || videoProcessingPlan?.ipt == true,
                                        preserveASSMarkup: preserveASSMarkupForSubtitleTap,
                                        teletextPage: teletextPageForSubtitleTap)
     }
@@ -5975,3 +6040,22 @@ final class SoftwareResidentRangePublication {
         return task
     }
 }
+
+#if DualLayerDolbyVision
+/// One-shot latch for the Profile 5 starvation report: the first caller of `report()` gets true, every later
+/// one false, and `isReported` is what the frame closure reads to stop enqueuing.
+final class IPTStarvationLatch: @unchecked Sendable {
+    private let lock = NSLock()
+    private var reported = false
+
+    var isReported: Bool { lock.withLock { reported } }
+
+    func report() -> Bool {
+        lock.withLock {
+            if reported { return false }
+            reported = true
+            return true
+        }
+    }
+}
+#endif

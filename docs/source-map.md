@@ -216,6 +216,7 @@ Notes:
 | --- | --- |
 | `A53ReorderBuffer.swift` | Decode-to-presentation reorder for SEI caption groups (#131). |
 | `A53SEIParser.swift` | A53/GA94 cc_data extraction from H.264/HEVC SEI NALs (#131). |
+| `DolbyVisionIPTFrameTap.swift` | `DualLayerDolbyVision` trait: reads each Profile 5 packet's RPU as it goes to the decoder and keeps the parameters by PTS (64 keys), so the tone mapper gets its frame's own; a frame without its own gets the last good set, none before the first. |
 | `DualLayerPictureAlignment.swift` | Software FEL path (`DualLayerDolbyVision` trait): pairs each EL picture with the base picture of the same display slot (POC), falling back to access-unit pairing (#702). |
 | `FrameSideDataRing.swift` | Software FEL path (`DualLayerDolbyVision` trait): fixed ring of per-frame RPU parameters, display metadata and tone-map values, keyed by timestamp (#702). |
 | `DualLayerFrameToneMapMetadata.swift` | Software FEL path (`DualLayerDolbyVision` trait): per-frame L1 plus source_max_pq tone-map metadata, its source-peak selection, and the non-propagating buffer marker that binds it to its composed frame. |
@@ -672,6 +673,7 @@ Notes:
 | `DolbyVisionRecordAudit.swift` | AE#532: what a DV source's own RPU says about the profile its container record claims. |
 | `DoviRpuGuard.swift` | CRC-checks every RPU before libdovi (built panic=abort) parses it. |
 | `DoviDmDigest.swift` | `DualLayerDolbyVision` trait: a field-by-field reading of one RPU's display-management metadata, for comparing two. |
+| `DolbyVisionIPTParams.swift` | `DualLayerDolbyVision` trait: a Profile 5 RPU's reshaping, IPT colour matrices and mastering range, and the CPU reference that turns base-layer codes into PQ-coded BT.2020 RGB. |
 | `DoviDmPassthroughProbe.swift` | `DualLayerDolbyVision` trait: checks that composed frames keep the source RPU's display metadata (`aetherctl dmpass`). |
 | `DoviFrameDump.swift` | `DualLayerDolbyVision` trait: one FEL frame composed with and without its residual (`aetherctl elframe`). |
 | `DoviResidualSurvey.swift` | `DualLayerDolbyVision` trait: what a title's enhancement layer does to luma at sampled frames (`aetherctl elsurvey`). |
@@ -686,7 +688,7 @@ Notes:
 | `IFramePayloadCache.swift` | AE#682: byte-capped on-disk cache of keyframe payloads read for the rendition. |
 | `FrameUpscaler.swift` | The per-frame upscale stage (#846): VT super resolution then Lanczos for SD, line art, Lanczos, with overrun fallback (`MLCostMemory`, `MLRefusalMemory`). Switches to a windowed stage under a fill zoom and parks the whole-frame one meanwhile (Sodalite#118). `UpscaleBenchmarkStage` builds the same stage for the benchmark. |
 | `PipelinedFrameStage.swift` | AE#957: runs a per-frame GPU stage with two frames in flight, delivered in decode order; `settle()` delivers them after a decoder flush; `.drop` frees a frame's slot without delivering it. Also runs the software decoder's 10-bit AV1 conversion. `EncodedGPUWork` is one frame's uncommitted command buffer. |
-| `FrameToneMapper.swift` | #957: the per-frame picture processing stage: a frame chain with the tone map, rebuilt for a frame's own metadata, with the overrun and HDR10+ switch-off. In FEL mode it maps composed FEL frames with their per-frame RPU peaks through one retargeted chain, and drops what it cannot map. |
+| `FrameToneMapper.swift` | #957: the per-frame picture processing stage: a frame chain with the tone map, rebuilt for a frame's own metadata, with the overrun and HDR10+ switch-off. In FEL mode it maps composed FEL frames with their per-frame RPU peaks through one retargeted chain, and drops what it cannot map. For a Profile 5 plan, the IPT input in place of the YCbCr conversion (`FrameIPTParams` carries a frame's parameters). |
 | `BT2390ToneCurve.swift` | AE#957: the BT.2390 tone curve from a source peak to a target peak on PQ values (the CPU reference), the PQ conversions, which source value sets the peak (`ToneMapSourcePeak`), and the curve's shader parameters. |
 | `FrameChainOutput.swift` | AE#957: `FrameChainColorVolume`, the colour volume a frame chain stage declares for its output, and the attachments a chain's output buffer carries (the source's, minus its geometry, with the declared HDR10 metadata). |
 | `UpscaleRouteDecision.swift` | Whether and how a load upscales: source geometry, the plan, which scaler each source size gets (`UpscaleSizePolicy`), and process-wide failure and cost memory. `windowPlan` is the plan under a fill zoom: one Lanczos-3 pass from the visible part to the screen pixels it covers (Sodalite#118). |
@@ -726,6 +728,8 @@ The `Dovi*` files build only with the `DualLayerDolbyVision` trait.
 | `DoviFelComposer.swift` | BL + EL + RPU composition: pipelines compiled at runtime, pooled P010 output, `composeAsync` bounded at `maxFramesInFlight` with completions on its own serial queue; RPU → `DoviMetalParams` parsing. |
 | `DoviShaderSource.swift` | Luma / chroma compose kernels (reshaping, inverse NLQ, bilinear EL upsampling, ordered dither) and the ABI layout probe, compiled at runtime. |
 | `DoviMetalParams.swift` | Swift mirror of the kernel parameter structs and their byte-exact serializer. |
+| `DolbyVisionIPTShaderSource.swift` | `DualLayerDolbyVision` trait: the Profile 5 input kernels, `dovi_ipt_to_pq_rgb` (reshaping from a per-frame table or the scalar `dovi_ipt_eval_mmr`, IPT to PQ-coded BT.2020 RGB with fast `powr`) and the fused `dovi_ipt_round_trip` (that, an optional tone map and the P010 output in one pass), compiled at runtime with the composer's source and `FrameChainShaderSource.helpers`. |
+| `DolbyVisionIPTInput.swift` | `DualLayerDolbyVision` trait: `DolbyVisionIPTInput`, the `FrameChainInput` that runs those kernels in place of the chain's YCbCr to RGB conversion (or fused with the output, `encodeRoundTrip`), with per-frame parameter, MMR and reshaping-table buffers (two in flight; `fillReshapeLut` builds the tables). |
 
 Notes:
 

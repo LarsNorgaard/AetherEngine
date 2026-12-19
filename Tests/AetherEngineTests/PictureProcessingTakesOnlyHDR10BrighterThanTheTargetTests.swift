@@ -47,7 +47,7 @@ struct PictureProcessingTakesOnlyHDR10BrighterThanTheTargetTests {
         let declared = HDR10StaticMetadata(maxCLL: 1200, maxFALL: 300, masteringPeakNits: 4000, masteringMinNits: 0.005)
         let plan = try #require(Self.decide(declared: declared).plan)
         #expect(plan.sourcePeak == .maxCLL)
-        #expect(plan.curve.sourcePeakNits == 1200)
+        #expect(plan.curve?.sourcePeakNits == 1200)
     }
 
     /// Each exit, with every earlier check passing, so the order is pinned too.
@@ -119,10 +119,10 @@ struct PictureProcessingTakesOnlyHDR10BrighterThanTheTargetTests {
         #expect(none.plan == nil && none.status == nil)
     }
 
+    /// The failure memory is a process-wide global and suites run in parallel: no `reset()` (it would
+    /// wipe another suite's entries), and a geometry no other suite uses, so the entries here never meet.
     @Test func issue957ATitleThatGaveUpStaysNativeForTheProcess() throws {
-        VideoProcessingFailureMemory.reset()
-        defer { VideoProcessingFailureMemory.reset() }
-        let plan = try Self.plan()
+        let plan = try #require(Self.decide(width: 2561, height: 1441).plan)
         // An overrun at 59.94 blocks that rate and faster, not a 24 fps title of the same size.
         VideoProcessingFailureMemory.record(plan, frameRate: 59.94)
         #expect(VideoProcessingFailureMemory.contains(plan, frameRate: 59.94))
@@ -131,11 +131,11 @@ struct PictureProcessingTakesOnlyHDR10BrighterThanTheTargetTests {
         #expect(VideoProcessingFailureMemory.contains(plan, frameRate: nil))
         // HDR10+ is kept without a rate: no rate makes the title processable.
         var other = plan
-        other.width = 1920
-        other.height = 1080
+        other.width = 1921
+        other.height = 1081
         VideoProcessingFailureMemory.record(other, frameRate: nil)
         #expect(VideoProcessingFailureMemory.contains(other, frameRate: 23.976))
-        let decision = Self.decide(width: 1920, height: 1080,
+        let decision = Self.decide(width: 1921, height: 1081,
                                    stageFailedEarlier: { VideoProcessingFailureMemory.contains($0, frameRate: 24) })
         #expect(decision == .notTaken(.stageFailedEarlier))
     }

@@ -2762,8 +2762,24 @@ public struct VideoProcessingOptions: Sendable, Equatable {
     /// not tone map a second time. A title whose source peak is at or below it is not processed.
     public var targetPeakNits: Double
 
-    public init(targetPeakNits: Double) {
+    /// For a Dolby Vision Profile 5 title the engine converts for an HDR10 display: map each scene from its
+    /// own peak (the RPU's Level 1 `max_pq`) instead of the whole title's. A scene at or below
+    /// `targetPeakNits` then passes unchanged, and a brighter one is compressed only as much as it needs.
+    /// false maps every frame from the title's peak. No effect on other sources.
+    public var followsDolbyVisionLevel1: Bool = true
+
+    /// Whether the engine itself converts a Dolby Vision Profile 5 title for a display that takes HDR10 but
+    /// not Dolby Vision: IPT-PQ-c2 reconstructed from the RPU (reshaping and MMR) on the GPU, tone mapped on
+    /// IPT intensity, presented as HDR10. false leaves a Profile 5 title to Apple's decoder on the native
+    /// route. HDR10 tone mapping is unaffected. Needs the `DualLayerDolbyVision` trait; without it a
+    /// Profile 5 title always plays native.
+    public var convertsDolbyVisionProfile5: Bool = true
+
+    public init(targetPeakNits: Double, followsDolbyVisionLevel1: Bool = true,
+                convertsDolbyVisionProfile5: Bool = true) {
         self.targetPeakNits = targetPeakNits
+        self.followsDolbyVisionLevel1 = followsDolbyVisionLevel1
+        self.convertsDolbyVisionProfile5 = convertsDolbyVisionProfile5
     }
 }
 
@@ -2784,12 +2800,18 @@ public struct VideoProcessingStatus: Sendable, Equatable {
     public let sourcePeak: ToneMapSourcePeak
     /// The peak the picture is mapped to (`VideoProcessingOptions.targetPeakNits`).
     public let targetPeakNits: Double
+    /// True when the source is Dolby Vision Profile 5 and each frame is first reconstructed from IPT-PQ-c2 to
+    /// PQ BT.2020 RGB, so a display without Dolby Vision shows the real picture as HDR10. `stages` is empty
+    /// when the source peak is at or below the target.
+    public let convertsDolbyVisionProfile5: Bool
     /// Set when the processing switched itself off mid-session (repeated failures, a sustained overrun
     /// of the frame budget, or HDR10+ metadata in the stream); frames are then delivered as decoded.
+    /// A Dolby Vision Profile 5 source drops them instead and reloads on the native route.
     public let disabledReason: String?
 
     init(stages: [VideoProcessingStage], sourcePeakNits: Double, sourcePeak: ToneMapSourcePeak,
-         targetPeakNits: Double, disabledReason: String? = nil) {
+         targetPeakNits: Double, convertsDolbyVisionProfile5: Bool = false, disabledReason: String? = nil) {
+        self.convertsDolbyVisionProfile5 = convertsDolbyVisionProfile5
         self.stages = stages
         self.sourcePeakNits = sourcePeakNits
         self.sourcePeak = sourcePeak
@@ -2799,8 +2821,9 @@ public struct VideoProcessingStatus: Sendable, Equatable {
 
     /// The status of a plan before or without a processed frame.
     init(plan: VideoProcessingPlan, disabledReason: String? = nil) {
-        self.init(stages: [.toneMap], sourcePeakNits: plan.curve.sourcePeakNits, sourcePeak: plan.sourcePeak,
-                  targetPeakNits: plan.curve.targetPeakNits, disabledReason: disabledReason)
+        self.init(stages: plan.curve == nil ? [] : [.toneMap], sourcePeakNits: plan.sourcePeakNits,
+                  sourcePeak: plan.sourcePeak, targetPeakNits: plan.targetPeakNits,
+                  convertsDolbyVisionProfile5: plan.ipt, disabledReason: disabledReason)
     }
 
     /// A processed frame publishes what ran (the first one, and one that rebuilt the curve), unless a
@@ -2816,6 +2839,7 @@ public struct VideoProcessingStatus: Sendable, Equatable {
         let base = current ?? VideoProcessingStatus(plan: plan)
         return VideoProcessingStatus(stages: base.stages, sourcePeakNits: base.sourcePeakNits,
                                      sourcePeak: base.sourcePeak, targetPeakNits: base.targetPeakNits,
+                                     convertsDolbyVisionProfile5: base.convertsDolbyVisionProfile5,
                                      disabledReason: reason)
     }
 

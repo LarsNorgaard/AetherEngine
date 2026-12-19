@@ -922,6 +922,16 @@ final class DocumentedConstantsTests: XCTestCase {
         assertDocumented("once sixteen units agreed", try felDocument())
     }
 
+    func testProfile5RpuProbeBudgetMatchesDocumentation() throws {
+        XCTAssertEqual(DolbyVisionRecordAudit.auditPacketBudget, 16)
+        assertDocumented("reads at most 16 video packets", try documentation())
+    }
+
+    func testProfile5ParamlessFrameLimitMatchesDocumentation() throws {
+        XCTAssertEqual(AetherEngine.profile5ParamlessFrameLimit, 48)
+        assertDocumented("48 frames in a row without RPU parameters", try documentation())
+    }
+
     // MARK: - Projection (docs/api.md, Projection)
 
     func testFrontHalfBoundToleranceMatchesDocumentation() throws {

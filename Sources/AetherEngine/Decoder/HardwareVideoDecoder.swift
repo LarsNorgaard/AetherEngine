@@ -99,6 +99,11 @@ final class HardwareVideoDecoder: VideoDecodingPipeline, @unchecked Sendable {
     private var session: VTDecompressionSession?
     private var formatDescription: CMVideoFormatDescription?
     private var timeBase: AVRational = AVRational(num: 1, den: 90000)
+
+    #if DualLayerDolbyVision
+    /// Set by the host before open for a Dolby Vision Profile 5 plan; see `SoftwareVideoDecoder.iptFrameTap`.
+    var iptFrameTap: DolbyVisionIPTFrameTap?
+    #endif
     private var width: Int32 = 0
     private var height: Int32 = 0
     private var codecName = "HEVC"
@@ -411,9 +416,10 @@ final class HardwareVideoDecoder: VideoDecodingPipeline, @unchecked Sendable {
         self.colorPrimaries = ColorAttachments.primaries(codecpar.pointee.color_primaries)
         self.colorTransfer = ColorAttachments.transfer(codecpar.pointee.color_trc)
         self.colorMatrix = ColorAttachments.matrix(codecpar.pointee.color_space)
-        let pixelFormat: OSType = use10Bit
-            ? kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
-            : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+        let pixelFormat = Self.outputPixelFormat(
+            tenBit: use10Bit,
+            keepsFullRange: codecpar.pointee.color_range == AVCOL_RANGE_JPEG
+                && FrameDecodeContext.isDVNoBaseLayer(codecpar: UnsafePointer(codecpar)))
 
         let pixelBufferAttrs: NSDictionary = [
             kCVPixelBufferPixelFormatTypeKey: pixelFormat,
@@ -737,6 +743,12 @@ final class HardwareVideoDecoder: VideoDecodingPipeline, @unchecked Sendable {
             if lost, (packet.pointee.flags & AV_PKT_FLAG_KEY) != 0 { onKeyframeWhileLost?() }
             return
         }
+        #if DualLayerDolbyVision
+        // Under the same lock as the epoch check, in decode order: `flush()` takes it to retire the epoch and
+        // reset the tap, so a pre-seek RPU cannot land after the reset. A Profile 5 plan matches each frame to
+        // its RPU by PTS. The parse is tens of microseconds.
+        iptFrameTap?.notePacket(UnsafePointer(packet), timeBase: timeBase)
+        #endif
         lock.unlock()
 
         // Wrap the packet (HEVC length-prefix framing from FFmpeg's matroska demuxer, already the VT-expected format)
@@ -917,6 +929,9 @@ final class HardwareVideoDecoder: VideoDecodingPipeline, @unchecked Sendable {
         if bumpingEpoch {   // AE#492
             epochLock.lock(); _feedEpoch &+= 1; epochLock.unlock()
         }
+        #if DualLayerDolbyVision
+        iptFrameTap?.reset()   // the next frames belong to other packets; under the lock `decode` notes under
+        #endif
         let session = self.session
         lock.unlock()
         guard let session else { return }
@@ -987,6 +1002,13 @@ final class HardwareVideoDecoder: VideoDecodingPipeline, @unchecked Sendable {
         staticHDR10 = values
         staticHDR10KeyFramesLeft = keyFramesToScan
         staticHDR10Lock.unlock()
+    }
+
+    /// The buffer format VideoToolbox decodes into. A Dolby Vision Profile 5 stream in full range keeps it:
+    /// its planes are IPT codes the Profile 5 kernel reads as they are, so a range conversion would bend them.
+    static func outputPixelFormat(tenBit: Bool, keepsFullRange: Bool) -> OSType {
+        guard tenBit else { return kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange }
+        return keepsFullRange ? kCVPixelFormatType_420YpCbCr10BiPlanarFullRange : kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
     }
 
     /// The values known at open, in the format description VideoToolbox decodes with: it then attaches

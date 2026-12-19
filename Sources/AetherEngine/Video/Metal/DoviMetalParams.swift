@@ -53,7 +53,7 @@ struct DoviComposerFlags: OptionSet, Sendable {
 ///
 /// `numPivots < 2` means identity passthrough, which is the fail-safe the parser
 /// installs whenever a curve cannot be trusted.
-struct DoviPolynomialParams: Sendable {
+struct DoviPolynomialParams: Sendable, Equatable {
     static let maxPivots = 9
     static let maxPieces = 8
     /// Serialized size in bytes, asserted against the C struct by `_Static_assert`.
@@ -100,7 +100,7 @@ struct DoviPolynomialParams: Sendable {
 /// Piece count, per-piece order and piece selection live in the matching
 /// ``DoviPolynomialParams``; this block carries only the coefficients, as
 /// `coef[piece][order * 7 + term]` over `[y, u, v, yu, yv, uv, yuv]`.
-struct DoviMmrParams: Sendable {
+struct DoviMmrParams: Sendable, Equatable {
     static let maxPieces = DoviPolynomialParams.maxPieces
     static let coefficientsPerPiece = 21
     static let stride = 4 * (maxPieces + maxPieces * coefficientsPerPiece + 1)
@@ -120,7 +120,7 @@ struct DoviMmrParams: Sendable {
 ///
 /// A zeroed value is the same neutral the C side gets from `memset`: method
 /// ``DoviNlqMethod/linear`` with a zero slope, which produces no residual.
-struct DoviNlqParams: Sendable {
+struct DoviNlqParams: Sendable, Equatable {
     static let stride = 4 * 8
 
     var nlqMethod: DoviNlqMethod = .linear
@@ -151,7 +151,7 @@ struct DoviNlqParams: Sendable {
 /// sub-block's size, and `dovi_layout_probe` reads sentinels back out of the
 /// uploaded bytes on the GPU, so a field added on one side of the ABI cannot go
 /// unnoticed on the other.
-struct DoviMetalParams: Sendable {
+struct DoviMetalParams: Sendable, Equatable {
     var blWidth: UInt32 = 3840
     var blHeight: UInt32 = 2160
     var elWidth: UInt32 = 1920

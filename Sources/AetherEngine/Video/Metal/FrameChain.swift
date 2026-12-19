@@ -37,13 +37,30 @@ final class FrameChain {
     private let kernels: FrameChainKernels
     private let io: MetalFrameIO
     private let stages: [any FrameChainStage]
+    /// Replaces the YCbCr to RGB kernel (`FrameChainInput`); nil is the chain's own conversion.
+    private let inputKernel: (any FrameChainInput)?
     /// Nil when the chain runs as one round-trip kernel (`isRoundTripOnly`).
     private let rgb: MTLTexture?
     /// One kernel from the input planes to the output planes, no RGB texture.
     let isRoundTripOnly: Bool
     /// The tone map the round-trip kernel runs on each sample, when a stage fuses one into it.
     private var roundTripToneMap: FrameChainToneMapParams?
+    /// The tone map an input that maps on its own intensity (`FrameChainInput.toneMapsIntensity`) runs in the
+    /// two-pass chain. Its stage (`absorbedStage`) is then skipped: the per-channel pass would map twice.
+    private var inputToneMap: FrameChainToneMapParams?
+    private let absorbedStage: Int?
     private var outputPools: [OSType: CVPixelBufferPool] = [:]
+
+    /// Replaces the tone map's params for the encodes that follow (a Dolby Vision Profile 5 scene's own
+    /// curve). Only a chain that has a tone map takes it: the kernel variant is fixed at init, so this changes
+    /// the numbers, never whether the map runs. Call it from the thread that serialises `encode` (the tone
+    /// mapper holds its lock across both), once per frame. A frame already encoded is unaffected: both paths
+    /// bind the params with `setBytes`, which copies them into the command buffer when called.
+    func setToneMap(_ params: FrameChainToneMapParams) {
+        if roundTripToneMap != nil { roundTripToneMap = params }
+        if inputToneMap != nil { inputToneMap = params }
+        for case let stage as ToneMapStage in stages { stage.setParams(params) }
+    }
 
     /// The formats the chain reads and writes: 8 and 10-bit bi-planar 4:2:0, video and full range.
     static let supportedFormats: Set<OSType> = [
@@ -53,9 +70,14 @@ final class FrameChain {
 
     /// `fusesRoundTrip: false` keeps the two passes even where one kernel would do; for comparing the two.
     /// `io` is the chain's own texture cache and dispatch; nil makes one for `device`.
+    /// `input` replaces the chain's YCbCr to RGB kernel (a Dolby Vision Profile 5 picture is not YCbCr). Its
+    /// output is always 10-bit video-range BT.2020 PQ, whatever the input buffer carried (`attach` writes the
+    /// tags). The input buffer must be 10-bit. The round trip is fused (input, optional tone map and output
+    /// in one kernel) when the input supports it (`FrameChainInput.supportsRoundTrip`) and the stages allow
+    /// it, exactly as without an input.
     init(device: MTLDevice, queue: MTLCommandQueue, sourceWidth: Int, sourceHeight: Int,
          targetWidth: Int, targetHeight: Int, stages: [any FrameChainStage], fusesRoundTrip: Bool = true,
-         io: MetalFrameIO? = nil) throws {
+         io: MetalFrameIO? = nil, input: (any FrameChainInput)? = nil) throws {
         let kernels: FrameChainKernels
         do {
             kernels = try FrameChainKernels.shared(for: device)
@@ -73,15 +95,26 @@ final class FrameChain {
         self.targetWidth = targetWidth
         self.targetHeight = targetHeight
         self.stages = stages
+        inputKernel = input
         let toneMaps = stages.compactMap(\.fusedToneMap)
-        isRoundTripOnly = fusesRoundTrip && toneMaps.count <= 1
+        isRoundTripOnly = fusesRoundTrip && (input?.supportsRoundTrip ?? true) && toneMaps.count <= 1
             && stages.allSatisfy { $0.isIdentity || $0.fusedToneMap != nil }
             && sourceWidth == targetWidth && sourceHeight == targetHeight
         roundTripToneMap = isRoundTripOnly ? toneMaps.first : nil
+        // An input that maps tone itself takes the first tone map stage when only identity stages precede it.
+        var absorbed: Int?
+        if !isRoundTripOnly, input?.toneMapsIntensity == true {
+            for (i, stage) in stages.enumerated() {
+                if stage.fusedToneMap != nil { absorbed = i; break }
+                if !stage.isIdentity { break }
+            }
+        }
+        absorbedStage = absorbed
+        inputToneMap = absorbed.flatMap { stages[$0].fusedToneMap }
         rgb = isRoundTripOnly ? nil : try Self.texture(device, sourceWidth, sourceHeight)
         var size = (sourceWidth, sourceHeight)
         // The one kernel runs a fused stage's arithmetic itself: nothing to allocate.
-        for (i, stage) in stages.enumerated() where !isRoundTripOnly {
+        for (i, stage) in stages.enumerated() where !isRoundTripOnly && i != absorbed {
             let last = i == stages.count - 1
             size = try stage.prepare(io: io, kernels: kernels, input: size,
                                      finalTarget: last ? (targetWidth, targetHeight) : nil)
@@ -120,6 +153,18 @@ final class FrameChain {
     /// `outputColorVolume`. Callers run it on every buffer `process` returns.
     func attach(from input: CVPixelBuffer, to output: CVPixelBuffer) {
         FrameChainOutputAttachments.carry(from: input, to: output, volume: outputColorVolume)
+        if inputKernel != nil {
+            // The input kernel's picture is PQ-coded BT.2020 whatever the buffer said (Profile 5 buffers carry
+            // no usable tags, or IPT's own), and the output is encoded with the BT.2020 matrix.
+            let tags: [(CFString, CFString)] = [
+                (kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_2020),
+                (kCVImageBufferTransferFunctionKey, kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ),
+                (kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_2020),
+            ]
+            for (key, value) in tags {
+                CVBufferSetAttachment(output, key, value, .shouldPropagate)
+            }
+        }
     }
 
     /// `picture` is the region of `input` the chain scales (the clean aperture), with an even origin.
@@ -151,11 +196,22 @@ final class FrameChain {
             || format == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
         var params = FrameChainColorParams(tenBit: tenBit, videoRange: videoRange, matrix: UpscaleMatrix.of(input),
                                            siting: ChromaSiting.of(input), origin: (picture.x, picture.y))
-        let output = try makeOutput(format: format)
+        var outputFormat = format
+        if inputKernel != nil {
+            // IPT codes are read as they are; the output is 10-bit video-range BT.2020 whatever the input was.
+            guard tenBit else { throw Failure("input kernel needs a 10-bit buffer, got format \(format)") }
+            guard inputKernel?.hasPendingParams == true else { throw Failure("input has no parameters") }
+            params = FrameChainColorParams(tenBit: true, videoRange: true, matrix: .bt2020,
+                                           siting: ChromaSiting.of(input), origin: (picture.x, picture.y))
+            outputFormat = kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
+        }
+        let output = try makeOutput(format: outputFormat)
         let lumaFormat: MTLPixelFormat = tenBit ? .r16Unorm : .r8Unorm
         let chromaFormat: MTLPixelFormat = tenBit ? .rg16Unorm : .rg8Unorm
         // The wide round trip sees luma and the output chroma as 4-sample texels (2 CbCr pairs for chroma).
-        let wide = rgb == nil && Self.roundTripIsWide(targetWidth: targetWidth, pictureX: picture.x)
+        // The input's fused kernel has no wide form, and its planes are r16Unorm and rg16Unorm.
+        let wide = rgb == nil && inputKernel == nil
+            && Self.roundTripIsWide(targetWidth: targetWidth, pictureX: picture.x)
         let wideFormat: MTLPixelFormat = tenBit ? .rgba16Unorm : .rgba8Unorm
         let lease = io.lease()
         let iy = try planeTexture(input, plane: 0, format: wide ? wideFormat : lumaFormat, widthDivisor: wide ? 4 : 1, lease)
@@ -168,10 +224,19 @@ final class FrameChain {
         }
         enc.setBytes(&params, length: MemoryLayout<FrameChainColorParams>.size, index: 0)
         if let rgb {
-            Self.dispatch(enc, kernels.toRGB, textures: [iy, ic, rgb], grid: (sourceWidth, sourceHeight), io: io)
+            if let inputKernel {
+                do {
+                    try inputKernel.encode(enc, luma: iy, chroma: ic, rgb: rgb, toneMap: inputToneMap, io: io)
+                } catch {
+                    enc.endEncoding()
+                    throw Failure("input kernel failed", underlying: error)
+                }
+            } else {
+                Self.dispatch(enc, kernels.toRGB, textures: [iy, ic, rgb], grid: (sourceWidth, sourceHeight), io: io)
+            }
             var current = rgb
             var written = false
-            for (i, stage) in stages.enumerated() {
+            for (i, stage) in stages.enumerated() where i != absorbedStage {
                 if i == stages.count - 1, stage.encodeFinal(enc, input: current, luma: oy, chroma: oc) {
                     written = true
                 } else {
@@ -182,6 +247,14 @@ final class FrameChain {
                 enc.setBytes(&params, length: MemoryLayout<FrameChainColorParams>.size, index: 0)
                 Self.dispatch(enc, kernels.toYCbCr, textures: [current, oy, oc],
                               grid: (targetWidth / 2, targetHeight / 2), io: io)
+            }
+        } else if let inputKernel {
+            do {
+                try inputKernel.encodeRoundTrip(enc, luma: iy, chroma: ic, outLuma: oy, outChroma: oc,
+                                                toneMap: roundTripToneMap, io: io)
+            } catch {
+                enc.endEncoding()
+                throw Failure("input kernel failed", underlying: error)
             }
         } else {
             if var toneMap = roundTripToneMap {
@@ -228,6 +301,45 @@ final class FrameChain {
     private func makeOutput(format: OSType) throws -> CVPixelBuffer {
         try MetalFrameIO.makePooledOutput(
             pools: &outputPools, width: targetWidth, height: targetHeight, format: format) { Failure($0) }
+    }
+}
+
+/// What fills the chain's RGB texture from the input planes instead of the YCbCr to RGB kernel: a picture
+/// whose samples are not Y'CbCr (Dolby Vision Profile 5's IPT). The chain has bound its colour parameters at
+/// buffer 0 (the picture origin leads them); `luma` is r16Unorm and `chroma` rg16Unorm, 10-bit in the high
+/// bits of 16, and `rgb` is the half-float texture at the source size, to be written with PQ-coded
+/// BT.2020 RGB in 0...1. Not trait-gated: the chain compiles the same with or without the DV composer.
+@available(tvOS 26, iOS 26, macOS 26, visionOS 26, *)
+protocol FrameChainInput: AnyObject {
+    /// True when the next `encode` has what it needs (a frame's parameters). The chain asks before it
+    /// allocates anything, so a frame the input cannot take fails cleanly.
+    var hasPendingParams: Bool { get }
+    /// Throws when it cannot encode; the chain then ends the encoder and fails the frame.
+    /// `toneMap` is given only when `toneMapsIntensity`: the kernel then maps the picture as it writes `rgb`.
+    func encode(_ encoder: MTLComputeCommandEncoder, luma: MTLTexture, chroma: MTLTexture, rgb: MTLTexture,
+                toneMap: FrameChainToneMapParams?, io: MetalFrameIO) throws
+    /// True when the input applies the chain's tone map itself, on the picture's intensity, in `encode` and
+    /// `encodeRoundTrip`. The chain then leaves the tone map stage's own per-channel pass out of the two-pass
+    /// chain.
+    var toneMapsIntensity: Bool { get }
+    /// True when `encodeRoundTrip` exists, so the chain may run input, tone map and output as one kernel.
+    var supportsRoundTrip: Bool { get }
+    /// The fused form of `encode` plus the chain's last steps: one thread per 2x2 block reads the input
+    /// planes, reconstructs the four samples as `encode` would (rounded to half), applies `toneMap` when
+    /// given and writes the block into `outLuma` and `outChroma` with the colour parameters at buffer 0.
+    func encodeRoundTrip(_ encoder: MTLComputeCommandEncoder, luma: MTLTexture, chroma: MTLTexture,
+                         outLuma: MTLTexture, outChroma: MTLTexture, toneMap: FrameChainToneMapParams?,
+                         io: MetalFrameIO) throws
+}
+
+@available(tvOS 26, iOS 26, macOS 26, visionOS 26, *)
+extension FrameChainInput {
+    var toneMapsIntensity: Bool { false }
+    var supportsRoundTrip: Bool { false }
+    func encodeRoundTrip(_ encoder: MTLComputeCommandEncoder, luma: MTLTexture, chroma: MTLTexture,
+                         outLuma: MTLTexture, outChroma: MTLTexture, toneMap: FrameChainToneMapParams?,
+                         io: MetalFrameIO) throws {
+        throw FrameChain.Failure("input has no fused round trip")
     }
 }
 
@@ -302,6 +414,10 @@ final class ToneMapStage: FrameChainStage {
     }
 
     var fusedToneMap: FrameChainToneMapParams? { params }
+
+    /// The params the next `encode` binds; see `FrameChain.setToneMap`. The declared volume stays the one
+    /// built at init (a Dolby Vision Profile 5 scene curve never maps above the plan's target).
+    func setParams(_ new: FrameChainToneMapParams) { params = new }
 
     func prepare(io: MetalFrameIO, kernels: FrameChainKernels, input: (Int, Int), finalTarget: (Int, Int)?) throws -> (Int, Int) {
         self.io = io
@@ -538,7 +654,12 @@ final class FrameChainKernels: @unchecked Sendable {
 }
 
 enum FrameChainShaderSource {
-    static let source = """
+    /// The colour parameters, the tone map and the 2x2 block writer: what a kernel needs to write a
+    /// bi-planar picture from RGB samples. Shared with `DolbyVisionIPTShaderSource`, which appends it to the
+    /// composer's library, so both libraries run one copy. Names here start with `frameChain` or
+    /// `chromaSiting`, except `quantize` and `toneMapsInRoundTrip` (function constant 1), which the
+    /// composer's source (every name `dovi_`) does not use.
+    static let helpers = """
     #include <metal_stdlib>
     using namespace metal;
 
@@ -558,11 +679,54 @@ enum FrameChainShaderSource {
     struct FrameChainToneMapParams {
         float kneePQ; float xScale; float xOffset; float c0; float c1; float c2; float c3;
     };
-    inline float3 frameChainToneMap(float3 e, constant FrameChainToneMapParams &t) {
-        float3 x = saturate(fma(e, float3(t.xScale), float3(-t.xOffset)));
-        float3 p = fma(fma(fma(float3(t.c3), x, float3(t.c2)), x, float3(t.c1)), x, float3(t.c0));
+    // The scalar form is the curve; the float3 one applies it to each component, so the two cannot drift. The
+    // params come by value so a kernel whose buffer is function-constant guarded can pass a local copy.
+    inline float frameChainToneMapScalar(float e, FrameChainToneMapParams t) {
+        float x = saturate(fma(e, t.xScale, -t.xOffset));
+        float p = fma(fma(fma(t.c3, x, t.c2), x, t.c1), x, t.c0);
         return select(p, e, e < t.kneePQ);
     }
+    inline float3 frameChainToneMap(float3 e, constant FrameChainToneMapParams &t) {
+        FrameChainToneMapParams q = t;
+        return float3(frameChainToneMapScalar(e.x, q), frameChainToneMapScalar(e.y, q), frameChainToneMapScalar(e.z, q));
+    }
+    // The largest value the curve gives (its roll-off at x = 1, c0 + c1 + c2 + c3). Params that leave every
+    // value as it is (knee above PQ's 1.0, `FrameChainToneMapParams.identity`) have no ceiling below 1.
+    inline float frameChainToneMapCeiling(FrameChainToneMapParams t) {
+        return t.kneePQ <= 1.0f ? (t.c0 + t.c1 + t.c2 + t.c3) : 1.0f;
+    }
+    // Set for the round-trip kernels that run a fused tone map; its parameters are at buffer 1. Each mapped
+    // sample is rounded to half, as the two passes store it, so both give the same picture.
+    constant bool toneMapsInRoundTrip [[function_constant(1)]];
+
+    inline float quantize(float v, float offset, float range, constant FrameChainColorParams &p) {
+        return clamp(rint(v * range + offset), 0.0, p.maxCode) / p.codeScale;
+    }
+
+    // The weight of block sample k in the block's CbCr (chromaSitingWeight), so the output keeps the siting
+    // its tag names.
+    inline float frameChainChromaWeight(constant FrameChainColorParams &p, uint k) {
+        return chromaSitingWeight(float2(p.sitingX, p.sitingY), k);
+    }
+
+    // Four RGB samples of one 2x2 block to their Y samples and the block's CbCr.
+    inline void frameChainWriteBlock(constant FrameChainColorParams &p, float3 rgb[4], uint2 block,
+                                     texture2d<float, access::write> yTex, texture2d<float, access::write> cTex) {
+        float3 w = float3(p.kr, 1.0 - p.kr - p.kb, p.kb);
+        float3 mean = float3(0.0);
+        for (uint k = 0; k < 4; k++) {
+            mean += rgb[k] * frameChainChromaWeight(p, k);
+            yTex.write(float4(quantize(dot(rgb[k], w), p.yOffset, p.yRange, p), 0.0, 0.0, 1.0),
+                       block * 2 + uint2(k & 1, k >> 1));
+        }
+        float y = dot(mean, w);
+        float cb = (mean.b - y) / (2.0 * (1.0 - p.kb));
+        float cr = (mean.r - y) / (2.0 * (1.0 - p.kr));
+        cTex.write(float4(quantize(cb, p.cOffset, p.cRange, p), quantize(cr, p.cOffset, p.cRange, p), 0.0, 1.0), block);
+    }
+    """
+
+    static let source = helpers + "\n" + """
     // The tone map as its own pass over the RGB texture, for a chain that keeps the two passes.
     kernel void frameChainToneMap(constant FrameChainToneMapParams &t [[buffer(1)]],
                                   texture2d<half, access::read> src [[texture(0)]],
@@ -571,9 +735,6 @@ enum FrameChainShaderSource {
         if (gid.x >= out.get_width() || gid.y >= out.get_height()) { return; }
         out.write(half4(half3(frameChainToneMap(float3(src.read(gid).rgb), t)), 1.0h), gid);
     }
-    // Set for the round-trip kernels that run a fused tone map; its parameters are at buffer 1. Each mapped
-    // sample is rounded to half, as the two passes store it, so both give the same picture.
-    constant bool toneMapsInRoundTrip [[function_constant(1)]];
 
     // The picture region starts at the origin (even). Chroma is sampled bilinearly at each luma sample, from
     // where the buffer's tag puts the chroma samples (ChromaSiting; untagged is left), in input coordinates.
@@ -601,32 +762,6 @@ enum FrameChainShaderSource {
                                 uint2 gid [[thread_position_in_grid]]) {
         if (gid.x >= outTex.get_width() || gid.y >= outTex.get_height()) { return; }
         outTex.write(half4(frameChainRGB(p, yTex, cTex, gid), 1.0h), gid);
-    }
-
-    inline float quantize(float v, float offset, float range, constant FrameChainColorParams &p) {
-        return clamp(rint(v * range + offset), 0.0, p.maxCode) / p.codeScale;
-    }
-
-    // The weight of block sample k in the block's CbCr (chromaSitingWeight), so the output keeps the siting
-    // its tag names.
-    inline float frameChainChromaWeight(constant FrameChainColorParams &p, uint k) {
-        return chromaSitingWeight(float2(p.sitingX, p.sitingY), k);
-    }
-
-    // Four RGB samples of one 2x2 block to their Y samples and the block's CbCr.
-    inline void frameChainWriteBlock(constant FrameChainColorParams &p, float3 rgb[4], uint2 block,
-                                     texture2d<float, access::write> yTex, texture2d<float, access::write> cTex) {
-        float3 w = float3(p.kr, 1.0 - p.kr - p.kb, p.kb);
-        float3 mean = float3(0.0);
-        for (uint k = 0; k < 4; k++) {
-            mean += rgb[k] * frameChainChromaWeight(p, k);
-            yTex.write(float4(quantize(dot(rgb[k], w), p.yOffset, p.yRange, p), 0.0, 0.0, 1.0),
-                       block * 2 + uint2(k & 1, k >> 1));
-        }
-        float y = dot(mean, w);
-        float cb = (mean.b - y) / (2.0 * (1.0 - p.kb));
-        float cr = (mean.r - y) / (2.0 * (1.0 - p.kr));
-        cTex.write(float4(quantize(cb, p.cOffset, p.cRange, p), quantize(cr, p.cOffset, p.cRange, p), 0.0, 1.0), block);
     }
 
     // The whole chain when no stage needs the RGB picture and the size stays: frameChainToRGB then
