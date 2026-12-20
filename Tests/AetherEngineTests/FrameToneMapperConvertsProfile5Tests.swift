@@ -107,9 +107,9 @@ struct FrameToneMapperConvertsProfile5Tests {
         #expect(stage.disabledReason == nil)
     }
 
-    @Test("a Profile 5 frame the chain refuses is dropped, never passed through")
+    @Test("a Profile 5 frame the stage cannot take is dropped, never passed through, and is no GPU failure")
     @available(macOS 26, iOS 26, tvOS 26, visionOS 26, *)
-    func issueP5FrameTheChainRefusesIsDropped() throws {
+    func issueP5FrameTheStageCannotTakeIsDropped() throws {
         let params = try #require(DolbyVisionIPTFixture.params())
         let stage = FrameToneMapper(plan: Self.iptPlan(targetPeakNits: 600), frameInterval: 1.0 / 24)
         var pb: CVPixelBuffer?
@@ -121,9 +121,9 @@ struct FrameToneMapperConvertsProfile5Tests {
         let eightBit = try #require(pb)
         switch stage.begin(eightBit, pts: .zero, carriesHDR10Plus: false, ipt: FrameIPTParams(params)) {
         case .drop: break
-        default: Issue.record("a frame the chain refuses must deliver nothing")
+        default: Issue.record("a frame the stage cannot take must deliver nothing")
         }
-        #expect(stage.stats.failures == 1)
+        #expect(stage.stats.failures == 0, "a frame the stage cannot take is no GPU failure")
     }
 
     @Test("HDR10+ does not switch off a Profile 5 plan")
