@@ -75,6 +75,12 @@ the public-API contract.
 
 ### Fixed
 
+- **A live IPTV stream the panel closes reconnects without two wasted refusals (AE#1261, reported by @joshuisman).**
+  When the panel ended a live MPEG-TS connection cleanly, the reader kept asking the pinned redirect target, which
+  refused with 509 three times before the reader went back through the source. A live stream has no end of its own,
+  so a clean close now counts as the edge ending the session, the same as a dropped connection, and the first 509
+  goes back through the source. On the reporter's panel the gap was 5.5 s, longer than the 2 s the session holds
+  behind the live edge, so that close rebuffered. Not yet measured against that panel.
 - **`activeVideoDecoder` names VideoToolbox when the hwaccel decodes (Sodalite#276, reported by classicjazz).**
   H.264 and HEVC that the software host decodes through libavcodec's VideoToolbox hwaccel (under the upscaler,
   the tone map or `softwarePathHardwareDecode`) were labelled `libavcodec H264 (SW)`, while the log showed
