@@ -7298,6 +7298,12 @@ public final class AetherEngine: ObservableObject {
         let processingDisplayTakesHDR10 = Self.videoProcessingDisplayTakesHDR10(
             effectiveFormat: effectiveFormat, panelRoutingSettled: panelRoutingSettled,
             routingPanelHDR: routingPanelHDR)
+        // A Dolby Vision Profile 8.x source on a display that takes HDR10 but not Dolby Vision: the load may
+        // route it to the software host, which tone maps the HDR10-compatible base layer. No RPU is read for
+        // it: the plan works off the base layer's declared HDR10 metadata.
+        let isDolbyVisionProfile8 = Self.videoProcessingMayTakeDolbyVisionProfile8(
+            processingOn: options.videoProcessing?.convertsDolbyVisionProfile8 == true, probeOpened: probeOpened,
+            isHEVC: detectedCodecID == AV_CODEC_ID_HEVC, profile: correctedDVProfile ?? detectedDVProfileNum)
         // A Dolby Vision Profile 5 source on a display that takes HDR10 but not Dolby Vision: the one first
         // RPU the route needs, read from the probe the session reuses. Nothing is read for any other source.
         #if DualLayerDolbyVision
@@ -7328,7 +7334,8 @@ public final class AetherEngine: ObservableObject {
                 try checkLoadCurrent(gen)
             }
         }
-        if isDolbyVisionProfile5, processingDisplayTakesHDR10, effectiveFormat != .dolbyVision {
+        if (isDolbyVisionProfile5 || isDolbyVisionProfile8), processingDisplayTakesHDR10,
+           effectiveFormat != .dolbyVision {
             hardwareDecodesHEVC = opensHardwareHEVC()
         }
         if isDolbyVisionProfile5, processingDisplayTakesHDR10, effectiveFormat != .dolbyVision,
@@ -7367,7 +7374,8 @@ public final class AetherEngine: ObservableObject {
                 dvProfile: detectedDVProfileNum,
                 displayTakesHDR10: processingDisplayTakesHDR10,
                 displayTakesDolbyVision: effectiveFormat == .dolbyVision,
-                isDolbyVisionProfile5: isDolbyVisionProfile5, dolbyVisionIPT: dolbyVisionIPT,
+                isDolbyVisionProfile5: isDolbyVisionProfile5, isDolbyVisionProfile8: isDolbyVisionProfile8,
+                dolbyVisionIPT: dolbyVisionIPT,
                 hardwareDecodesHEVC: hardwareDecodesHEVC,
                 wirelessAirPlayRoute: wirelessAirPlayRoute,
                 demuxedAudioLive: SessionOptionCorrection.isDemuxedAudioLive(
@@ -7381,6 +7389,13 @@ public final class AetherEngine: ObservableObject {
                 && (correctedDVProfile ?? detectedDVProfileNum) == 5,
             conversionAsked: options.videoProcessing?.convertsDolbyVisionProfile5 == true,
             conversionBuilt: OptionalComponent.dualLayerDolbyVision.isBuiltIn,
+            decision: processingDecision) {
+            EngineLog.emit(line, category: .engine)
+        }
+        if let line = Self.dolbyVisionProfile8VerdictLine(
+            isHEVCProfile8: probeOpened && detectedCodecID == AV_CODEC_ID_HEVC
+                && (correctedDVProfile ?? detectedDVProfileNum) == 8,
+            conversionAsked: options.videoProcessing?.convertsDolbyVisionProfile8 == true,
             decision: processingDecision) {
             EngineLog.emit(line, category: .engine)
         }

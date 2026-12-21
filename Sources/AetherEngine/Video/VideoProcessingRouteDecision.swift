@@ -15,12 +15,16 @@ struct VideoProcessingPlan: Equatable, Sendable {
     var curve: BT2390ToneCurve?
     /// True for a Dolby Vision Profile 5 source: IPT-PQ-c2 frames are reconstructed to PQ before the curve.
     var ipt = false
+    /// True for a Dolby Vision Profile 8.x source: its HDR10-compatible base layer is tone mapped like an
+    /// HDR10 title and presented as HDR10.
+    var profile8 = false
     /// For an `ipt` plan with a curve: each frame maps from its own Dolby Vision Level 1 peak, the curve's
     /// source peak being the most any frame can have (`VideoProcessingOptions.followsDolbyVisionLevel1`).
     var followsLevel1 = false
 
     init(width: Int, height: Int, source: HDR10StaticMetadata, sourcePeak: ToneMapSourcePeak,
-         targetPeakNits: Double? = nil, curve: BT2390ToneCurve?, ipt: Bool = false, followsLevel1: Bool = false) {
+         targetPeakNits: Double? = nil, curve: BT2390ToneCurve?, ipt: Bool = false, profile8: Bool = false,
+         followsLevel1: Bool = false) {
         self.width = width
         self.height = height
         self.source = source
@@ -28,6 +32,7 @@ struct VideoProcessingPlan: Equatable, Sendable {
         self.targetPeakNits = targetPeakNits ?? curve?.targetPeakNits ?? 0
         self.curve = curve
         self.ipt = ipt
+        self.profile8 = profile8
         self.followsLevel1 = followsLevel1
     }
 
@@ -84,6 +89,9 @@ enum VideoProcessingRouteDecision: Equatable {
         /// A Dolby Vision Profile 5 source the host leaves to Apple's decoder
         /// (`VideoProcessingOptions.convertsDolbyVisionProfile5` false).
         case profile5LeftToApple
+        /// A Dolby Vision Profile 8.x source the host leaves to Apple's decoder
+        /// (`VideoProcessingOptions.convertsDolbyVisionProfile8` false).
+        case profile8LeftToApple
         /// An HDR10 source the host leaves to the display (`VideoProcessingOptions.tonemapsHDR10` false).
         case hdr10LeftToDisplay
         case demuxedAudioLive
@@ -94,47 +102,78 @@ enum VideoProcessingRouteDecision: Equatable {
         options: VideoProcessingOptions?, osSupportsStage: Bool, isPQ: Bool, isDolbyVision: Bool,
         carriesHDR10Plus: Bool, displayTakesHDR10: Bool, declared: HDR10StaticMetadata?,
         width: Int, height: Int, isFourTwoZero: Bool, wirelessAirPlayRoute: Bool, demuxedAudioLive: Bool,
-        isDolbyVisionProfile5: Bool = false, dolbyVisionIPT: FrameIPTParams? = nil,
+        isDolbyVisionProfile5: Bool = false, isDolbyVisionProfile8: Bool = false,
+        dolbyVisionIPT: FrameIPTParams? = nil,
         hardwareDecodesHEVC: Bool = true, displayTakesDolbyVision: Bool = false,
         stageFailedEarlier: (VideoProcessingPlan) -> Bool = { _ in false }
     ) -> VideoProcessingRouteDecision {
         guard let options else { return .notTaken(.preferenceOff) }
         guard osSupportsStage else { return .notTaken(.unsupportedOS) }
         // Dolby Vision first: a Profile 8.1 source is PQ too, and Apple's Dolby Vision is the better picture.
-        // Profile 5 on a display that takes HDR10 but not Dolby Vision is the one exception: it has no
-        // base layer, so the engine reconstructs it itself (the load sets the flag only when it can).
+        // Two exceptions on a display that takes HDR10 but not Dolby Vision: Profile 5 has no base layer,
+        // so the engine reconstructs it itself (the load sets the flag only when it can), and Profile 8.x
+        // has an HDR10-compatible base layer the engine tone maps like any HDR10 title.
         if isDolbyVision {
-            guard isDolbyVisionProfile5 else { return .notTaken(.dolbyVision) }
-            guard options.convertsDolbyVisionProfile5 else { return .notTaken(.profile5LeftToApple) }
+            if isDolbyVisionProfile5 {
+                guard options.convertsDolbyVisionProfile5 else { return .notTaken(.profile5LeftToApple) }
+                guard !displayTakesDolbyVision else { return .notTaken(.dolbyVision) }
+                guard displayTakesHDR10 else { return .notTaken(.displayNotHDR10) }
+                // VideoToolbox decodes it: the tap and the 10-bit 4:2:0 frames this route reads are the
+                // hardware decoder's.
+                guard hardwareDecodesHEVC else { return .notTaken(.hardwareHEVCDecodeUnavailable) }
+                // The load found no usable first RPU: nothing to say what the picture is, so it plays native.
+                guard let dolbyVisionIPT, dolbyVisionIPT.sourcePeakNits > 0 else { return .notTaken(.noStaticMetadata) }
+                let peak = dolbyVisionIPT.sourcePeakNits
+                let target = options.targetPeakNits
+                var curve: BT2390ToneCurve?
+                if peak > target {
+                    guard let built = BT2390ToneCurve(sourcePeakNits: peak, targetPeakNits: target) else {
+                        return .notTaken(.targetTooLow(sourcePeakNits: peak, targetPeakNits: target))
+                    }
+                    curve = built
+                }
+                guard isFourTwoZero else { return .notTaken(.notFourTwoZero) }
+                guard width > 0, height > 0 else { return .notTaken(.geometryUnknown) }
+                guard !wirelessAirPlayRoute else { return .notTaken(.wirelessAirPlayRoute) }
+                guard !demuxedAudioLive else { return .notTaken(.demuxedAudioLive) }
+                // The stand-in for a frame's metadata: a Profile 5 stream declares no HDR10 values of its own.
+                let source = HDR10StaticMetadata(maxCLL: Int(peak.rounded()), maxFALL: 0,
+                                                 masteringPeakNits: peak, masteringMinNits: 0.0001)
+                // A plan with no curve has nothing to follow: the whole title is at or below the target.
+                let follows = options.followsDolbyVisionLevel1 && curve != nil
+                let plan = VideoProcessingPlan(width: width, height: height, source: source,
+                                               sourcePeak: follows ? .dolbyVisionL1 : .mastering,
+                                               targetPeakNits: target, curve: curve, ipt: true,
+                                               followsLevel1: follows)
+                guard !stageFailedEarlier(plan) else { return .notTaken(.stageFailedEarlier) }
+                return .taken(plan)
+            }
+            // A Profile 8.2 source (SDR base layer) carries no HDR10 picture, so it keeps Apple's route;
+            // 8.1 / 8.4 with an HLG base are refused by the isPQ check below.
+            guard isDolbyVisionProfile8 else { return .notTaken(.dolbyVision) }
+            guard options.convertsDolbyVisionProfile8 else { return .notTaken(.profile8LeftToApple) }
             guard !displayTakesDolbyVision else { return .notTaken(.dolbyVision) }
             guard displayTakesHDR10 else { return .notTaken(.displayNotHDR10) }
-            // VideoToolbox decodes it: the tap and the 10-bit 4:2:0 frames this route reads are the hardware
-            // decoder's.
             guard hardwareDecodesHEVC else { return .notTaken(.hardwareHEVCDecodeUnavailable) }
-            // The load found no usable first RPU: nothing to say what the picture is, so it plays native.
-            guard let dolbyVisionIPT, dolbyVisionIPT.sourcePeakNits > 0 else { return .notTaken(.noStaticMetadata) }
-            let peak = dolbyVisionIPT.sourcePeakNits
+            guard isPQ else { return .notTaken(.notHDR10) }
+            guard !carriesHDR10Plus else { return .notTaken(.hdr10Plus) }
+            guard let declared,
+                  let peak = ToneMapSourcePeak.choose(masteringPeakNits: declared.masteringPeakNits,
+                                                      maxCLL: declared.maxCLL)
+            else { return .notTaken(.noStaticMetadata) }
             let target = options.targetPeakNits
-            var curve: BT2390ToneCurve?
-            if peak > target {
-                guard let built = BT2390ToneCurve(sourcePeakNits: peak, targetPeakNits: target) else {
-                    return .notTaken(.targetTooLow(sourcePeakNits: peak, targetPeakNits: target))
-                }
-                curve = built
+            guard peak.nits > target else {
+                return .notTaken(.peakAtOrBelowTarget(sourcePeakNits: peak.nits, targetPeakNits: target))
+            }
+            guard let curve = BT2390ToneCurve(sourcePeakNits: peak.nits, targetPeakNits: target) else {
+                return .notTaken(.targetTooLow(sourcePeakNits: peak.nits, targetPeakNits: target))
             }
             guard isFourTwoZero else { return .notTaken(.notFourTwoZero) }
             guard width > 0, height > 0 else { return .notTaken(.geometryUnknown) }
             guard !wirelessAirPlayRoute else { return .notTaken(.wirelessAirPlayRoute) }
             guard !demuxedAudioLive else { return .notTaken(.demuxedAudioLive) }
-            // The stand-in for a frame's metadata: a Profile 5 stream declares no HDR10 values of its own.
-            let source = HDR10StaticMetadata(maxCLL: Int(peak.rounded()), maxFALL: 0,
-                                             masteringPeakNits: peak, masteringMinNits: 0.0001)
-            // A plan with no curve has nothing to follow: the whole title is at or below the target.
-            let follows = options.followsDolbyVisionLevel1 && curve != nil
-            let plan = VideoProcessingPlan(width: width, height: height, source: source,
-                                           sourcePeak: follows ? .dolbyVisionL1 : .mastering,
-                                           targetPeakNits: target, curve: curve, ipt: true,
-                                           followsLevel1: follows)
+            let plan = VideoProcessingPlan(width: width, height: height, source: declared,
+                                           sourcePeak: peak.from, curve: curve, profile8: true)
             guard !stageFailedEarlier(plan) else { return .notTaken(.stageFailedEarlier) }
             return .taken(plan)
         }
@@ -196,6 +235,7 @@ enum VideoProcessingRouteDecision: Equatable {
                               curve.sourcePeakNits, plan.sourcePeak.rawValue, curve.targetPeakNits, curve.kneeNits)
             return String(format: "[VideoProcessing] taken: %dx%d, ", plan.width, plan.height)
                 + (plan.ipt ? "Dolby Vision Profile 5 to PQ, " + (plan.followsLevel1 ? "per-scene L1, " : "") : "")
+                + (plan.profile8 ? "Dolby Vision Profile 8.x base layer, " : "")
                 + tail
         case let .notTaken(reason):
             return "[VideoProcessing] not taken (\(reason.text))"
@@ -222,6 +262,7 @@ extension VideoProcessingRouteDecision.Reason {
         case .wirelessAirPlayRoute: return "a wireless AirPlay receiver holds the audio route"
         case .hardwareHEVCDecodeUnavailable: return "VideoToolbox does not hardware-decode this stream"
         case .profile5LeftToApple: return "Dolby Vision Profile 5 is left to Apple's decoder by the host"
+        case .profile8LeftToApple: return "Dolby Vision Profile 8.x is left to Apple's decoder by the host"
         case .hdr10LeftToDisplay: return "the host leaves HDR10 tone mapping to the display"
         case .demuxedAudioLive: return "live stream with demuxed audio"
         case .stageFailedEarlier: return "the processing disabled itself for this title earlier in this process"

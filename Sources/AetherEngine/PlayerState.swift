@@ -2775,16 +2775,25 @@ public struct VideoProcessingOptions: Sendable, Equatable {
     /// Profile 5 title always plays native.
     public var convertsDolbyVisionProfile5: Bool = true
 
+    /// Whether the engine itself handles a Dolby Vision Profile 8.x title for a display that takes HDR10
+    /// but not Dolby Vision: the HDR10-compatible base layer is decoded, tone mapped to `targetPeakNits`
+    /// like an HDR10 title, and presented as HDR10, instead of Apple's decoder converting it. false leaves
+    /// a Profile 8.x title to Apple on the native route. A Profile 8.2 source (SDR base layer) is never
+    /// taken: its base carries no HDR10 picture. HDR10 tone mapping is unaffected.
+    public var convertsDolbyVisionProfile8: Bool = true
+
     /// Whether an HDR10 title brighter than `targetPeakNits` is tone mapped. false leaves HDR10 to the display,
     /// as with `videoProcessing` nil, so a host can ask for the Dolby Vision Profile 5 conversion alone.
     /// Dolby Vision sources are unaffected.
     public var tonemapsHDR10: Bool = true
 
     public init(targetPeakNits: Double, followsDolbyVisionLevel1: Bool = true,
-                convertsDolbyVisionProfile5: Bool = true, tonemapsHDR10: Bool = true) {
+                convertsDolbyVisionProfile5: Bool = true, convertsDolbyVisionProfile8: Bool = true,
+                tonemapsHDR10: Bool = true) {
         self.targetPeakNits = targetPeakNits
         self.followsDolbyVisionLevel1 = followsDolbyVisionLevel1
         self.convertsDolbyVisionProfile5 = convertsDolbyVisionProfile5
+        self.convertsDolbyVisionProfile8 = convertsDolbyVisionProfile8
         self.tonemapsHDR10 = tonemapsHDR10
     }
 }

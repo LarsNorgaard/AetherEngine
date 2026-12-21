@@ -64,6 +64,16 @@ extension AetherEngine {
             && capabilitiesObservable
     }
 
+    /// Whether the load may take the Dolby Vision Profile 8.x route for this source (the flag `decide` reads).
+    /// Unlike Profile 5 there is no trait, URL-source or routed-software condition: the base layer is a real
+    /// HDR10 picture, so the software host represents it with or without the `DualLayerDolbyVision` trait, a
+    /// custom reader serves it, and a mid-session disable falls back to the native route like any HDR10 title.
+    nonisolated static func videoProcessingMayTakeDolbyVisionProfile8(
+        processingOn: Bool, probeOpened: Bool, isHEVC: Bool, profile: Int?
+    ) -> Bool {
+        processingOn && probeOpened && isHEVC && profile == 8
+    }
+
     /// Whether the load completes the probe's hvcC from the stream head before the Profile 5 hardware check. A
     /// Profile 5 source with in-band parameter sets (`hev1`, an empty hvcC) is unclassifiable to the strict
     /// verdict and would stay native for that reason alone, the same hole Profile 7 FEL had. Only a source the
@@ -94,7 +104,8 @@ extension AetherEngine {
     func videoProcessingRouteDecision(
         options: LoadOptions, videoStream: UnsafeMutablePointer<AVStream>?, dvProfile: Int?,
         displayTakesHDR10: Bool, displayTakesDolbyVision: Bool = false,
-        isDolbyVisionProfile5: Bool = false, dolbyVisionIPT: FrameIPTParams? = nil,
+        isDolbyVisionProfile5: Bool = false, isDolbyVisionProfile8: Bool = false,
+        dolbyVisionIPT: FrameIPTParams? = nil,
         hardwareDecodesHEVC: Bool = true,
         wirelessAirPlayRoute: Bool, demuxedAudioLive: Bool
     ) -> VideoProcessingRouteDecision {
@@ -131,7 +142,8 @@ extension AetherEngine {
             displayTakesHDR10: displayTakesHDR10, declared: declared, width: width, height: height,
             isFourTwoZero: isFourTwoZero, wirelessAirPlayRoute: wirelessAirPlayRoute,
             demuxedAudioLive: demuxedAudioLive,
-            isDolbyVisionProfile5: isDolbyVisionProfile5, dolbyVisionIPT: dolbyVisionIPT,
+            isDolbyVisionProfile5: isDolbyVisionProfile5, isDolbyVisionProfile8: isDolbyVisionProfile8,
+            dolbyVisionIPT: dolbyVisionIPT,
             hardwareDecodesHEVC: hardwareDecodesHEVC, displayTakesDolbyVision: displayTakesDolbyVision,
             stageFailedEarlier: { VideoProcessingFailureMemory.contains($0, frameRate: frameRate) })
     }
@@ -257,6 +269,28 @@ extension AetherEngine {
             why = "the route took no Profile 5 plan"
         }
         return "[DV P5] native dvh1 path (Apple's decoder): \(why)"
+    }
+
+    /// The one load line that says which way a Dolby Vision Profile 8.x source went, so a log answers it
+    /// without reading the route decision: `[DV P8] own tone map taken` or `[DV P8] native dvh1 path` with
+    /// the reason. Nil for any other source.
+    nonisolated static func dolbyVisionProfile8VerdictLine(
+        isHEVCProfile8: Bool, conversionAsked: Bool, decision: VideoProcessingRouteDecision
+    ) -> String? {
+        guard isHEVCProfile8 else { return nil }
+        if case let .taken(plan) = decision, plan.profile8 {
+            return String(format: "[DV P8] own tone map taken: base layer tone mapped %g nit to %g nit, present HDR10",
+                          plan.sourcePeakNits, plan.targetPeakNits)
+        }
+        let why: String
+        if !conversionAsked {
+            why = "the host leaves Profile 8.x to Apple's decoder"
+        } else if case let .notTaken(reason) = decision {
+            why = reason.text
+        } else {
+            why = "the route took no Profile 8.x plan"
+        }
+        return "[DV P8] native dvh1 path (Apple's decoder): \(why)"
     }
 
     /// Frames without RPU parameters, since the last seek or flush, at which a Profile 5 conversion hands over.
