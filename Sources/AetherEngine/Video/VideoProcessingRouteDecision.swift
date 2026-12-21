@@ -151,8 +151,9 @@ enum VideoProcessingRouteDecision: Equatable {
             // A Profile 8.2 source (SDR base layer) carries no HDR10 picture, so it keeps Apple's route;
             // 8.1 / 8.4 with an HLG base are refused by the isPQ check below.
             guard isDolbyVisionProfile8 else { return .notTaken(.dolbyVision) }
-            guard options.convertsDolbyVisionProfile8 else { return .notTaken(.profile8LeftToApple) }
+            // A display that takes Dolby Vision keeps Apple's decoder whatever the host asked for.
             guard !displayTakesDolbyVision else { return .notTaken(.dolbyVision) }
+            guard options.convertsDolbyVisionProfile8 else { return .notTaken(.profile8LeftToApple) }
             guard displayTakesHDR10 else { return .notTaken(.displayNotHDR10) }
             guard hardwareDecodesHEVC else { return .notTaken(.hardwareHEVCDecodeUnavailable) }
             guard isPQ else { return .notTaken(.notHDR10) }
