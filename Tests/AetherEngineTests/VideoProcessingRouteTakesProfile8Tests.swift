@@ -132,15 +132,15 @@ struct VideoProcessingRouteTakesProfile8Tests {
     }
 
     @Test func theVerdictLineSaysWhichWayProfile8Went() {
-        let taken = Self.dolbyVisionProfile8VerdictLine(isHEVCProfile8: true, conversionAsked: true,
-                                                        decision: Self.decide())
+        let taken = AetherEngine.dolbyVisionProfile8VerdictLine(isHEVCProfile8: true, conversionAsked: true,
+                                                                decision: Self.decide())
         #expect(taken?.contains("[DV P8] own tone map taken") == true)
-        let left = Self.dolbyVisionProfile8VerdictLine(
+        let left = AetherEngine.dolbyVisionProfile8VerdictLine(
             isHEVCProfile8: true,
             conversionAsked: false,
             decision: .notTaken(.profile8LeftToApple))
         #expect(left?.contains("[DV P8] native dvh1 path") == true)
-        #expect(Self.dolbyVisionProfile8VerdictLine(isHEVCProfile8: false, conversionAsked: true,
-                                                     decision: Self.decide()) == nil)
+        #expect(AetherEngine.dolbyVisionProfile8VerdictLine(isHEVCProfile8: false, conversionAsked: true,
+                                                             decision: Self.decide()) == nil)
     }
 }
