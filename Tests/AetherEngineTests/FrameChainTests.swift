@@ -210,7 +210,9 @@ struct FrameChainTests {
         // The ramp's top is brighter than the target, so the map lowers it; the dark end is below the knee.
         let plain = try chain(width, 180, stages: [PassThroughStage()]).process(input, picture: whole(width, 180)).0
         #expect(ChainFrames.lumaRange(a).upperBound < ChainFrames.lumaRange(plain).upperBound)
-        #expect(ChainFrames.lumaRange(a).lowerBound == ChainFrames.lumaRange(plain).lowerBound)
+        // The output dither (AE#957) can move the dark end's code by one where the mapped and plain
+        // values round differently; a lift or crush of that end would be tens of codes, not one.
+        #expect(abs(ChainFrames.lumaRange(a).lowerBound - ChainFrames.lumaRange(plain).lowerBound) <= 1)
         #expect(fused.outputColorVolume == .hdr10(curve.outputMetadata(from: master)))
     }
 
@@ -974,7 +976,9 @@ struct FrameToneMapperTests {
         let input = try frame()
         let output = try #require(stage.process(input, pts: CMTime(value: 0, timescale: 24), carriesHDR10Plus: false))
         #expect(ChainFrames.lumaRange(output).upperBound < ChainFrames.lumaRange(input).upperBound)
-        #expect(ChainFrames.lumaRange(output).lowerBound == ChainFrames.lumaRange(input).lowerBound)
+        // The output dither (AE#957) can move the dark end's code by one; a lift or crush of it —
+        // what this check is for — would be tens of codes, not one.
+        #expect(abs(ChainFrames.lumaRange(output).lowerBound - ChainFrames.lumaRange(input).lowerBound) <= 1)
         #expect(Self.metadata(of: output) == plan.curve?.outputMetadata(from: Self.master))
         #expect(stage.delivered == VideoProcessingStatus(stages: [.toneMap], sourcePeakNits: 1000, sourcePeak: .mastering,
                                                          targetPeakNits: 600))
@@ -1167,7 +1171,9 @@ struct FELToneMapperStageTests {
         let output = try #require(stage.process(input, pts: CMTime(value: 0, timescale: 24),
                                                 carriesHDR10Plus: false))
         #expect(ChainFrames.lumaRange(output).upperBound < ChainFrames.lumaRange(input).upperBound)
-        #expect(ChainFrames.lumaRange(output).lowerBound == ChainFrames.lumaRange(input).lowerBound)
+        // The output dither (AE#957) can move the dark end's code by one; a lift or crush of it —
+        // what this check is for — would be tens of codes, not one.
+        #expect(abs(ChainFrames.lumaRange(output).lowerBound - ChainFrames.lumaRange(input).lowerBound) <= 1)
         let peak = try #require(values.sourcePeak())
         let curve = try #require(BT2390ToneCurve(sourcePeakNits: peak.nits,
                                                 targetPeakNits: Self.felPlan.targetPeakNits))
