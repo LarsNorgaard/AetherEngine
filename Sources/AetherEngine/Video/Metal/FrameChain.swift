@@ -761,8 +761,34 @@ enum FrameChainShaderSource {
     // sample is rounded to half, as the two passes store it, so both give the same picture.
     constant bool toneMapsInRoundTrip [[function_constant(1)]];
 
-    inline float quantize(float v, float offset, float range, constant FrameChainColorParams &p) {
-        return clamp(rint(v * range + offset), 0.0, p.maxCode) / p.codeScale;
+    // The 8x8 Bayer cell the Dolby Vision composer dithers with (dovi_bayer_8x8), holding k/64.
+    // Compressive tone mapping quantized to 10 bits bands without dither, so the chain's output
+    // is dithered the same way before rounding.
+    constant float frameChainBayer8x8[64] = {
+         0.0f/64.0f, 32.0f/64.0f,  8.0f/64.0f, 40.0f/64.0f,  2.0f/64.0f, 34.0f/64.0f, 10.0f/64.0f, 42.0f/64.0f,
+        48.0f/64.0f, 16.0f/64.0f, 56.0f/64.0f, 24.0f/64.0f, 50.0f/64.0f, 18.0f/64.0f, 58.0f/64.0f, 26.0f/64.0f,
+        12.0f/64.0f, 44.0f/64.0f,  4.0f/64.0f, 36.0f/64.0f, 14.0f/64.0f, 46.0f/64.0f,  6.0f/64.0f, 38.0f/64.0f,
+        60.0f/64.0f, 28.0f/64.0f, 52.0f/64.0f, 20.0f/64.0f, 62.0f/64.0f, 30.0f/64.0f, 54.0f/64.0f, 22.0f/64.0f,
+         3.0f/64.0f, 35.0f/64.0f, 11.0f/64.0f, 43.0f/64.0f,  1.0f/64.0f, 33.0f/64.0f,  9.0f/64.0f, 41.0f/64.0f,
+        51.0f/64.0f, 19.0f/64.0f, 59.0f/64.0f, 27.0f/64.0f, 49.0f/64.0f, 17.0f/64.0f, 57.0f/64.0f, 25.0f/64.0f,
+        15.0f/64.0f, 47.0f/64.0f,  7.0f/64.0f, 39.0f/64.0f, 13.0f/64.0f, 45.0f/64.0f,  5.0f/64.0f, 37.0f/64.0f,
+        63.0f/64.0f, 31.0f/64.0f, 55.0f/64.0f, 23.0f/64.0f, 61.0f/64.0f, 29.0f/64.0f, 53.0f/64.0f, 21.0f/64.0f
+    };
+
+    // Ordered dither offset in [0.5/64, 63.5/64]; its mean over the cell is exactly 0.5, the
+    // rounding bias an undithered round applies, so dithering redistributes the rounding error
+    // over the cell without moving the average level. `phase` translates the cell so components
+    // written from the same value do not receive the same pattern; (0,0), (1,0) and (1,1) are
+    // mutually odd translations.
+    inline float frameChainDither(uint2 pos, uint2 phase) {
+        uint dx = (pos.x + phase.x) % 8u;
+        uint dy = (pos.y + phase.y) % 8u;
+        return frameChainBayer8x8[dy * 8u + dx] + 0.5f / 64.0f;
+    }
+
+    inline float quantize(float v, float offset, float range, constant FrameChainColorParams &p,
+                          uint2 pos, uint2 phase) {
+        return clamp(floor(v * range + offset + frameChainDither(pos, phase)), 0.0, p.maxCode) / p.codeScale;
     }
 
     // The weight of block sample k in the block's CbCr (chromaSitingWeight), so the output keeps the siting
@@ -778,13 +804,15 @@ enum FrameChainShaderSource {
         float3 mean = float3(0.0);
         for (uint k = 0; k < 4; k++) {
             mean += rgb[k] * frameChainChromaWeight(p, k);
-            yTex.write(float4(quantize(dot(rgb[k], w), p.yOffset, p.yRange, p), 0.0, 0.0, 1.0),
-                       block * 2 + uint2(k & 1, k >> 1));
+            uint2 yPos = block * 2 + uint2(k & 1, k >> 1);
+            yTex.write(float4(quantize(dot(rgb[k], w), p.yOffset, p.yRange, p, yPos, uint2(0u, 0u)), 0.0, 0.0, 1.0),
+                       yPos);
         }
         float y = dot(mean, w);
         float cb = (mean.b - y) / (2.0 * (1.0 - p.kb));
         float cr = (mean.r - y) / (2.0 * (1.0 - p.kr));
-        cTex.write(float4(quantize(cb, p.cOffset, p.cRange, p), quantize(cr, p.cOffset, p.cRange, p), 0.0, 1.0), block);
+        cTex.write(float4(quantize(cb, p.cOffset, p.cRange, p, block, uint2(1u, 0u)),
+                          quantize(cr, p.cOffset, p.cRange, p, block, uint2(1u, 1u)), 0.0, 1.0), block);
     }
     """
 
@@ -798,18 +826,49 @@ enum FrameChainShaderSource {
         out.write(half4(half3(frameChainToneMap(float3(src.read(gid).rgb), t)), 1.0h), gid);
     }
 
-    // The picture region starts at the origin (even). Chroma is sampled bilinearly at each luma sample, from
+    // The picture region starts at the origin (even). Chroma is sampled at each luma sample from
     // where the buffer's tag puts the chroma samples (ChromaSiting; untagged is left), in input coordinates.
     // Rounded to half, which is what the RGB texture holds.
     inline float2 frameChainChromaPos(constant FrameChainColorParams &p, float2 luma) {
         return chromaSitingSamplePos(luma, float2(p.sitingX, p.sitingY));
     }
+
+    // Catmull-Rom weight of tap `i` (0...3) at fraction `f` from the second texel: cubic
+    // convolution with a = -0.5, which passes through the texels at integer positions.
+    inline float frameChainCubicWeight(float f, uint i) {
+        float f2 = f * f;
+        float f3 = f2 * f;
+        if (i == 0) { return f2 - 0.5f * f3 - 0.5f * f; }
+        if (i == 1) { return 1.5f * f3 - 2.5f * f2 + 1.0f; }
+        if (i == 2) { return -1.5f * f3 + 2.0f * f2 + 0.5f * f; }
+        return 0.5f * f3 - 0.5f * f2;
+    }
+
+    // The chroma plane at `pos` (pixel coordinates, texel centres at integers) with 4x4 Catmull-Rom
+    // taps, clamped at the edges. Sharper than the bilinear filter without Lanczos' ringing, so a
+    // chroma edge keeps its place through the tone map instead of smearing over the luma samples.
+    inline float2 frameChainChromaSample(texture2d<float, access::read> cTex, float2 pos) {
+        int2 base = int2(floor(pos));
+        float2 f = pos - float2(base);
+        int2 lim = int2(int(cTex.get_width()) - 1, int(cTex.get_height()) - 1);
+        float2 acc = float2(0.0);
+        for (uint j = 0; j < 4; j++) {
+            int y = clamp(base.y - 1 + int(j), 0, lim.y);
+            float2 row = float2(0.0);
+            for (uint i = 0; i < 4; i++) {
+                int x = clamp(base.x - 1 + int(i), 0, lim.x);
+                row += cTex.read(uint2(x, y)).rg * frameChainCubicWeight(f.x, i);
+            }
+            acc += row * frameChainCubicWeight(f.y, j);
+        }
+        return acc;
+    }
+
     inline half3 frameChainRGB(constant FrameChainColorParams &p, texture2d<float, access::read> yTex,
-                               texture2d<float, access::sample> cTex, uint2 gid) {
-        constexpr sampler bilinear(coord::pixel, address::clamp_to_edge, filter::linear);
+                               texture2d<float, access::read> cTex, uint2 gid) {
         uint2 origin = uint2(p.originX, p.originY);
         float y = (yTex.read(gid + origin).r * p.codeScale - p.yOffset) / p.yRange;
-        float2 c = (cTex.sample(bilinear, frameChainChromaPos(p, float2(gid + origin))).rg * p.codeScale - p.cOffset) / p.cRange;
+        float2 c = (frameChainChromaSample(cTex, frameChainChromaPos(p, float2(gid + origin))) * p.codeScale - p.cOffset) / p.cRange;
         float kg = 1.0 - p.kr - p.kb;
         float r = y + 2.0 * (1.0 - p.kr) * c.y;
         float b = y + 2.0 * (1.0 - p.kb) * c.x;
@@ -819,7 +878,7 @@ enum FrameChainShaderSource {
 
     kernel void frameChainToRGB(constant FrameChainColorParams &p [[buffer(0)]],
                                 texture2d<float, access::read> yTex [[texture(0)]],
-                                texture2d<float, access::sample> cTex [[texture(1)]],
+                                texture2d<float, access::read> cTex [[texture(1)]],
                                 texture2d<half, access::write> outTex [[texture(2)]],
                                 uint2 gid [[thread_position_in_grid]]) {
         if (gid.x >= outTex.get_width() || gid.y >= outTex.get_height()) { return; }
@@ -830,7 +889,7 @@ enum FrameChainShaderSource {
     // frameChainToYCbCr for one 2x2 block, without the RGB texture between them.
     kernel void frameChainRoundTrip(constant FrameChainColorParams &p [[buffer(0)]],
                                     texture2d<float, access::read> yIn [[texture(0)]],
-                                    texture2d<float, access::sample> cIn [[texture(1)]],
+                                    texture2d<float, access::read> cIn [[texture(1)]],
                                     texture2d<float, access::write> yOut [[texture(2)]],
                                     texture2d<float, access::write> cOut [[texture(3)]],
                                     constant FrameChainToneMapParams &t [[buffer(1), function_constant(toneMapsInRoundTrip)]],
@@ -888,34 +947,35 @@ enum FrameChainShaderSource {
         return float3(half3(saturate(float3(y + k.rCr * c.y, y - k.gCb * c.x - k.gCr * c.y, y + k.bCb * c.x))));
     }
     inline float frameChainFoldedQuantize(thread const FrameChainFolded &k, constant FrameChainColorParams &p,
-                                          float v, float range, float offset) {
-        return clamp(rint(v * range + offset), 0.0, p.maxCode) * k.rcpCode;
+                                          float v, float range, float offset, uint2 pos, uint2 phase) {
+        return clamp(floor(v * range + offset + frameChainDither(pos, phase)), 0.0, p.maxCode) * k.rcpCode;
     }
     kernel void frameChainRoundTripWide(constant FrameChainColorParams &p [[buffer(0)]],
                                         texture2d<float, access::read> yIn4 [[texture(0)]],
-                                        texture2d<float, access::sample> cIn [[texture(1)]],
+                                        texture2d<float, access::read> cIn [[texture(1)]],
                                         texture2d<float, access::write> yOut4 [[texture(2)]],
                                         texture2d<float, access::write> cOut2 [[texture(3)]],
                                         constant FrameChainToneMapParams &t [[buffer(1), function_constant(toneMapsInRoundTrip)]],
                                         uint2 gid [[thread_position_in_grid]]) {
         if (gid.x >= yOut4.get_width() || gid.y * 2 >= yOut4.get_height()) { return; }
-        constexpr sampler bilinear(coord::pixel, address::clamp_to_edge, filter::linear);
         FrameChainFolded k = frameChainFold(p);
         uint2 inBase = uint2(gid.x + p.originX / 4, gid.y * 2 + p.originY);
         float4 row0 = yIn4.read(inBase), row1 = yIn4.read(inBase + uint2(0, 1));
         float2 c0 = frameChainChromaPos(p, float2(gid.x * 4 + p.originX, gid.y * 2 + p.originY));
         float3 s[8];
         for (uint i = 0; i < 4; i++) {
-            s[i] = frameChainFoldedRGB(k, row0[i], cIn.sample(bilinear, c0 + float2(i, 0) * 0.5).rg);
-            s[i + 4] = frameChainFoldedRGB(k, row1[i], cIn.sample(bilinear, c0 + float2(i, 1) * 0.5).rg);
+            s[i] = frameChainFoldedRGB(k, row0[i], frameChainChromaSample(cIn, c0 + float2(i, 0) * 0.5));
+            s[i + 4] = frameChainFoldedRGB(k, row1[i], frameChainChromaSample(cIn, c0 + float2(i, 1) * 0.5));
         }
         if (toneMapsInRoundTrip) {
             for (uint i = 0; i < 8; i++) { s[i] = float3(half3(frameChainToneMap(s[i], t))); }
         }
         float4 out0, out1;
         for (uint i = 0; i < 4; i++) {
-            out0[i] = frameChainFoldedQuantize(k, p, dot(s[i], k.w), p.yRange, p.yOffset);
-            out1[i] = frameChainFoldedQuantize(k, p, dot(s[i + 4], k.w), p.yRange, p.yOffset);
+            out0[i] = frameChainFoldedQuantize(k, p, dot(s[i], k.w), p.yRange, p.yOffset,
+                                               uint2(gid.x * 4 + i, gid.y * 2), uint2(0u, 0u));
+            out1[i] = frameChainFoldedQuantize(k, p, dot(s[i + 4], k.w), p.yRange, p.yOffset,
+                                               uint2(gid.x * 4 + i, gid.y * 2 + 1), uint2(0u, 0u));
         }
         yOut4.write(out0, uint2(gid.x, gid.y * 2));
         yOut4.write(out1, uint2(gid.x, gid.y * 2 + 1));
@@ -924,8 +984,11 @@ enum FrameChainShaderSource {
             float3 mean = s[b * 2] * frameChainChromaWeight(p, 0) + s[b * 2 + 1] * frameChainChromaWeight(p, 1)
                 + s[b * 2 + 4] * frameChainChromaWeight(p, 2) + s[b * 2 + 5] * frameChainChromaWeight(p, 3);
             float y = dot(mean, k.w);
-            chroma[b * 2] = frameChainFoldedQuantize(k, p, (mean.b - y) * k.cbScale, p.cRange, p.cOffset);
-            chroma[b * 2 + 1] = frameChainFoldedQuantize(k, p, (mean.r - y) * k.crScale, p.cRange, p.cOffset);
+            uint2 cPos = uint2(gid.x * 2 + b, gid.y * 2);
+            chroma[b * 2] = frameChainFoldedQuantize(k, p, (mean.b - y) * k.cbScale, p.cRange, p.cOffset,
+                                                     cPos, uint2(1u, 0u));
+            chroma[b * 2 + 1] = frameChainFoldedQuantize(k, p, (mean.r - y) * k.crScale, p.cRange, p.cOffset,
+                                                         cPos, uint2(1u, 1u));
         }
         cOut2.write(chroma, gid);
     }
@@ -1014,13 +1077,16 @@ enum FrameChainShaderSource {
             }
             rgb = saturate(rgb);
             sum += rgb * frameChainChromaWeight(p, k);
-            yTex.write(float4(quantize(dot(rgb, w), p.yOffset, p.yRange, p), 0.0, 0.0, 1.0), gid * 2 + uint2(i, j));
+            uint2 yPos = gid * 2 + uint2(i, j);
+            yTex.write(float4(quantize(dot(rgb, w), p.yOffset, p.yRange, p, yPos, uint2(0u, 0u)), 0.0, 0.0, 1.0),
+                       yPos);
         }
         float3 rgb = sum;
         float y = dot(rgb, w);
         float cb = (rgb.b - y) / (2.0 * (1.0 - p.kb));
         float cr = (rgb.r - y) / (2.0 * (1.0 - p.kr));
-        cTex.write(float4(quantize(cb, p.cOffset, p.cRange, p), quantize(cr, p.cOffset, p.cRange, p), 0.0, 1.0), gid);
+        cTex.write(float4(quantize(cb, p.cOffset, p.cRange, p, gid, uint2(1u, 0u)),
+                          quantize(cr, p.cOffset, p.cRange, p, gid, uint2(1u, 1u)), 0.0, 1.0), gid);
     }
     """
 }

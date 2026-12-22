@@ -54,6 +54,13 @@ the public-API contract.
 
 ### Changed
 
+- **The frame chain's output is dithered, and its chroma read is sharper (AE#957).** The chain quantized its YCbCr
+  output with a plain round, which bands where the tone map compresses HDR into 10 bits. The output now carries an
+  8x8 Bayer ordered dither before rounding — the same cell the Dolby Vision composer uses, with a different cell
+  phase for Y, Cb and Cr — so the rounding error spreads over the cell without moving the average level. The
+  YCbCr-to-RGB pass sampled the chroma plane bilinearly; it now reads it with 4x4 Catmull-Rom taps at the chroma
+  siting the buffer's tag names, so a chroma edge keeps its place through the tone map instead of smearing over the
+  luma samples.
 - **The engine no longer sets Remote IO's undocumented media clock property unless asked (tvOS, experimental,
   AE#1302).** App Store Review Guideline 2.5.1 allows public APIs only. `LoadOptions.audioBitstreamMediaClock` brings
   it back. A host that sends bitstreams needs it: without it, a Samsung HW-Q990F and a Denon AVR-X1700H played every
