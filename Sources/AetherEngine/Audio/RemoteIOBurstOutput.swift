@@ -184,7 +184,74 @@ struct BurstRing: ~Copyable {
     }
 }
 
+/// What Remote IO checks in the session while bursts play (`RemoteIOBurstOutput.sessionChange`). Plain
+/// values, so it is testable where there is no audio session.
+enum BitstreamSessionWatch {
+    /// Off HDMI the route change owns the session, and its own rebuild does not count as a failure.
+    static func change(expectedRate: Double, rate: Double, expectsDefaultMode: Bool, mode: String,
+                       defaultMode: String, routeIsHDMI: Bool = true) -> String? {
+        guard routeIsHDMI else { return nil }
+        if rate > 0, Int(rate.rounded()) != Int(expectedRate.rounded()) {
+            return "the session's sample rate went from \(Int(expectedRate)) to \(Int(rate)) Hz"
+        }
+        if expectsDefaultMode, mode != defaultMode {
+            return "the session's mode went from \(defaultMode) to \(mode)"
+        }
+        return nil
+    }
+}
+
 #if os(iOS) || os(tvOS)
+
+/// AE#1302: in movie playback mode audiomxd adds the Enhance Dialogue processor to the mix once Remote IO
+/// connects, and the processed bursts reach the receiver as static, then silence (mickey2266, HW-Q990F). So
+/// the session is in `.default` while any Remote IO burst output lives. Counted per process, not per output:
+/// an old output stops asynchronously, and its late restore would otherwise put movie playback back under
+/// the next title's Remote IO.
+enum DefaultModeHold {
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var holders = 0
+    nonisolated(unsafe) private static var replaced: AVAudioSession.Mode?
+
+    /// Whether the session is in `.default` afterwards. Where tvOS refuses the switch, the bursts play in
+    /// the old mode as before, and the session watch must not read that as a host's change.
+    @discardableResult
+    static func acquire() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        holders += 1
+        let session = AVAudioSession.sharedInstance()
+        guard holders == 1 else { return session.mode == .default }
+        let previous = session.mode
+        guard previous != .default else { return true }
+        do {
+            try session.setMode(.default)
+            replaced = previous
+            EngineLog.emit("[RemoteIOBurst] session mode \(previous.rawValue) -> default while Remote IO plays", category: .swPlayback)
+            return true
+        } catch {
+            EngineLog.emit("[RemoteIOBurst] session mode stays \(previous.rawValue): \(error)", category: .swPlayback)
+            return false
+        }
+    }
+
+    /// The last holder puts the replaced mode back, unless someone else changed it meanwhile.
+    static func release() {
+        lock.lock()
+        defer { lock.unlock() }
+        holders = max(0, holders - 1)
+        guard holders == 0, let mode = replaced else { return }
+        replaced = nil
+        let session = AVAudioSession.sharedInstance()
+        guard session.mode == .default else { return }
+        do {
+            try session.setMode(mode)
+            EngineLog.emit("[RemoteIOBurst] session mode back to \(mode.rawValue)", category: .swPlayback)
+        } catch {
+            EngineLog.emit("[RemoteIOBurst] session mode not restored to \(mode.rawValue): \(error)", category: .swPlayback)
+        }
+    }
+}
 
 /// AE#1302: IEC 61937 bursts written straight to Remote IO, beside the muted audio renderer.
 ///
@@ -209,6 +276,13 @@ final class RemoteIOBurstOutput: @unchecked Sendable {
     private let hostTicksPerSecond: Double
     private let latencySeconds: Double
     private var unit: AudioUnit?
+    /// Whether this output holds a share of `DefaultModeHold`, given back once at the stop.
+    private var holdsDefaultMode = false
+    /// Set once before the clock timer starts and never after, so the timer reads it without a lock
+    /// (`holdsDefaultMode` is written by `stop()` on another thread).
+    private var expectsDefaultMode = false
+    /// The UID handed to property 2024. Kept for the output's life, since Remote IO gets only the reference.
+    private var mediaClockUID: CFString?
 
     // Guarded by `lock`. The render callback holds it for one cycle; a writer for one copy.
     private var ring: BurstRing
@@ -230,19 +304,26 @@ final class RemoteIOBurstOutput: @unchecked Sendable {
     }
 
     /// Called once, off any lock, when Remote IO stops for good under the session (an interruption, a
-    /// media services reset). The owner then hands the bursts back to the renderer.
-    func setOnLost(_ handler: @escaping @Sendable () -> Void) {
+    /// media services reset). The owner then hands the bursts back to the renderer. The argument says
+    /// what took it.
+    func setOnLost(_ handler: @escaping @Sendable (BurstOutputFailure.Kind) -> Void) {
         os_unfair_lock_lock(lock)
         onLost = handler
         os_unfair_lock_unlock(lock)
     }
-    private var onLost: (@Sendable () -> Void)?
+    private var onLost: (@Sendable (BurstOutputFailure.Kind) -> Void)?
     private var observers: [NSObjectProtocol] = []
 
     // The clock timer's own.
     private var clockTimer: DispatchSourceTimer?
     private var reportedResyncs = 0
     private var ticks = 0
+    /// Under `lock`: the session watch reports once, and runs one check at a time.
+    private var sessionChangeReported = false
+    private var sessionCheckBusy = false
+    /// The session getters can wait on the audio server, so the watch asks them here and never on the
+    /// clock timer, whose anchor must keep moving.
+    private let sessionWatchQueue = DispatchQueue(label: "AetherEngine.RemoteIOBurst.sessionWatch", qos: .utility)
 
     /// How far the clock may sit from the frame due next before the output follows it. Past a seek or a
     /// pause the gap is the jump itself; while playing it stays near zero, both sides on one clock.
@@ -256,22 +337,51 @@ final class RemoteIOBurstOutput: @unchecked Sendable {
         (ProcessInfo.processInfo.environment["AETHER_BITSTREAM_REMOTEIO_OFFSET_MS"].flatMap(Double.init) ?? 0) / 1000
     }
 
-    /// Whether bursts in this format go out here instead of through the renderer: the eight-channel
-    /// transport (TrueHD in MAT frames), or every transport when AETHER_BITSTREAM_REMOTEIO is set, which
-    /// checks this output with a two-channel stream on a setup that has no eight-channel sink.
+    /// Whether bursts in this format go out here instead of through the renderer: every transport. Stereo
+    /// bursts through the renderer made a Sonos Beam play seconds of white noise at the start of a run, after
+    /// a pause and after a seek, with AC-3 and DTS alike, and a Samsung HW-Q990F did the same with DD+; through
+    /// here both stayed clean (AE#1302). AETHER_BITSTREAM_RENDERER puts stereo back on the renderer for a
+    /// comparison; the eight-channel transport always goes here.
     static func takes(channels: Int) -> Bool {
-        channels == 8 || ProcessInfo.processInfo.environment["AETHER_BITSTREAM_REMOTEIO"] != nil
+        channels == 8 || !stereoOnRenderer
     }
 
-    /// AE#1302 diagnostic: the renderer gets zeros instead of the bursts (AETHER_BITSTREAM_REMOTEIO_SILENT_RENDERER).
+    static var stereoOnRenderer: Bool {
+        ProcessInfo.processInfo.environment["AETHER_BITSTREAM_RENDERER"] != nil
+    }
+
+    /// Whether the renderer is left out of the bursts once Remote IO plays them
+    /// (`AudioOutput.burstsBypassRendererLocked`). AETHER_BITSTREAM_REMOTEIO_RENDERER_COPY=1 gives it the
+    /// muted copy again, for comparing the two on a receiver.
+    static var rendererGetsNothing: Bool {
+        ProcessInfo.processInfo.environment["AETHER_BITSTREAM_REMOTEIO_RENDERER_COPY"] == nil
+    }
+
+    /// AE#1302 diagnostic: the renderer gets zeros instead of the bursts (AETHER_BITSTREAM_REMOTEIO_SILENT_RENDERER),
+    /// together with AETHER_BITSTREAM_REMOTEIO_RENDERER_COPY.
     static var rendererGetsSilence: Bool {
         ProcessInfo.processInfo.environment["AETHER_BITSTREAM_REMOTEIO_SILENT_RENDERER"] != nil
+    }
+
+    /// Remote IO's undocumented media clock device property (not in the public headers through the 27.3
+    /// SDK). Takes the UID of an output as a CFString; audiomxd then times the mix by that device's clock
+    /// instead of Apple's time-sync clock. mickey2266 saw it set in the tvOS system log of a cold start of
+    /// Zappy, then found the value by trying what Remote IO accepts. With it, TrueHD and DTS-HD locked on
+    /// the first play on a Samsung HW-Q990F. Only set when the host asked (`LoadOptions.audioBitstreamMediaClock`):
+    /// the App Store allows public APIs only.
+    static let mediaClockDeviceProperty: AudioUnitPropertyID = 2024
+
+    /// AE#1302 comparison switch: AETHER_BITSTREAM_REMOTEIO_KEEP_MODE leaves the session in its movie
+    /// playback mode.
+    static var switchesToDefaultMode: Bool {
+        ProcessInfo.processInfo.environment["AETHER_BITSTREAM_REMOTEIO_KEEP_MODE"] == nil
     }
 
     /// Builds and starts Remote IO. Slow (an IPC round trip and a ring of several megabytes), so never
     /// under a lock a transport command waits on. `outputLatency` comes from the caller for the same
     /// reason: the session getter can wait on the audio server.
-    init?(channels: Int, sampleRate: Double, timebase: CMTimebase, outputLatency: Double) {
+    init?(channels: Int, sampleRate: Double, timebase: CMTimebase, outputLatency: Double,
+          namesMediaClock: Bool) {
         self.channels = channels
         self.sampleRate = sampleRate
         self.bytesPerFrame = 2 * channels
@@ -279,17 +389,28 @@ final class RemoteIOBurstOutput: @unchecked Sendable {
         var info = mach_timebase_info_data_t()
         mach_timebase_info(&info)
         hostTicksPerSecond = 1e9 * Double(info.denom) / Double(info.numer)
-        // A second of pause bursts for whenever nothing is due (zeros for eight channels, which have none).
+        // A second of zeros for whenever nothing is due (a pause, a seek, up to the next preamble). With
+        // pause bursts there, a Samsung HW-Q990F clicked on every DD+ seek and a Denon AVR-X1800H once
+        // stayed on "PCM ZERO" after a resume; both testers' own players idle on zeros (AE#1302).
+        // AETHER_BITSTREAM_IDLE=pause brings the pause bursts back for a receiver test.
         let idleCount = Int(sampleRate)
-        let pattern = SoftwareBitstreamPassthrough.pauseBursts(frames: idleCount, channels: channels,
-                                                              gapSourceSamples: idleCount)
+        let idlePauseBursts = ProcessInfo.processInfo.environment["AETHER_BITSTREAM_IDLE"]?.lowercased() == "pause"
+        let pattern = (idlePauseBursts ? SoftwareBitstreamPassthrough.pauseBursts(
+            frames: idleCount, channels: channels, gapSourceSamples: idleCount) : nil)
             ?? [UInt8](repeating: 0, count: idleCount * 2 * channels)
         ring = BurstRing(channels: channels, capacityFrames: Int64(Self.bufferSeconds * sampleRate),
                          idlePattern: pattern, toleranceFrames: Int64(Self.resyncTolerance * sampleRate))
         lock = .allocate(capacity: 1)
         lock.initialize(to: os_unfair_lock())
         latencySeconds = outputLatency - Self.extraOffsetSeconds
-        guard start() else { return nil }
+        if Self.switchesToDefaultMode {
+            expectsDefaultMode = DefaultModeHold.acquire()
+            holdsDefaultMode = true
+        }
+        guard start(namesMediaClock: namesMediaClock) else {
+            releaseDefaultMode()
+            return nil
+        }
         startClockTimer()
         let center = NotificationCenter.default
         let session = AVAudioSession.sharedInstance()
@@ -303,14 +424,46 @@ final class RemoteIOBurstOutput: @unchecked Sendable {
         }
     }
 
-    private func lost(reason: String) {
+    /// How often the clock timer (every 10 ms) looks at the session: twice a second.
+    static let sessionCheckTicks = 50
+
+    /// What moved in the session since Remote IO started, or nil. Bursts only survive at the rate they were
+    /// built for, and movie playback's dialogue processor turns them into noise. A host's Now Playing code
+    /// that reset the mode and asked for 48 kHz on every play and seek did exactly that (AE#1302).
+    private func sessionChange() -> String? {
+        let session = AVAudioSession.sharedInstance()
+        return BitstreamSessionWatch.change(expectedRate: sampleRate, rate: session.sampleRate,
+                                            expectsDefaultMode: expectsDefaultMode,
+                                            mode: session.mode.rawValue,
+                                            defaultMode: AVAudioSession.Mode.default.rawValue,
+                                            routeIsHDMI: BitstreamOutput.routeIsHDMI)
+    }
+
+    private func checkSession() {
+        let change = sessionChange()
+        os_unfair_lock_lock(lock)
+        sessionCheckBusy = false
+        let report = change != nil && !sessionChangeReported
+        if report { sessionChangeReported = true }
+        os_unfair_lock_unlock(lock)
+        guard report, let change else { return }
+        lost(reason: "session changed",
+             explanation: "[Passthrough] \(change) while bursts play: something outside the engine changed the "
+                + "audio session. A host must leave its category, mode and preferred sample rate alone "
+                + "during a bitstream title (AE#1302)")
+    }
+
+    private func lost(reason: String, explanation: String? = nil) {
         os_unfair_lock_lock(lock)
         let handler = onLost
         onLost = nil
         os_unfair_lock_unlock(lock)
         guard let handler else { return }
+        if let explanation { EngineLog.emit(explanation, category: .swPlayback) }
         EngineLog.emit("[RemoteIOBurst] lost (\(reason)); the bursts go back to the renderer", category: .swPlayback)
-        DispatchQueue.global(qos: .userInitiated).async { handler() }
+        let kind: BurstOutputFailure.Kind = reason == AVAudioSession.interruptionNotification.rawValue ? .interrupted
+            : reason == AVAudioSession.mediaServicesWereResetNotification.rawValue ? .servicesReset : .lost
+        DispatchQueue.global(qos: .userInitiated).async { handler(kind) }
     }
 
     deinit {
@@ -341,6 +494,15 @@ final class RemoteIOBurstOutput: @unchecked Sendable {
         guard CMBlockBufferGetDataPointer(source, atOffset: 0, lengthAtOffsetOut: nil, totalLengthOut: nil,
                                           dataPointerOut: &pointer) == noErr, let pointer else { return }
         let start = Int64((pts.seconds * sampleRate).rounded())
+        // The start of a run goes out as zeros here (`AudioOutput.burstLeadInKey`).
+        if AudioOutput.burstSilenceForcedZeros != false,
+           CMGetAttachment(buffer, key: AudioOutput.burstLeadInKey, attachmentModeOut: nil) != nil {
+            let zeros = [UInt8](repeating: 0, count: frames * bytesPerFrame)
+            os_unfair_lock_lock(lock)
+            zeros.withUnsafeBytes { ring.write($0.baseAddress!, at: start, frames: Int64(frames)) }
+            os_unfair_lock_unlock(lock)
+            return
+        }
         os_unfair_lock_lock(lock)
         ring.write(UnsafeRawPointer(pointer), at: start, frames: Int64(frames))
         os_unfair_lock_unlock(lock)
@@ -389,6 +551,13 @@ final class RemoteIOBurstOutput: @unchecked Sendable {
         let snapshot = snapshotLocked()
         os_unfair_lock_unlock(lock)
         ticks += 1
+        if ticks % Self.sessionCheckTicks == 0 {
+            os_unfair_lock_lock(lock)
+            let check = !sessionChangeReported && !sessionCheckBusy
+            if check { sessionCheckBusy = true }
+            os_unfair_lock_unlock(lock)
+            if check { sessionWatchQueue.async { [weak self] in self?.checkSession() } }
+        }
         // Every second for the first 15, every 30 after, and on every resync.
         let due = ticks % 100 == 0 && (ticks <= 1500 || ticks % 3000 == 0)
         if due || snapshot.resyncs != reportedResyncs {
@@ -446,7 +615,7 @@ final class RemoteIOBurstOutput: @unchecked Sendable {
 
     // MARK: - Remote IO
 
-    private func start() -> Bool {
+    private func start(namesMediaClock: Bool) -> Bool {
         var description = AudioComponentDescription(
             componentType: kAudioUnitType_Output, componentSubType: kAudioUnitSubType_RemoteIO,
             componentManufacturer: kAudioUnitManufacturer_Apple, componentFlags: 0, componentFlagsMask: 0)
@@ -476,6 +645,15 @@ final class RemoteIOBurstOutput: @unchecked Sendable {
         var hardwareSize = size
         AudioUnitGetProperty(unit, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Output, 0, &hardware, &hardwareSize)
         if status == noErr { status = AudioOutputUnitStart(unit) }
+        if status == noErr, namesMediaClock {
+            // Start, stop about 60 ms in, name the clock, start again. Zappy's cold start shows this order in the
+            // tvOS system log. A Denon AVR-X1700H took DTS-HD at 192 kHz that way and played white noise with the clock
+            // set on the running unit (AE#1302, JordanDelorme). Runs on a background queue, never the main one.
+            usleep(60_000)
+            AudioOutputUnitStop(unit)
+            setMediaClock(unit)
+            status = AudioOutputUnitStart(unit)
+        }
         // The hardware side is the proof: any other channel count or rate means CoreAudio converts, and a
         // converted burst is noise at the receiver.
         let matches = Int(hardware.mChannelsPerFrame) == channels && hardware.mSampleRate == sampleRate
@@ -506,10 +684,37 @@ final class RemoteIOBurstOutput: @unchecked Sendable {
         AudioOutputUnitStop(unit)
         AudioUnitUninitialize(unit)
         AudioComponentInstanceDispose(unit)
+        releaseDefaultMode()
         os_unfair_lock_lock(lock)
         let snapshot = snapshotLocked()
         os_unfair_lock_unlock(lock)
         EngineLog.emit("[RemoteIOBurst] stopped, " + statsLine(snapshot), category: .swPlayback)
+    }
+
+    // MARK: - Session mode and media clock
+
+    private func releaseDefaultMode() {
+        guard holdsDefaultMode else { return }
+        holdsDefaultMode = false
+        DefaultModeHold.release()
+    }
+
+    /// Names the HDMI output as Remote IO's media clock device (property 2024). Undocumented, so a refusal
+    /// is only logged: the bursts then play on the time-sync clock as before.
+    private func setMediaClock(_ unit: AudioUnit) {
+        guard let uid = AVAudioSession.sharedInstance().currentRoute.outputs.first?.uid else {
+            EngineLog.emit("[RemoteIOBurst] media clock not set: no output in the route", category: .swPlayback)
+            return
+        }
+        // The property value is the CFStringRef itself, 8 bytes. `mediaClockUID` holds the reference.
+        let value = uid as CFString
+        mediaClockUID = value
+        var reference = Unmanaged.passUnretained(value).toOpaque()
+        let status = AudioUnitSetProperty(unit, Self.mediaClockDeviceProperty, kAudioUnitScope_Input, 0,
+                                          &reference, UInt32(MemoryLayout<UnsafeMutableRawPointer>.size))
+        EngineLog.emit("[RemoteIOBurst] media clock device "
+                       + (status == noErr ? "set to the route's output" : "refused (\(status)), staying on the time-sync clock"),
+                       category: .swPlayback)
     }
 }
 

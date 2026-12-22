@@ -204,7 +204,8 @@ final class AudioPlaybackHost {
         self.demuxer = dem
         self.duration = dem.duration
 
-        let resolvedAudioIdx: Int32 = audioSourceStreamIndex ?? dem.audioStreamIndex
+        let resolvedAudioIdx: Int32 = audioSourceStreamIndex.flatMap { dem.isSelectableAudioStream($0) ? $0 : nil }
+            ?? dem.audioStreamIndex
         guard resolvedAudioIdx >= 0, let aStream = dem.stream(at: resolvedAudioIdx) else {
             throw HostError.noAudioStream
         }
@@ -237,6 +238,10 @@ final class AudioPlaybackHost {
             takesAtmosActivator: made.takesAtmosActivator, duration: dem.duration,
             normalizationGainDB: normalizationGainDB, timeline: nil, ptsShift: .zero, token: nil))
         self.audioOutput = AudioOutput()
+        self.audioOutput?.onBurstOutputFailed = bitstreamOutputFailed
+        #if os(iOS) || os(tvOS)
+        self.audioOutput?.setNamesBurstMediaClock(bitstreamPassthrough.namesMediaClock)
+        #endif
         if case .bitstream = made.route { self.audioOutput?.keepsBurstsAcrossPause = true }
         self.audioOutput?.volume = volume
 
@@ -501,6 +506,10 @@ final class AudioPlaybackHost {
     /// track is delivered. `.off` keeps the PCM decode every audio-only session had.
     var objectAudioRendering: ObjectAudioRendering = .off
     var bitstreamPassthrough: BitstreamPassthroughPolicy = .off
+    /// Told when the bursts fell back to the renderer (`AudioOutput.onBurstOutputFailed`).
+    var bitstreamOutputFailed: (@Sendable (BurstOutputFailure) -> Void)? {
+        didSet { audioOutput?.onBurstOutputFailed = bitstreamOutputFailed }
+    }
     /// From `LoadOptions.rendersDTSXObjectAudio`: false keeps DTS on the PCM decode (AE#1060).
     var rendersDTSXObjectAudio = true
     /// The route the session's track took, `.pcm` until a load picked one.

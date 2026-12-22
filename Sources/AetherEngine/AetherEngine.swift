@@ -100,7 +100,15 @@ public final class AetherEngine: ObservableObject {
     /// Always false during initial load spin-up (`state == .loading`). On the AVPlayer paths a wait
     /// AVPlayer spends evaluating its buffering rate (every resume from pause) does not count.
     @Published public internal(set) var isBuffering: Bool = false {
-        didSet { recomputePlaybackPhase() }
+        didSet {
+            // Decide at the start of the wait. By the time it ends a seek that
+            // caused it can have landed, making that seek arm another one.
+            if isBuffering, !oldValue, shouldCatchUpLive, let host = nativeHost,
+               host.hasEverPlayed, !host.seekInFlight, !isSeeking, liveStallStartsAtEdge() {
+                pendingLiveCatchUp = (host.itemGeneration, currentSeekGeneration, currentTime, .stall)
+            }
+            recomputePlaybackPhase()
+        }
     }
 
     /// How far a mid-playback rebuffer is from resuming (AE#1168). Non-nil exactly while `playbackPhase`
@@ -791,13 +799,20 @@ public final class AetherEngine: ObservableObject {
     /// RPU could not be read. Held for the same reason as `sourceDVBLCompatID`: a reload has to judge the
     /// source after the probe that measured it is gone.
     var sourceDolbyVisionRPUProfile: Int? = nil
+    /// AE#1310: the loaded source has a Dolby Vision record but its stream head carries no RPU, so the
+    /// session presents the base layer whatever `dolbyVisionHandling` says. Held for rebuilds, which
+    /// no longer have the probe that looked. Reset on load and stop.
+    var sourceDolbyVisionRPUMissing = false
     /// The `LoadOptions.dolbyVisionHandling` this session plays under, resolved against the loaded
     /// source (AE#1157): `.automatic` or `.baseLayerOnly`, never `.baseLayerOnlyForProfile7`. A host that
     /// shows what the Profile 7-only choice did reads this after `load` returns; it already counts a
     /// Profile 5 record its own RPU corrected to 7 (AE#532), which `sourceDVProfile` does not show.
     /// Every rebuild hands this to the routes.
+    /// A source whose stream carries no RPU plays under `.baseLayerOnly` (AE#1310).
     public var sessionDolbyVisionHandling: DolbyVisionHandling {
-        loadedOptions.dolbyVisionHandling.resolved(forDolbyVisionProfile: routedDVProfile)
+        DolbyVisionRecordAudit.sessionHandling(
+            option: loadedOptions.dolbyVisionHandling, routedProfile: routedDVProfile,
+            rpuMissing: sourceDolbyVisionRPUMissing)
     }
     /// The Dolby Vision profile the loaded session routes as: the record's, or the one its own RPU
     /// corrected it to (AE#532).
@@ -1691,6 +1706,14 @@ public final class AetherEngine: ObservableObject {
     func noteMediaServicesReset(lost: Bool) {
         mediaServicesResetPending = true
         dropAtmosOutputActivator()
+        // AE#1302: on tvOS 27.4 beta the audio server crashed in its resampler as soon as the session ran
+        // eight channels at 192 kHz, with no audio played at all. A reset while this load holds that
+        // transport keeps every later load off it, so a retry cannot crash it again.
+        let sendsWide = sessionSendsBitstream && (bitstreamPassthroughCodec()?.codec.channels ?? 0) > 2
+        let setUpWide = bitstreamWideTransportTouchedAt.map { Date().timeIntervalSince($0) < 10 } ?? false
+        if sendsWide || setUpWide {
+            BitstreamOutput.barWideTransports()
+        }
         EngineLog.emit(
             "[AetherEngine] #597 media services were \(lost ? "lost" : "reset"): every audio and "
             + "video object this process holds is invalid, so the next load builds fresh native and "
@@ -2254,8 +2277,7 @@ public final class AetherEngine: ObservableObject {
         return true
     }
 
-    /// AE#444 follow-up (Sodalite#104): fires when a resume found the playhead outside the DVR window
-    /// and moved it forward.
+    /// Fires when a resume moves forward after a pause (AE#444) or live-only stall (AE#1304).
     ///
     /// The clamp itself has been right since AE#444 and is the only sane thing to do: a session paused
     /// for longer than its own buffer depth has had the position it was parked on evicted by the
@@ -2384,6 +2406,13 @@ public final class AetherEngine: ObservableObject {
     @Published public private(set) var declaredCleanAperture: CGRect? = nil {
         didSet { if oldValue != declaredCleanAperture, fillPictureArea != nil { refreshFillTransform() } }
     }
+
+    /// What the load's picture area survey found (`LoadOptions.declaresDetectedPictureArea`, AE#1260):
+    /// `.settled` with the area, which a full frame means has no bars, or `.unsettled` when the evidence
+    /// was too thin within the budget. nil when no survey ran for this source. A host can cache it per
+    /// file and pass a settled area as `declaredPictureArea` next time, which skips the survey. Reset by
+    /// every `load`; a reload of the same source keeps it and declares the same box again.
+    @Published public internal(set) var detectedPictureArea: PictureAreaDetection? = nil
 
     /// `fillPictureArea` in the coordinates of the picture the bound view presents. Under a declared
     /// clean aperture AVPlayer already shows only that part, so the host's full-frame area is moved
@@ -2777,6 +2806,15 @@ public final class AetherEngine: ObservableObject {
     /// AE#446 round 2: polls for the source coming back after a window was closed with ENDLIST.
     /// Cancelled on stop; see `handleLiveOutageWindowExhausted`.
     var liveOutageResumeWatcher: Task<Void, Never>?
+    /// AE#1304: one catch-up armed for the item under the host, see `catchUpAfterLiveStall`.
+    var pendingLiveCatchUp: (item: Int, seek: UInt64, held: Double, cause: LiveResumeClamp.Cause)?
+    /// AE#1304: an outage swap that carried the held place, because the backlog had not landed when
+    /// it was decided. The swap fires on the first segment the source cuts again, and the rest of a
+    /// burst lands tens of milliseconds later (measured: decision at 12:00:20.325, ten segments cut
+    /// from .360 to .377), so the fresh item gets the stall's catch-up once it plays.
+    /// `seek` is the generation at the swap. The swap's AE#454 fallback seek may replay once on top
+    /// of it; any further seek is the viewer's and retires the mark.
+    var liveCatchUpAfterOutageSwap: (item: Int, seek: UInt64, held: Double)?
     /// AE#446 round 3: the source read behind that poll has been given up, so the poll cannot come
     /// true. Set when the engine hands the session to the host; cleared with the session.
     var liveOutageSourceGivenUp = false
@@ -3264,6 +3302,26 @@ public final class AetherEngine: ObservableObject {
     /// (`checkBitstreamTransport`, `BitstreamOutput.prepare`). Cleared with every load, since the route
     /// can change between.
     var bitstreamCheckedTransports: [BitstreamTransport: Bool] = [:]
+    /// The running host sends a codec this session can no longer carry, though the track still goes as
+    /// bursts on another transport (DTS-HD whose eight channels failed on a reactivation, or DTS-HD that
+    /// steps down to its core): the next
+    /// reconcile rebuilds even though the track stays on passthrough.
+    var bitstreamTransportChangedUnderHost = false
+    /// What was refused when the built producer's transport stepped down to the next one or to decoding, until a rebuild
+    /// takes it along. Other rebuilds (Remote IO lost, an interruption's end) ask tvOS afresh.
+    var bitstreamStepDownRefusals: Set<BitstreamTransport> = []
+    /// The same, handed to the one load that rebuild starts. That load would ask for them again, build the
+    /// same producer and rebuild forever. Set right before the rebuild and cleared after it, so no other
+    /// title's load can take it.
+    var bitstreamRefusedForRebuild: Set<BitstreamTransport> = []
+    /// Remote IO failures under bursts for one source (`noteBitstreamOutputFailure`). Not cleared per load,
+    /// since the rebuild it asks for is a load of the same source.
+    var bitstreamOutputFailures: (source: String, count: Int)?
+    /// An interruption took Remote IO from the bursts; its end rebuilds them (`noteBitstreamOutputFailure`).
+    var bitstreamRemoteIORetryOwed = false
+    /// When this engine last asked tvOS for an eight-channel transport or prepared one. A media services
+    /// reset within 10 s of it counts as one under that transport, even before a burst went out.
+    var bitstreamWideTransportTouchedAt: Date?
     /// This load's ruling on Continuous Audio Connection, nil until made (`resolveBitstreamContinuousAudio`).
     var bitstreamContinuousAudio: Bool?
     var bitstreamContinuousAudioCheckRunning = false
@@ -3320,6 +3378,14 @@ public final class AetherEngine: ObservableObject {
     /// `LoadOptions.httpHeaders`, handed to every reader the session opens on its source, and
     /// replaced in place by `updateRequestHeaders(_:)`.
     var sessionRequestHeaders = RequestHeaderStore([:])
+
+    /// `LoadOptions.sharesSourceBytes`: the session's store of source bytes, shared by the playback
+    /// reader, the subtitle forward prefetcher and every reopen. Made per load by
+    /// `makeSourceByteStoreIfShared`, kept across restarts and reloads, ended by `endSourceByteStore`.
+    var sourceByteStore: SourceByteStore?
+    /// A store `publishError` ended with its side-fetch ban kept. The next teardown lifts the ban, so
+    /// an extractor the host kept reads the origin again once the failed readers are gone.
+    var sourceByteStoreEndedByFailure: SourceByteStore?
 
     /// AE#792: the audio-only session is an `AVPlayer` item, whose request headers AVFoundation fixed
     /// at asset creation. Reset by every load.
@@ -3486,6 +3552,11 @@ public final class AetherEngine: ObservableObject {
     /// Test seam: suspends at the start of `loadSoftware` before host creation so tests can exercise
     /// pre-host supersession while `loadSoftware` owns `preopenedDemuxer`.
     var beforeSoftwareHostBuildForTesting: (@MainActor () async -> Void)?
+    /// Test seam: off joins a raw live source as before burst joins, on both routes. The software path
+    /// sizes a cushion-only ring as the cushion plus its margin and never starts deep for a source that
+    /// stopped flowing; the loopback serves its first manifest without judging that. A short fixture
+    /// that goes quiet on purpose can then still overrun the ring (AE#1267).
+    var liveBurstJoinsForTesting = true
     /// Test seam: suspends at the start of `loadAudio` before host creation so tests can exercise
     /// pre-host supersession while `loadAudio` owns `preopenedDemuxer`.
     var beforeAudioHostBuildForTesting: (@MainActor () async -> Void)?
@@ -4524,22 +4595,41 @@ public final class AetherEngine: ObservableObject {
             return true
         }
         if session.liveOutageProductionResumed {
-            // The place to come back to, decided BEFORE the swap. It cannot be left to
-            // `LiveReloadPolicy.recoveryRejoinPosition`, which reads how far behind live the item was:
-            // a window closed with ENDLIST is a finite asset whose seekable end IS the playhead, so that
-            // distance reads zero and the rejoin aims at the edge. Measured doing exactly that, and it
-            // discards the rewind the viewer just spent the whole outage keeping.
+            // ENDLIST makes the old item's edge the held frame. Only the producer
+            // can say how much new media is available before we replace that item.
+            // AE#446 measured recoveryRejoinPosition reading zero distance here,
+            // joining the edge and discarding the rewind the viewer had kept.
+            // When fresh media clears HOLD-BACK plus one segment past the held frame, drop
+            // the override so AVPlayer joins the latest edge minus HOLD-BACK on load instead
+            // of pinning a mid-burst snapshot. It joins at a segment start, at most one
+            // segment before the target, so that margin is what keeps it from replaying.
+            // Otherwise keep the held frame so DVR, opt-out and short outages never seek
+            // backward.
             let heldPosition = currentTime
+            let catchUpTarget = liveCatchUpTarget(after: heldPosition)
+            let overridePosition: Double? = catchUpTarget == nil && heldPosition > 0 ? heldPosition : nil
             EngineLog.emit(
                 "[AetherEngine] #446 the window ran out and the source is delivering again; swapping "
-                + "the item so the session is live once more, at \(String(format: "%.2f", heldPosition))s, "
-                + "the place it held",
+                + (catchUpTarget.map {
+                    "the item to the live edge (target \(String(format: "%.2f", $0))s, held \(String(format: "%.2f", heldPosition))s)"
+                } ?? "the item at \(String(format: "%.2f", heldPosition))s, the place it held"),
                 category: .engine)
             session.clearLiveOutageEndlist()
             liveRejoinAuditUntil = Date().addingTimeInterval(20)
             liveRejoinAuditLastEmit = nil
+            let oldItem = nativeHost?.itemGeneration
             reloadStalledConsumerItem(position: heldPosition, allowPausedConsumer: true,
-                                      liveRejoinOverride: heldPosition > 0 ? heldPosition : nil)
+                                      liveRejoinOverride: overridePosition)
+            if let host = nativeHost, host.itemGeneration != oldItem {
+                if let catchUpTarget {
+                    // The new playlist can grow during the swap. Report the target at
+                    // hand-off, just as the pause clamp reports its requested position.
+                    liveResumeClamped.send(LiveResumeClamp(
+                        skippedSeconds: catchUpTarget - heldPosition, behindLiveSeconds: 0, cause: .outage))
+                } else if shouldCatchUpLive {
+                    liveCatchUpAfterOutageSwap = (host.itemGeneration, currentSeekGeneration, heldPosition)
+                }
+            }
             return true
         }
         guard liveOutageResumeWatcher == nil else { return true }
@@ -5658,7 +5748,8 @@ public final class AetherEngine: ObservableObject {
                     try await loadSession(
                         source: source, startPosition: startPosition, options: options,
                         audioSourceStreamIndex: audioSourceStreamIndex, discTitleID: discTitleID,
-                        discPlaylist: discPlaylist, attempt: attempt)
+                        discPlaylist: discPlaylist, attempt: attempt,
+                        keepsSourceByteStore: enteredAsRebuild)
                 }
             } onCancel: {
                 Task { @MainActor [weak self] in self?.abandonCancelledLoad(attempt) }
@@ -5743,6 +5834,7 @@ public final class AetherEngine: ObservableObject {
             mediaServicesWereReset: mediaServicesResetPending)
         stopInternal(resetDisplayCriteria: false, keepNativeHost: keepNativeHost,
                      keepCurrentItem: keepNativeHost && pendingInPlaceItemHandover)
+        endSourceByteStore()
         pendingInPlaceItemHandover = false
         state = .idle
         startupProgress = nil
@@ -5760,7 +5852,8 @@ public final class AetherEngine: ObservableObject {
         audioSourceStreamIndex: Int32?,
         discTitleID: Int?,
         discPlaylist: String? = nil,
-        attempt: LoadAttempt
+        attempt: LoadAttempt,
+        keepsSourceByteStore: Bool = false
     ) async throws -> SourceProbe? {
         var source = source
         // AE#1171: a folder that reads only its preferred playlist has a one-title list, and every later
@@ -5880,6 +5973,8 @@ public final class AetherEngine: ObservableObject {
         // one already running rather than starting a second.
         let startupGen = beginStartupProgress()
         // For custom sources this is a synthetic placeholder; all I/O runs against the preopened probe demuxer.
+        let priorURL = loadedURL
+        let wasCustomSource = isCustomSource
         let url: URL
         switch source {
         case .url(let u):
@@ -5897,7 +5992,15 @@ public final class AetherEngine: ObservableObject {
         }
         loadedURL = url
         loadedOptions = options
-        bitstreamCheckedTransports = [:]
+        // AE#1260: a rebuild of the same source declares the box the first session showed.
+        if !loadKeepsDynamicRange { detectedPictureArea = nil }
+        bitstreamCheckedTransports = Dictionary(uniqueKeysWithValues: bitstreamRefusedForRebuild.map { ($0, false) })
+        bitstreamRefusedForRebuild = []
+        bitstreamStepDownRefusals = []
+        bitstreamTransportChangedUnderHost = false
+        bitstreamRemoteIORetryOwed = false
+        // Kept across a rebuild of the same source, which is what the first failure asks for.
+        if bitstreamOutputFailures?.source != trackLedgerSource { bitstreamOutputFailures = nil }
         bitstreamContinuousAudio = nil
         // AE#792: a fresh store per load, so a header rotated on the previous session can never reach
         // this one through a reader that outlived it.
@@ -5919,6 +6022,9 @@ public final class AetherEngine: ObservableObject {
                 ingest.setJoinsAtPlaylistStart(options.liveJoinsAtPlaylistStart)
             }
         }
+        makeSourceByteStoreIfShared(
+            url: url, options: options,
+            keepExisting: keepsSourceByteStore && !wasCustomSource && priorURL == url)
         // AE#1129: after the host limit above, which decides whether this origin takes a second reader.
         attachmentReadPlan = resolveAttachmentReadPlan(options: options, url: url)
         // #170: the carryover is consumed by THIS load only (registration site below, or never on
@@ -6086,6 +6192,8 @@ public final class AetherEngine: ObservableObject {
         // the record. Both stay nil for every source but a Profile 5 record over a BT.2020 YCbCr HDR VUI.
         var detectedDVRPUProfile: Int? = nil
         var correctedDVProfile: Int? = nil
+        // AE#1310: a Dolby Vision record over a stream whose head carries no RPU at all.
+        var detectedDVRPUMissing = false
         var detectedCodecID: AVCodecID = AV_CODEC_ID_NONE
         var detectedFieldOrder: AVFieldOrder = AV_FIELD_UNKNOWN
         var probedAudioTracks: [TrackInfo] = []
@@ -6216,10 +6324,38 @@ public final class AetherEngine: ObservableObject {
                               + "; the record stands"),
                         category: .engine)
                 }
+                // AE#1310: a record whose stream carries no RPU is served as its base layer. Served as
+                // Dolby Vision, AVPlayer never presents a frame. Peeks the probe demuxer's own head, so
+                // playback gets the same packets and a genuine source pays one packet.
+                if DolbyVisionRecordAudit.rpuAbsenceIsWorthChecking(
+                    codecID: detectedCodecID,
+                    baseLayerPresentable: detectedDVBaseLayerPresentable,
+                    isLive: options.isLive,
+                    demuxerAssemblesLayers: probe.foldsBluRayDolbyVisionLayers
+                        || probe.joinsDolbyVisionEnhancementLayer) {
+                    let rpuWalkIndex = videoIdx
+                    let missing = await BlockingWork.detached(priority: .userInitiated) { [probe] in
+                        DolbyVisionRecordAudit.headLacksRPU(demuxer: probe, videoStreamIndex: rpuWalkIndex)
+                    }.value
+                    detectedDVRPUMissing = missing == true
+                    if missing != false {
+                        EngineLog.emit(
+                            missing == true
+                                ? "[AetherEngine] AE#1310: DV Profile \(correctedDVProfile ?? detectedDVProfileNum ?? 0) "
+                                    + "record, but the first \(DolbyVisionRecordAudit.rpuAbsenceVideoPacketBudget) "
+                                    + "video packets carry no RPU; presenting the base layer"
+                                : "[AetherEngine] AE#1310: RPU check on the stream head ended before "
+                                    + "\(DolbyVisionRecordAudit.rpuAbsenceVideoPacketBudget) video packets; "
+                                    + "the record stands",
+                            category: .engine)
+                    }
+                }
                 // AE#1157: resolved against the profile the session routes as, so a Profile 5 record the
                 // RPU corrected to 7 counts as 7. Every route decision below reads `sessionDVHandling`.
-                sessionDVHandling = options.dolbyVisionHandling.resolved(
-                    forDolbyVisionProfile: correctedDVProfile ?? detectedDVProfileNum)
+                sessionDVHandling = DolbyVisionRecordAudit.sessionHandling(
+                    option: options.dolbyVisionHandling,
+                    routedProfile: correctedDVProfile ?? detectedDVProfileNum,
+                    rpuMissing: detectedDVRPUMissing)
                 presentsDolbyVisionBaseLayer = sessionDVHandling == .baseLayerOnly
                     && detectedDVBaseLayerPresentable
                 if detectedFormat == .dolbyVision,
@@ -6454,6 +6590,7 @@ public final class AetherEngine: ObservableObject {
         sourceDolbyVisionBaseLayerPresentable = detectedDVBaseLayerPresentable
         // Before `sourceDVProfile`: its sinks may read `sessionDolbyVisionHandling`, which needs both.
         sourceDolbyVisionRPUProfile = detectedDVRPUProfile
+        sourceDolbyVisionRPUMissing = detectedDVRPUMissing
         sourceVideoFormat = detectedFormat
         sessionClampedVideoFormat = effectiveFormat
         sessionVideoBaseTransfer = detectedBaseTransfer
@@ -6517,6 +6654,7 @@ public final class AetherEngine: ObservableObject {
             preferredLanguages: options.preferredAudioLanguages,
             prefersObjectAudio: Self.prefersObjectAudio(options),
             rendersDTSX: options.rendersDTSXObjectAudio,
+            prefersLossless: options.audioBridgeMode == .lossless,
             defaultIndex: probedDefaultAudioIndex
         ) ?? (probeOpened ? nil : audioSourceStreamIndex)
         let resolvedInitialAudio = selectedAudio ?? probedDefaultAudioIndex
@@ -7495,14 +7633,14 @@ public final class AetherEngine: ObservableObject {
         let initialAudioPar = probeOpened && resolvedInitialAudio >= 0
             ? probe.stream(at: resolvedInitialAudio)?.pointee.codecpar : nil
         // Asked on the software path too: the host it builds reads the answer through `bitstreamPolicy`.
-        if options.audioBitstreamPassthrough, !options.isLive, videoTranscodeCodec == nil, let apar = initialAudioPar {
+        if options.sendsAnyBitstream, !options.isLive, videoTranscodeCodec == nil, let apar = initialAudioPar {
             let rate = Int(apar.pointee.sample_rate)
             await resolveBitstreamContinuousAudio()
             await checkBitstreamTransport(
                 for: bitstreamPolicy.candidate(for: apar.pointee.codec_id, profile: apar.pointee.profile, sampleRate: rate),
                 sourceSampleRate: rate)
         }
-        if options.audioBitstreamPassthrough, !useSoftwarePath, !options.isLive, videoTranscodeCodec == nil,
+        if options.sendsAnyBitstream, !useSoftwarePath, !options.isLive, videoTranscodeCodec == nil,
            let apar = initialAudioPar,
            let passthroughCodec = bitstreamPolicy.codec(for: apar.pointee.codec_id, profile: apar.pointee.profile,
                                                         sampleRate: Int(apar.pointee.sample_rate)) {
@@ -7979,6 +8117,8 @@ public final class AetherEngine: ObservableObject {
         userPauseCount &+= 1
         // AE#1288: the next item, still preparing, then starts paused.
         _ = noteTransportDuringEndOfItemWait(playing: false)
+        pendingLiveCatchUp = nil
+        liveCatchUpAfterOutageSwap = nil
         activeTransportHost?.pause()
         isBuffering = false
         // Paused while backgrounded: the background funnel decides (audit LIF-R201). From `.playing`
@@ -8498,12 +8638,12 @@ public final class AetherEngine: ObservableObject {
         //
         // An item that answers nothing reads as not placed, which is the behaviour this rule had
         // before, so a failed read costs the axis and never the session.
-        let landingIsPlaced = nativeVideoSession != nil && nativeHost != nil
-            ? await avPlayerLoadedRanges().contains { clockTarget >= $0.0 && clockTarget <= $0.1 }
-            : false
+        let landingRange = nativeVideoSession != nil && nativeHost != nil
+            ? await avPlayerLoadedRanges().first { clockTarget >= $0.0 && clockTarget <= $0.1 }
+            : nil
         guard loadGeneration == loadGen, seekGeneration == seekGen else { return }
         nativeVideoSession?.snapAxisAfterSeek(
-            landingItemSeconds: clockTarget, landingIsPlaced: landingIsPlaced)
+            landingItemSeconds: clockTarget, landingIsPlaced: landingRange != nil, landingRange: landingRange)
         // AE#481: and what the landing's run carries is a READING, not the composition it inherits. A
         // seek that opens a new run at a segment written on its planned position lands on a source-true
         // stretch, which nothing else in the session ever looks at: measured on the #418 chain with the
@@ -9153,6 +9293,7 @@ public final class AetherEngine: ObservableObject {
         sourceVideoProcessingFrameRate = nil
         sourceDualLayerHDR10Plan = nil
         sourceDolbyVisionRPUProfile = nil
+        sourceDolbyVisionRPUMissing = false
         sourceMeasuredFrameRate = nil
         sessionPanelHDRReadout = nil
         sessionObservedDisplayCaps = nil
@@ -9182,6 +9323,7 @@ public final class AetherEngine: ObservableObject {
         stopInternal(resetDisplayCriteria: resetDisplayCriteria,
                      finalTeardown: finalTeardown ?? resetDisplayCriteria,
                      cacheCleanupReason: .sessionStopped)
+        endSourceByteStore()
         state = .idle
         // #361: the sequence ends here without ever reaching its last checkpoint, which is the whole
         // point: nothing about a stop should read as a finished startup. Cleared in stop() and not in
@@ -10807,9 +10949,11 @@ public final class AetherEngine: ObservableObject {
         outcome == .lastOut(releaseSession: true)
     }
 
-    /// Sodalite#175: a scheduled release is stale once another engine has joined in the meantime.
-    nonisolated static func releaseStillWanted(coordinatorIsEmpty: Bool) -> Bool {
-        coordinatorIsEmpty
+    /// A scheduled release is stale once another engine has joined in the meantime (Sodalite#175) or this one
+    /// started a newer load. `generation` is nil when the host let the engine go right after `stop()`: that
+    /// engine loads nothing any more, so its release still runs (AE#1302).
+    nonisolated static func releaseStillWanted(coordinatorIsEmpty: Bool, scheduledAt: UInt64, generation: UInt64?) -> Bool {
+        coordinatorIsEmpty && (generation == nil || generation == scheduledAt)
     }
 
     #if os(iOS) || os(tvOS)
@@ -10869,10 +11013,11 @@ public final class AetherEngine: ObservableObject {
     private func scheduleAudioSessionDeactivation() {
         let generation = loadGeneration
         audioSessionDeactivationTask = enqueueAudioSessionTransition { [weak self] in
-            guard let self else { return }
-            guard !Task.isCancelled, await self.loadGeneration == generation else { return }
-            guard await Self.releaseStillWanted(coordinatorIsEmpty: SharedOutputCoordinator.shared.isEmpty) else {
-                EngineLog.emit("[SharedOutput] release dropped: another engine joined before it ran", category: .engine)
+            guard !Task.isCancelled else { return }
+            let current = await self?.loadGeneration
+            guard await AetherEngine.releaseStillWanted(coordinatorIsEmpty: SharedOutputCoordinator.shared.isEmpty,
+                                                        scheduledAt: generation, generation: current) else {
+                EngineLog.emit("[SharedOutput] release dropped: a newer load or another engine came first", category: .engine)
                 return
             }
             AetherEngine.deactivateSharedAudioSession()
@@ -10956,6 +11101,8 @@ public final class AetherEngine: ObservableObject {
         liveOutageResumeWatcher?.cancel()
         liveOutageResumeWatcher = nil
         liveOutageSourceGivenUp = false
+        pendingLiveCatchUp = nil
+        liveCatchUpAfterOutageSwap = nil
         liveReloadWatchdogTask?.cancel()
         liveReloadWatchdogTask = nil
         // Audit CORE-1: the #65/#93 recovery rungs belong to the session being torn down. Left
@@ -11043,6 +11190,7 @@ public final class AetherEngine: ObservableObject {
         playbackPanelProbe = nil
         airPlayServedMasterToReceiver = false
         extractorYieldState.deactivate()
+        sideReaderLinkGate.setVideoBufferedAhead(nil)
         setPendingRecoverySeekTarget(nil)
         // #127: readiness + deferred host seeks are session-scoped; the host-side sink can't clear them
         // once nativeCancellables are gone.
@@ -11069,7 +11217,7 @@ public final class AetherEngine: ObservableObject {
         for entry in scrubThumbs {
             Task { await entry.extractor.shutdown() }
         }
-        scrubToneMapper.reset()
+        scrubToneMapper.resetInBackground()
 
         softwareCancellables.removeAll()
         stopNowPlayingPublisher(clearCard: false)
@@ -11269,19 +11417,32 @@ public final class AetherEngine: ObservableObject {
     }
 }
 
-/// AE#444 follow-up (Sodalite#104): what a resume after a long pause had to do, for a host that wants
-/// to say so.
+/// How far a resume moved after a pause or a live-only interruption.
 public struct LiveResumeClamp: Sendable, Equatable {
-    /// Seconds the playhead was moved FORWARD: the content the sliding window took while the session
-    /// was paused, which is what the viewer does not get to see.
+    /// Seconds skipped by the resume. An outage swap reports the target at hand-off,
+    /// before the replacement item chooses its starting segment.
     public let skippedSeconds: Double
     /// How far behind the live edge the resumed position is. Zero when the clamp was an edge snap,
     /// which is what a live-only session with no DVR window gets.
     public let behindLiveSeconds: Double
 
-    public init(skippedSeconds: Double, behindLiveSeconds: Double) {
+    /// Why the resume moved (AE#1304). A host that words its notice after a pause ("the pause
+    /// outlasted the buffer") reads this, since a stall or an outage moves a viewer who never paused.
+    public let cause: Cause
+
+    public enum Cause: Sendable, Equatable {
+        /// Play after a pause found the position outside the window (AE#444).
+        case pause
+        /// A live-only session caught up after the source ran dry and handed over a backlog.
+        case stall
+        /// A live-only session caught up when a window closed by a source outage was replaced.
+        case outage
+    }
+
+    public init(skippedSeconds: Double, behindLiveSeconds: Double, cause: Cause = .pause) {
         self.skippedSeconds = skippedSeconds
         self.behindLiveSeconds = behindLiveSeconds
+        self.cause = cause
     }
 }
 
