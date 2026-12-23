@@ -125,6 +125,10 @@ public enum ToneMapSourcePeak: String, Equatable, Sendable {
 /// spline expanded into one cubic in the spline's own coordinate and scaled to PQ, so the shader spends one
 /// fused multiply-add on the coordinate and three on the cubic per component. On the A12 the chain is
 /// limited by arithmetic: written out term by term, the curve took 4.5 ms of GPU time per 4K frame.
+///
+/// The optional trim (`DoviL2TrimShape`, CB1's signed CM2.9 L2 curve) composes after the roll-off, on the
+/// target's PQ range: `m` (the roll-off's value) goes to `trimT · F(m / trimT)`. Neutral words leave every
+/// value as it is, and the shader skips the whole evaluation for them, so paths without a trim pay nothing.
 struct FrameChainToneMapParams: Equatable {
     /// The knee in PQ: values below it pass unchanged.
     var kneePQ: Float
@@ -136,13 +140,22 @@ struct FrameChainToneMapParams: Equatable {
     var c1: Float
     var c2: Float
     var c3: Float
+    /// The target peak in PQ (`F`'s domain: x = m / trimT).
+    var trimT: Float
+    /// The trim words, centred and normalized (`DoviL2TrimShape`); 0 is neutral.
+    var trimS: Float
+    var trimO: Float
+    var trimG: Float
 
     /// The params that leave every value as it is: the knee sits above any PQ value, and `frameChainToneMap`
     /// returns `e` for `e < kneePQ`. 16 is far above the 1.0 of PQ and finite, so a fast-math compile cannot
     /// read the compare as against infinity. The scale and the cubic are 0 so the unused roll-off stays finite.
-    static let identity = FrameChainToneMapParams(kneePQ: 16, xScale: 0, xOffset: 0, c0: 0, c1: 0, c2: 0, c3: 0)
+    /// The trim is neutral, and `trimT` 1 keeps the unused division finite.
+    static let identity = FrameChainToneMapParams(kneePQ: 16, xScale: 0, xOffset: 0, c0: 0, c1: 0, c2: 0, c3: 0,
+                                                  trimT: 1, trimS: 0, trimO: 0, trimG: 0)
 
-    private init(kneePQ: Float, xScale: Float, xOffset: Float, c0: Float, c1: Float, c2: Float, c3: Float) {
+    private init(kneePQ: Float, xScale: Float, xOffset: Float, c0: Float, c1: Float, c2: Float, c3: Float,
+                 trimT: Float, trimS: Float, trimO: Float, trimG: Float) {
         self.kneePQ = kneePQ
         self.xScale = xScale
         self.xOffset = xOffset
@@ -150,13 +163,50 @@ struct FrameChainToneMapParams: Equatable {
         self.c1 = c1
         self.c2 = c2
         self.c3 = c3
+        self.trimT = trimT
+        self.trimS = trimS
+        self.trimO = trimO
+        self.trimG = trimG
     }
 
-    /// `frameChainToneMap` for one component, as the shader evaluates it in Float: the CPU mirror.
+    /// The params of `curve` alone, its trim neutral.
+    init(_ curve: BT2390ToneCurve) {
+        self.init(curve, trim: nil)
+    }
+
+    /// The params of `curve` with `trim` (nil: neutral) composed after its roll-off.
+    init(_ curve: BT2390ToneCurve, trim: DoviL2TrimShape?) {
+        let ks = curve.kneeStart, peak = curve.sourcePeakPQ, m = curve.maxLum
+        let rollOff = 1 - ks
+        kneePQ = Float(ks * peak)
+        xScale = Float(1 / (peak * rollOff))
+        xOffset = Float(ks / rollOff)
+        // (2t^3 - 3t^2 + 1) ks + (t^3 - 2t^2 + t)(1 - ks) + (3t^2 - 2t^3) m, collected by power of t.
+        c0 = Float(ks * peak)
+        c1 = Float(rollOff * peak)
+        c2 = Float((-3 * ks - 2 * rollOff + 3 * m) * peak)
+        c3 = Float((2 * ks + rollOff - 2 * m) * peak)
+        trimT = Float(BT2390ToneCurve.pq(nits: curve.targetPeakNits))
+        trimS = Float(trim?.slopeTrim ?? 0)
+        trimO = Float(trim?.offsetTrim ?? 0)
+        trimG = Float(trim?.powerTrim ?? 0)
+    }
+
+    /// `frameChainToneMap` for one component, as the shader evaluates it in Float: the CPU mirror. The
+    /// roll-off first, then the trim on its result — the same order and the same expressions the Metal
+    /// helper runs, so a test that compares them compares the shader itself.
     func apply(_ e: Float) -> Float {
         let x = min(max(e * xScale - xOffset, 0), 1)
         let p = ((c3 * x + c2) * x + c1) * x + c0
-        return e < kneePQ ? e : p
+        var m = e < kneePQ ? e : p
+        if trimS != 0 || trimO != 0 || trimG != 0 {
+            let tx = min(max(m / trimT, 0), 1)
+            let y = 1 - tx
+            let u = tx * tx * y * y
+            let v = trimO * y + trimS * tx - 4 * trimG * tx * y
+            m = trimT * u * v + m
+        }
+        return m
     }
 
     /// The largest value the curve gives (its roll-off at x = 1), `frameChainToneMapCeiling` in the shader.

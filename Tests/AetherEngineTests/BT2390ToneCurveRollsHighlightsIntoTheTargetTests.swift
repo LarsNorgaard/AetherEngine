@@ -102,7 +102,7 @@ struct BT2390ToneCurveRollsHighlightsIntoTheTargetTests {
             worst = max(worst, abs(mapped - Float(curve.map(pq: Double(e)))) * 1023)
         }
         #expect(worst < 0.1, "max \(worst) codes")
-        #expect(MemoryLayout<FrameChainToneMapParams>.size == 7 * MemoryLayout<Float>.size)
+        #expect(MemoryLayout<FrameChainToneMapParams>.size == 11 * MemoryLayout<Float>.size)
     }
 
     @Test func issue957TheProbesToneMapModeReadsItsTarget() throws {

@@ -25,6 +25,11 @@ struct DualLayerFrameToneMapMetadata: Sendable, Equatable {
     var l1AvgPQ: UInt16?
     /// The RPU's `source_max_pq`, a 12-bit PQ code. 0 when the RPU names none.
     var sourceMaxPQ: UInt16
+    /// The frame's CM2.9 Level 2 creative trim blocks (`DoviL2TrimAnchor`), as many as the RPU
+    /// carries (capped by the attachment at `DualLayerToneMapAttachment.maxTrims`). Empty when the
+    /// RPU has no L2 blocks, in which case the tone map keeps its base BT.2390 shape. Defaults to
+    /// empty so the members stay optional in that order.
+    var l2Trims: [DoviL2TrimAnchor] = []
     /// True only on a delivered frame whose pixels went through the composer. Side data and
     /// compose requests carry false; bypass and fallback paths carry no metadata at all.
     var composed: Bool
@@ -89,11 +94,17 @@ enum DualLayerToneMapAttachment {
     /// undocumented Dolby Vision keys in `DoviDisplayMetadata`.
     static let key = "AetherEngineFELToneMap"
 
-    /// 12 bytes: "AETM", version 1, flags (bit 0: composed), L1 max, L1 avg (0xFFFF when absent),
-    /// source max, all big endian.
+    /// 12 bytes of header — "AETM", version, flags (bit 0: composed), L1 max, L1 avg (0xFFFF when
+    /// absent), source max, all big endian — then the trim count and each CM2.9 L2 anchor as four
+    /// big-endian 16-bit words (target max, slope, offset, power). Version 1 payloads (the header
+    /// alone) read as absent: a frame from an older build in the same process does not exist, so
+    /// the version only ever moves forward with the code that writes it.
     private static let magic: [UInt8] = [0x41, 0x45, 0x54, 0x4D]
-    private static let version: UInt8 = 1
+    private static let version: UInt8 = 2
     private static let absent16: UInt16 = 0xFFFF
+    /// The most anchors one payload carries. CM2.9 streams carry a handful; an RPU with more keeps
+    /// the lowest-target ones, the ones nearest any realistic display peak.
+    static let maxTrims = 8
 
     static func attach(_ metadata: DualLayerFrameToneMapMetadata, to buffer: CVPixelBuffer) {
         CVBufferSetAttachment(buffer, key as CFString, encode(metadata) as CFData, .shouldNotPropagate)
@@ -108,27 +119,45 @@ enum DualLayerToneMapAttachment {
         CVBufferRemoveAttachment(buffer, key as CFString)
     }
 
-    private static func encode(_ metadata: DualLayerFrameToneMapMetadata) -> Data {
+    static func encode(_ metadata: DualLayerFrameToneMapMetadata) -> Data {
         var bytes = magic
         bytes += [version, metadata.composed ? 1 : 0]
         for value in [metadata.l1MaxPQ ?? absent16, metadata.l1AvgPQ ?? absent16, metadata.sourceMaxPQ] {
             bytes += [UInt8(value >> 8), UInt8(value & 0xFF)]
         }
+        // Sorted by target peak so the cap below drops the anchors farthest above any display.
+        let trims = Array(metadata.l2Trims.sorted { $0.targetMaxPQ < $1.targetMaxPQ }.prefix(maxTrims))
+        bytes += [UInt8(trims.count)]
+        for trim in trims {
+            for value in [trim.targetMaxPQ, trim.slope, trim.offset, trim.power] {
+                bytes += [UInt8(value >> 8), UInt8(value & 0xFF)]
+            }
+        }
         return Data(bytes)
     }
 
-    private static func decode(_ data: Data) -> DualLayerFrameToneMapMetadata? {
+    static func decode(_ data: Data) -> DualLayerFrameToneMapMetadata? {
         let bytes = [UInt8](data)
-        guard bytes.count == 12,
+        guard bytes.count >= 12,
               Array(bytes[0..<4]) == magic,
               bytes[4] == version,
               bytes[5] <= 1 else { return nil }
         func u16(_ i: Int) -> UInt16 { UInt16(bytes[i]) << 8 | UInt16(bytes[i + 1]) }
         let max = u16(6), avg = u16(8)
+        let count = bytes.count > 12 ? Int(bytes[12]) : 0
+        guard bytes.count == 13 + count * 8, count <= maxTrims else { return nil }
+        var trims: [DoviL2TrimAnchor] = []
+        trims.reserveCapacity(count)
+        for i in 0..<count {
+            let base = 13 + i * 8
+            trims.append(DoviL2TrimAnchor(targetMaxPQ: u16(base), slope: u16(base + 2),
+                                          offset: u16(base + 4), power: u16(base + 6)))
+        }
         return DualLayerFrameToneMapMetadata(
             l1MaxPQ: max == absent16 ? nil : max,
             l1AvgPQ: avg == absent16 ? nil : avg,
             sourceMaxPQ: u16(10),
+            l2Trims: trims,
             composed: bytes[5] == 1)
     }
 }

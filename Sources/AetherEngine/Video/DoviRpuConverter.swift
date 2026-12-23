@@ -199,7 +199,9 @@ public enum DoviRpuConverter {
     }
 
     /// The frame's tone-mapping source values out of its parsed RPU: the per-frame L1 statistics
-    /// plus the `source_max_pq` fallback (`DualLayerFrameToneMapMetadata`). Read before the mode-2
+    /// plus the `source_max_pq` fallback (`DualLayerFrameToneMapMetadata`), and the CM2.9 Level 2
+    /// creative trim blocks (`DoviL2TrimAnchor`), sorted by target peak so the attachment's cap
+    /// keeps the anchors nearest a realistic display. Read before the mode-2
     /// conversion rewrites the RPU in hand. nil when the RPU carries no display metadata at all;
     /// a `use_prev_vdr_rpu_flag` frame borrows the previous frame's instead.
     static func extractToneMapSource(rpu: OpaquePointer) -> DualLayerFrameToneMapMetadata? {
@@ -210,10 +212,22 @@ public enum DoviRpuConverter {
             l1Max = l1.pointee.max_pq
             l1Avg = l1.pointee.avg_pq
         }
+        var trims: [DoviL2TrimAnchor] = []
+        let l2 = dm.pointee.dm_data.level2
+        if let list = l2.list, l2.len > 0 {
+            for i in 0..<Int(l2.len) {
+                guard let t = list[i] else { continue }
+                trims.append(DoviL2TrimAnchor(targetMaxPQ: t.pointee.target_max_pq,
+                                              slope: t.pointee.trim_slope,
+                                              offset: t.pointee.trim_offset,
+                                              power: t.pointee.trim_power))
+            }
+        }
+        trims.sort { $0.targetMaxPQ < $1.targetMaxPQ }
         let sourceMax = dm.pointee.source_max_pq
         guard l1Max != nil || sourceMax > 0 else { return nil }
         return DualLayerFrameToneMapMetadata(l1MaxPQ: l1Max, l1AvgPQ: l1Avg, sourceMaxPQ: sourceMax,
-                                             composed: false)
+                                             l2Trims: trims, composed: false)
     }
     #endif
 

@@ -136,16 +136,17 @@ final class FrameChain {
     }
 
     /// Retargets the chain's fused tone map to a new curve and source without rebuilding: same
-    /// kernels, same textures, same pools, so the FEL-to-HDR10 path can pay it per frame. Throws
+    /// kernels, same textures, same pools, so the FEL-to-HDR10 path can pay it per frame. `trim` is
+    /// the frame's own CM2.9 L2 trim selection (nil: neutral). Throws
     /// unless the chain runs as one round-trip kernel around a single tone-map stage (the only
     /// shape the tone mapper builds at its own size).
-    func updateToneMap(curve: BT2390ToneCurve, source: HDR10StaticMetadata) throws {
+    func updateToneMap(curve: BT2390ToneCurve, source: HDR10StaticMetadata, trim: DoviL2TrimShape? = nil) throws {
         guard isRoundTripOnly,
               stages.count == 1,
               let stage = stages.first as? ToneMapStage else {
             throw Failure("chain is not a single fused tone map")
         }
-        stage.update(curve: curve, source: source)
+        stage.update(curve: curve, source: source, trim: trim)
         roundTripToneMap = stage.fusedToneMap
     }
 
@@ -399,17 +400,19 @@ final class ToneMapStage: FrameChainStage {
     private var io: MetalFrameIO?
 
     /// `source` is the title's HDR10 metadata; the declared volume is that metadata after the curve.
-    init(curve: BT2390ToneCurve, source: HDR10StaticMetadata) {
+    /// `trim` is the CM2.9 L2 creative trim the FEL-to-HDR10 path selected for this frame (nil: neutral).
+    init(curve: BT2390ToneCurve, source: HDR10StaticMetadata, trim: DoviL2TrimShape? = nil) {
         self.curve = curve
-        params = FrameChainToneMapParams(curve)
+        params = FrameChainToneMapParams(curve, trim: trim)
         outputColorVolume = .hdr10(curve.outputMetadata(from: source))
     }
 
     /// Retargets the stage to a new curve without reallocating anything: the FEL-to-HDR10 path
-    /// runs a per-frame L1 peak through one chain rather than rebuilding it per frame.
-    func update(curve: BT2390ToneCurve, source: HDR10StaticMetadata) {
+    /// runs a per-frame L1 peak through one chain rather than rebuilding it per frame. `trim` is the
+    /// frame's own CM2.9 L2 trim selection (nil: neutral).
+    func update(curve: BT2390ToneCurve, source: HDR10StaticMetadata, trim: DoviL2TrimShape? = nil) {
         self.curve = curve
-        params = FrameChainToneMapParams(curve)
+        params = FrameChainToneMapParams(curve, trim: trim)
         outputColorVolume = .hdr10(curve.outputMetadata(from: source))
     }
 
@@ -737,16 +740,27 @@ enum FrameChainShaderSource {
 
     // AE#957: BT2390ToneCurve.map on each PQ-coded component, its spline as one cubic (FrameChainToneMapParams).
     // Both sides of the knee are computed and one is picked, so the cost does not depend on the picture.
-    // Below the knee the value comes back unchanged.
+    // Below the knee the value comes back unchanged. The optional CM2.9 L2 trim (DoviL2TrimShape, CB1's
+    // signed curve) composes after it, on the target's range: trimT is the target peak in PQ, and neutral
+    // words (all three 0) skip the whole evaluation.
     struct FrameChainToneMapParams {
         float kneePQ; float xScale; float xOffset; float c0; float c1; float c2; float c3;
+        float trimT; float trimS; float trimO; float trimG;
     };
     // The scalar form is the curve; the float3 one applies it to each component, so the two cannot drift. The
     // params come by value so a kernel whose buffer is function-constant guarded can pass a local copy.
     inline float frameChainToneMapScalar(float e, FrameChainToneMapParams t) {
         float x = saturate(fma(e, t.xScale, -t.xOffset));
         float p = fma(fma(fma(t.c3, x, t.c2), x, t.c1), x, t.c0);
-        return select(p, e, e < t.kneePQ);
+        float m = select(p, e, e < t.kneePQ);
+        // F(x) = x + x^2(1-x)^2 * (o(1-x) + s*x - 4g*x(1-x)) on the target's range; the trim words are 0
+        // on every path without a trim, and the uniform branch keeps those paths at the old cost.
+        if (t.trimS == 0.0f && t.trimO == 0.0f && t.trimG == 0.0f) return m;
+        float tx = saturate(m / t.trimT);
+        float y = 1.0f - tx;
+        float u = tx * tx * y * y;
+        float v = fma(t.trimO, y, t.trimS * tx) - 4.0f * t.trimG * tx * y;
+        return fma(t.trimT, u * v, m);
     }
     inline float3 frameChainToneMap(float3 e, constant FrameChainToneMapParams &t) {
         FrameChainToneMapParams q = t;

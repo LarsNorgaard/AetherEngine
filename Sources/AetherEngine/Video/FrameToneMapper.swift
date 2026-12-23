@@ -487,7 +487,8 @@ final class FrameToneMapper: @unchecked Sendable {
         let status = VideoProcessingStatus(stages: [.toneMap], sourcePeakNits: curve.sourcePeakNits,
                                            sourcePeak: peak.from, targetPeakNits: targetPeakNits)
         do {
-            let built = try felChain(for: curve, source: source, width: picture.width, height: picture.height)
+            let built = try felChain(for: curve, source: source, width: picture.width, height: picture.height,
+                                     l2Trims: toneMap.l2Trims)
             let (output, work) = try built.encode(input, picture: picture)
             built.attach(from: input, to: output)
             lastPassThroughNote = nil
@@ -503,17 +504,21 @@ final class FrameToneMapper: @unchecked Sendable {
 
     /// The FEL chain for this frame's curve at this size: built once, then retargeted per frame
     /// (`FrameChain.updateToneMap`), which reallocates nothing; rebuilt only when the size changes.
+    /// `l2Trims` are the frame's CM2.9 Level 2 blocks: `DoviL2TrimShape.select` picks the shape for
+    /// this target peak and the chain composes it after the BT.2390 roll-off, so the creative trim
+    /// rides the same per-frame retarget as the curve (no trim blocks: neutral, the base curve alone).
     /// Throws when there is no Metal device, like the HDR10 chain.
-    private func felChain(for curve: BT2390ToneCurve, source: HDR10StaticMetadata, width: Int, height: Int) throws
-        -> FrameChain {
+    private func felChain(for curve: BT2390ToneCurve, source: HDR10StaticMetadata, width: Int, height: Int,
+                          l2Trims: [DoviL2TrimAnchor]) throws -> FrameChain {
+        let trim = DoviL2TrimShape.select(anchors: l2Trims, targetPeakNits: curve.targetPeakNits)
         if let chain, chainSize.map({ $0 == (width, height) }) == true {
-            try chain.updateToneMap(curve: curve, source: source)
+            try chain.updateToneMap(curve: curve, source: source, trim: trim)
             return chain
         }
         guard let device, let queue else { throw FrameToneMapperError.noMetalDevice }
         let built = try FrameChain(device: device, queue: queue, sourceWidth: width, sourceHeight: height,
                                    targetWidth: width, targetHeight: height,
-                                   stages: [ToneMapStage(curve: curve, source: source)])
+                                   stages: [ToneMapStage(curve: curve, source: source, trim: trim)])
         let rebuilt = chain != nil
         chain = built
         chainSize = (width, height)

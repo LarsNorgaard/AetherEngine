@@ -12,6 +12,15 @@ the public-API contract.
 
 ### Added
 
+- **The FEL-to-HDR10 tone map honors the source's CM2.9 Level 2 creative trims.** The composed FEL
+  frame was rolled off with BT.2390 alone, ignoring the creative trim blocks the RPU carries for the
+  displays the grade was made for. Each frame's L2 blocks now travel with its tone-map metadata, and the
+  stage composes the signed trim curve CB1's LLDV→HDR10 output builds from the three primary words
+  (slope, offset, power) after the BT.2390 roll-off, on the target's range: anchors bracketing the
+  configured target peak blend by PQ distance, anything outside takes the nearest anchor, and the shape
+  holds black, the target peak and both end tangents, so the roll-off's endpoints do not move. A source
+  without L2 blocks (or neutral words) is bit-identical to before, and the trim only runs on the FEL
+  path where an RPU carries it, on frames whose peak builds a curve.
 - **A Dolby Vision Profile 5 title plays as HDR10 on a display without Dolby Vision (`LoadOptions.videoProcessing`).**
   A Profile 5 source has no HDR10 base layer, so a panel that takes HDR10 but not Dolby Vision got
   AVPlayer's own conversion, with no say over its brightness. With the option on and the
