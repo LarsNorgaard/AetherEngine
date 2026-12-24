@@ -21,6 +21,7 @@ xcuserdata/
 DerivedData/
 .netrc
 build/
+__pycache__/
 
 # DemoPlayerMac is a demo that should always build against FFmpegBuild's
 # current main HEAD (the same thing AetherEngine itself floats to). A

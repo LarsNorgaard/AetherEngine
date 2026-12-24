@@ -15,20 +15,56 @@ on:
   workflow_dispatch:
     inputs:
       runner:
-        description: Runner label for the macOS jobs (empty = the usual runner)
+        description: Runner label for the macOS jobs (empty = GitHub's, and macCI when GitHub has none free)
         type: string
         required: false
+      ipa_tests_only:
+        description: Of the macOS jobs, only the all-traits gate tier (the code a Rivulet IPA is built from)
+        type: boolean
+        default: false
 
 # A PR gets its newest commit tested, so a push supersedes the run before it. On main every commit
 # keeps its run: cancelling a merge's run when the next push lands left 27 of 100 runs cancelled and a
 # red one that could not be traced back to the commit that caused it.
 # A manual run that names a runner gets a group of its own, so it does not wait for the push run on
-# GitHub's image, and a runner that is off does not hold up main.
+# GitHub's image, and a runner that is off does not hold up main. A manual run without one (`auto`)
+# starts the runs that do the work, so it must not share a group with them either.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}-${{ inputs.runner || 'default' }}
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ inputs.runner || (github.event_name == 'workflow_dispatch' && 'auto' || 'default') }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  # A manual run without a `runner`. A queued job cannot change runner, so this one starts the same
+  # workflow on GitHub's image and moves it to macCI (paid per minute, https://macci.dev) after 5
+  # minutes without a Mac. On macCI only `test-macos-all-traits` runs: it covers the components a
+  # Rivulet IPA is built with. `-f runner=xcode-27` stays on GitHub's image.
+  auto:
+    name: macOS jobs (GitHub, then macCI)
+    if: github.event_name == 'workflow_dispatch' && !inputs.runner
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    permissions:
+      contents: read
+      actions: write
+    env:
+      GITHUB_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - run: python3 Scripts/test_ci_mac_fallback.py
+
+      - name: Run on the first Mac there is
+        env:
+          IPA_TESTS_ONLY: ${{ inputs.ipa_tests_only }}
+        run: |
+          python3 Scripts/ci-mac-fallback.py run --workflow ci.yml \
+            --input "ipa_tests_only=$IPA_TESTS_ONLY" --macci-input ipa_tests_only=true \
+            --needed-job "swift test (macOS, all traits)"
+
+      - name: Stop that run too when this one is cancelled
+        if: cancelled()
+        run: python3 Scripts/ci-mac-fallback.py cancel
+
   # One toolchain: GitHub's `xcode-27` image (macOS 27.0, default Xcode 27.0 27A266a), the same
   # Xcode the engine is consumed and released from. The earlier macos-15 lanes resolved
   # `latest-stable` to Xcode 26.3, whose Swift 6.2 disagreed with 6.4 in both directions (6.4
@@ -43,12 +79,13 @@ jobs:
   # maintainer's Mac (self-hosted runner, label `aether-local`, a newer Xcode 27), one job at a time, with the build kept
   # between runs. On GitHub's image these jobs took half an hour to an hour. The two simulator
   # builds stay on GitHub and run beside them. That PR run is a pre-check; the toolchain gate
-  # is main's run on the image above, which every merge gets. Pushes to main, manual runs without a `runner`, PRs from
+  # is main's run on the image above, which every merge gets. Pushes to main, PRs from
   # forks and Dependabot's PRs (new action code nobody has read yet) stay on GitHub's `xcode-27`
   # image entirely: a fork must never run code on that Mac, and the repo asks for approval before
   # any outside contributor's workflow runs at all. While the Mac is off, a same-repo PR's test jobs
   # wait in the queue for it.
-  # A manual run can name another runner for all its macOS jobs with the `runner` input.
+  # A manual run can name another runner for all its macOS jobs with the `runner` input; without it,
+  # the `auto` job above picks GitHub's image or macCI.
   # The three all-traits jobs (two test jobs and `docs-tests`) share one kept build folder, and
   # ci-extended.yml's release run on the Mac uses the same `default` and `all-traits` folders. That is safe because the Mac has one runner,
   # which takes one job at a time; a second `aether-local` runner needs a folder per job.
@@ -59,6 +96,8 @@ jobs:
   # does not test the same code again. If that list cannot be read, the whole PR counts.
   changes:
     name: change scope
+    # Skipped in the `auto` run, and every job that needs it with it.
+    if: github.event_name != 'workflow_dispatch' || inputs.runner
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -126,7 +165,7 @@ jobs:
   test-macos:
     name: swift test (macOS)
     needs: changes
-    if: needs.changes.outputs.scope != 'docs'
+    if: needs.changes.outputs.scope != 'docs' && !inputs.ipa_tests_only
     runs-on: ${{ inputs.runner || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login != 'dependabot[bot]') && 'aether-local' || 'xcode-27' }}
     timeout-minutes: 30
     steps:
@@ -266,7 +305,7 @@ jobs:
   test-macos-integration:
     name: swift test (macOS, all traits, integration tier)
     needs: changes
-    if: needs.changes.outputs.scope != 'docs'
+    if: needs.changes.outputs.scope != 'docs' && !inputs.ipa_tests_only
     runs-on: ${{ inputs.runner || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login != 'dependabot[bot]') && 'aether-local' || 'xcode-27' }}
     timeout-minutes: 40
     steps:
@@ -304,7 +343,7 @@ jobs:
   build-tvos:
     name: xcodebuild (tvOS Simulator)
     needs: changes
-    if: needs.changes.outputs.scope != 'docs'
+    if: needs.changes.outputs.scope != 'docs' && !inputs.ipa_tests_only
     runs-on: ${{ inputs.runner || 'xcode-27' }}
     timeout-minutes: 30
     steps:
@@ -341,7 +380,7 @@ jobs:
   build-ios:
     name: xcodebuild (iOS Simulator)
     needs: changes
-    if: needs.changes.outputs.scope != 'docs'
+    if: needs.changes.outputs.scope != 'docs' && !inputs.ipa_tests_only
     runs-on: ${{ inputs.runner || 'xcode-27' }}
     timeout-minutes: 30
     steps:

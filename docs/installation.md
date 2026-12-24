@@ -36,7 +36,7 @@ Next step: [guide.md › First player](guide.md#first-player).
 
 PRs from branches of this repo run the three `swift test` jobs on the maintainer's Mac with a newer Xcode 27 first. That run is a pre-check, not the toolchain gate. Fork PRs and Dependabot PRs run on GitHub's image.
 
-A manual run of `ci.yml` can send its macOS jobs to another runner: `gh workflow run ci.yml -f runner=<label>`. Without the input they run on GitHub's image.
+A manual run of `ci.yml` can send its macOS jobs to another runner: `gh workflow run ci.yml -f runner=<label>`. Without the input they start on GitHub's image. If no Mac is free within 5 minutes, the run moves to [macCI](https://macci.dev), a paid runner, and does only the all-traits gate tier there. A real test failure is never run again. `-f runner=xcode-27` stays on GitHub's image. `Scripts/ci-mac-fallback.py` makes the switch.
 
 What CI runs:
 
