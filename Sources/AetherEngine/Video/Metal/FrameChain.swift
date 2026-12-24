@@ -858,12 +858,15 @@ enum FrameChainShaderSource {
         return 0.5f * f3 - 0.5f * f2;
     }
 
-    // The chroma plane at `pos` (pixel coordinates, texel centres at integers) with 4x4 Catmull-Rom
-    // taps, clamped at the edges. Sharper than the bilinear filter without Lanczos' ringing, so a
-    // chroma edge keeps its place through the tone map instead of smearing over the luma samples.
+    // The chroma plane at `pos` with 4x4 Catmull-Rom taps, clamped at the edges. `pos` is in the
+    // sampler's pixel coordinates (texel centres at j + 0.5), the convention `chromaSitingSamplePos`
+    // answers in, so the half shift lands an exact siting read on a whole texel. Sharper than the
+    // bilinear filter without Lanczos' ringing, so a chroma edge keeps its place through the tone map
+    // instead of smearing over the luma samples.
     inline float2 frameChainChromaSample(texture2d<float, access::read> cTex, float2 pos) {
-        int2 base = int2(floor(pos));
-        float2 f = pos - float2(base);
+        float2 q = pos - 0.5;
+        int2 base = int2(floor(q));
+        float2 f = q - float2(base);
         int2 lim = int2(int(cTex.get_width()) - 1, int(cTex.get_height()) - 1);
         float2 acc = float2(0.0);
         for (uint j = 0; j < 4; j++) {
