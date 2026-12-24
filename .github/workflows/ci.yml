@@ -13,6 +13,11 @@ on:
   pull_request:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      runner:
+        description: Runner label for the macOS jobs (empty = the usual runner)
+        type: string
+        required: false
 
 # A PR gets its newest commit tested, so a push supersedes the run before it. On main every commit
 # keeps its run: cancelling a merge's run when the next push lands left 27 of 100 runs cancelled and a
@@ -41,6 +46,7 @@ jobs:
   # image entirely: a fork must never run code on that Mac, and the repo asks for approval before
   # any outside contributor's workflow runs at all. While the Mac is off, a same-repo PR's test jobs
   # wait in the queue for it.
+  # A manual run can name another runner for all its macOS jobs with the `runner` input.
   # The three all-traits jobs (two test jobs and `docs-tests`) share one kept build folder, and
   # ci-extended.yml's release run on the Mac uses the same `default` and `all-traits` folders. That is safe because the Mac has one runner,
   # which takes one job at a time; a second `aether-local` runner needs a folder per job.
@@ -89,7 +95,7 @@ jobs:
     name: swift test (doc-reading suites)
     needs: changes
     if: needs.changes.outputs.scope == 'docs'
-    runs-on: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login != 'dependabot[bot]') && 'aether-local' || 'xcode-27' }}
+    runs-on: ${{ inputs.runner || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login != 'dependabot[bot]') && 'aether-local' || 'xcode-27' }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -119,7 +125,7 @@ jobs:
     name: swift test (macOS)
     needs: changes
     if: needs.changes.outputs.scope != 'docs'
-    runs-on: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login != 'dependabot[bot]') && 'aether-local' || 'xcode-27' }}
+    runs-on: ${{ inputs.runner || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login != 'dependabot[bot]') && 'aether-local' || 'xcode-27' }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -207,7 +213,7 @@ jobs:
     name: swift test (macOS, all traits)
     needs: changes
     if: needs.changes.outputs.scope != 'docs'
-    runs-on: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login != 'dependabot[bot]') && 'aether-local' || 'xcode-27' }}
+    runs-on: ${{ inputs.runner || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login != 'dependabot[bot]') && 'aether-local' || 'xcode-27' }}
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -259,7 +265,7 @@ jobs:
     name: swift test (macOS, all traits, integration tier)
     needs: changes
     if: needs.changes.outputs.scope != 'docs'
-    runs-on: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login != 'dependabot[bot]') && 'aether-local' || 'xcode-27' }}
+    runs-on: ${{ inputs.runner || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login != 'dependabot[bot]') && 'aether-local' || 'xcode-27' }}
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -297,12 +303,13 @@ jobs:
     name: xcodebuild (tvOS Simulator)
     needs: changes
     if: needs.changes.outputs.scope != 'docs'
-    runs-on: xcode-27
+    runs-on: ${{ inputs.runner || 'xcode-27' }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: runner.environment != 'self-hosted'
         with:
           path: ~/Library/Caches/org.swift.swiftpm/repositories
           key: swiftpm-repos-${{ hashFiles('Package.resolved') }}
@@ -333,12 +340,13 @@ jobs:
     name: xcodebuild (iOS Simulator)
     needs: changes
     if: needs.changes.outputs.scope != 'docs'
-    runs-on: xcode-27
+    runs-on: ${{ inputs.runner || 'xcode-27' }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: runner.environment != 'self-hosted'
         with:
           path: ~/Library/Caches/org.swift.swiftpm/repositories
           key: swiftpm-repos-${{ hashFiles('Package.resolved') }}

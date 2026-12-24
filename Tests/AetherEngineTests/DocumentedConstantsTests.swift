@@ -888,17 +888,18 @@ final class DocumentedConstantsTests: XCTestCase {
 
     /// The Swift and Xcode rows in README and docs/installation.md are the toolchain CI builds and tests with, not a taste
     /// (audit OPS-103): every macOS job on main runs on the `xcode-27` image and none selects another Xcode.
-    /// Moving CI to another image without the rows, or the rows without CI, fails here. The one other
-    /// choice is the maintainer's Mac for a same-repo PR, which still falls back to `xcode-27`; main always
-    /// runs on the image, so the rows stay what main is tested with.
+    /// Moving CI to another image without the rows, or the rows without CI, fails here. The other choices
+    /// are the maintainer's Mac for a same-repo PR and the `runner` input of a manual run, and both fall
+    /// back to `xcode-27`; a push to main always runs on the image, so the rows stay what main is tested with.
     func testToolchainRowsAreTheOnesCITestsWith() throws {
         let ci = try sourceFile(".github/workflows/ci.yml")
-        let sameRepoPROnMac = "${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login != 'dependabot[bot]') && 'aether-local' || 'xcode-27' }}"
+        let imageByDefault = "${{ inputs.runner || 'xcode-27' }}"
+        let sameRepoPROnMac = "${{ inputs.runner || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login != 'dependabot[bot]') && 'aether-local' || 'xcode-27' }}"
         let macOSJobs = ci.components(separatedBy: "runs-on: ").dropFirst()
             .map { entry in entry.prefix { !$0.isNewline } }
             .filter { !$0.hasPrefix("ubuntu") }
         XCTAssertFalse(macOSJobs.isEmpty, "ci.yml has no macOS job")
-        XCTAssertTrue(macOSJobs.allSatisfy { $0 == "xcode-27" || $0 == sameRepoPROnMac },
+        XCTAssertTrue(macOSJobs.allSatisfy { $0 == imageByDefault || $0 == sameRepoPROnMac },
                       "macOS jobs run on \(macOSJobs)")
         XCTAssertFalse(ci.contains("xcode-version:"), "a job selects its own Xcode instead of the image's")
         let docs = try documentation()
