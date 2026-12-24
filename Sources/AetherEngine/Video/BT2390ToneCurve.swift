@@ -220,19 +220,6 @@ struct FrameChainToneMapParams: Equatable {
         let scale: Float = i > 0 ? max(min(mapped / i, i / mapped), 0) : 1
         return (mapped, scale)
     }
-
-    init(_ curve: BT2390ToneCurve) {
-        let ks = curve.kneeStart, peak = curve.sourcePeakPQ, m = curve.maxLum
-        let rollOff = 1 - ks
-        kneePQ = Float(ks * peak)
-        xScale = Float(1 / (peak * rollOff))
-        xOffset = Float(ks / rollOff)
-        // (2t^3 - 3t^2 + 1) ks + (t^3 - 2t^2 + t)(1 - ks) + (3t^2 - 2t^3) m, collected by power of t.
-        c0 = Float(ks * peak)
-        c1 = Float(rollOff * peak)
-        c2 = Float((-3 * ks - 2 * rollOff + 3 * m) * peak)
-        c3 = Float((2 * ks + rollOff - 2 * m) * peak)
-    }
 }
 
 /// Which tone map params a Dolby Vision Profile 5 frame gets (follows Level 1), pure so it is testable without

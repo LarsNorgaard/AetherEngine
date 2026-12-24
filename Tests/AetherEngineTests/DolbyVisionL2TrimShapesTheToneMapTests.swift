@@ -78,7 +78,8 @@ struct DolbyVisionL2TrimShapesTheToneMapTests {
         for i in 1...4096 {
             let e = Float(i) / 4096
             let now = params.apply(e)
-            #expect(now >= previous)
+            // The roll-off ends flat, where neighbouring Floats can round either way.
+            #expect(now >= previous - 1e-6)
             previous = now
             // The Double reference: the roll-off as the shader evaluates it, then the composition
             // out = trimT * F(m / trimT), which is m + trimT * (F(x) - x) expanded.
@@ -129,10 +130,13 @@ struct DolbyVisionL2TrimShapesTheToneMapTests {
         let above = try #require(DoviL2TrimShape.select(anchors: [Self.lowAnchor, Self.highAnchor],
                                                        targetPeakNits: 4000))
         #expect(above == Self.highAnchor.shape)
-        // A target exactly on an anchor takes that anchor's shape, not a blend.
+        // A target on an anchor takes that anchor's shape, to within the rounding of its 12-bit PQ code.
         let exact = try #require(DoviL2TrimShape.select(anchors: [Self.lowAnchor, Self.highAnchor],
                                                         targetPeakNits: 1000))
-        #expect(exact == Self.highAnchor.shape)
+        let high = Self.highAnchor.shape
+        #expect(abs(exact.slopeTrim - high.slopeTrim) < 1e-4)
+        #expect(abs(exact.offsetTrim - high.offsetTrim) < 1e-4)
+        #expect(abs(exact.powerTrim - high.powerTrim) < 1e-4)
     }
 
     @Test func unusableAnchorsAndTargetsGiveNoShape() {
