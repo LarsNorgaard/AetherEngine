@@ -22,8 +22,10 @@ on:
 # A PR gets its newest commit tested, so a push supersedes the run before it. On main every commit
 # keeps its run: cancelling a merge's run when the next push lands left 27 of 100 runs cancelled and a
 # red one that could not be traced back to the commit that caused it.
+# A manual run that names a runner gets a group of its own, so it does not wait for the push run on
+# GitHub's image, and a runner that is off does not hold up main.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ inputs.runner || 'default' }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
