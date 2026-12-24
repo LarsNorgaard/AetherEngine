@@ -64,11 +64,15 @@ struct FELHostDeliveryTests {
     private final class BufferDeliveries: @unchecked Sendable {
         private let lock = NSLock()
         private var buffers: [CVPixelBuffer] = []
+        private var metadata: [Data?] = []
         func record(_ buffer: CVPixelBuffer, _ pts: CMTime, _ hdr10: Data?) {
             lock.lock()
             buffers.append(buffer)
+            metadata.append(hdr10)
             lock.unlock()
         }
+        /// The HDR10+ payload each frame was delivered with.
+        var hdr10Plus: [Data?] { lock.lock(); defer { lock.unlock() }; return metadata }
         var snapshot: [CVPixelBuffer] { lock.lock(); defer { lock.unlock() }; return buffers }
         var count: Int { lock.lock(); defer { lock.unlock() }; return buffers.count }
     }
@@ -332,6 +336,86 @@ struct FELHostDeliveryTests {
                 CMTime(value: 2, timescale: 24), nil)
         host.settleFramePipeline()
         #expect(deliveries.count == 1, "marked frames are dropped once the stage is disabled")
+        decoder.close()
+    }
+
+    // MARK: - Generated HDR10+
+
+    private static let generatingPlan = DualLayerHDR10Plan(width: 64, height: 64, targetPeakNits: 800,
+                                                           generatesHDR10Plus: true)
+
+    /// A frame above the target goes out as composed, with a valid HDR10+ message and the master's peak in
+    /// its static metadata; the base layer gets none. No GPU work, so this also runs without a device.
+    @Test
+    @MainActor
+    @available(macOS 26, iOS 26, tvOS 26, visionOS 26, *)
+    func aGeneratingPlanSendsComposedFramesUnmappedWithHDR10Plus() throws {
+        let host = SoftwarePlaybackHost()
+        host.dualLayerHDR10Plan = Self.generatingPlan
+        let decoder = Self.primedDecoder()
+        let deliveries = BufferDeliveries()
+        let handler = host.upscaledFrameHandler(
+            { buffer, pts, hdr10 in deliveries.record(buffer, pts, hdr10) },
+            decoder: decoder, frameRate: 24)
+        let stage = try #require(host.frameToneMapper as? FrameToneMapper)
+
+        let values = try Self.mappedValues()
+        let composed = try Self.markedBuffer(values: values)
+        let plain = try #require(Self.makeBuffer())
+        handler(composed, CMTime(value: 0, timescale: 24), nil)
+        handler(plain, CMTime(value: 1, timescale: 24), nil)
+        host.settleFramePipeline()
+
+        let got = deliveries.snapshot
+        try #require(got.count == 2)
+        #expect(got[0] === composed, "the display maps it, so the engine must not")
+        let payload = try #require(deliveries.hdr10Plus[0])
+        let valid = payload.withUnsafeBytes { raw -> Bool in
+            guard let base = raw.baseAddress else { return false }
+            return HDR10PlusMetadataScan.validT35(base.assumingMemoryBound(to: UInt8.self), raw.count)
+        }
+        #expect(valid)
+        let mastering = try #require(Self.metadata(of: composed)).masteringPeakNits
+        #expect(abs(mastering - values.hdr10Source().masteringPeakNits) < 0.001)
+        #expect(got[1] === plain)
+        #expect(deliveries.hdr10Plus[1] == nil, "a base-layer frame has no RPU statistics to go with it")
+        #expect(stage.delivered?.stages == [], "no tone map ran")
+        #expect(stage.disabledReason == nil)
+        decoder.close()
+    }
+
+    /// The stream's own HDR10+ always wins: the stage stops and the base layer carries it.
+    @Test
+    @available(macOS 26, iOS 26, tvOS 26, visionOS 26, *)
+    func aStreamWithItsOwnHDR10PlusGetsNoneGenerated() throws {
+        let stage = FrameToneMapper(felPlan: Self.generatingPlan, frameInterval: 1.0 / 24, device: nil)
+        guard case .passThrough = stage.begin(try Self.markedBuffer(values: try Self.mappedValues()),
+                                              pts: .zero, carriesHDR10Plus: true) else {
+            Issue.record("HDR10+ in the stream switches the stage off at once")
+            return
+        }
+        #expect(stage.disabled?.cause == .hdr10Plus)
+    }
+
+    /// Stripping would remove the message on the way out, so the frame takes the mapped path instead.
+    @Test
+    @MainActor
+    @available(macOS 26, iOS 26, tvOS 26, visionOS 26, *)
+    func strippingHDR10PlusKeepsTheEnginesOwnToneMap() throws {
+        let host = SoftwarePlaybackHost()
+        host.dualLayerHDR10Plan = Self.generatingPlan
+        host.stripsHDR10Plus = true
+        let decoder = Self.primedDecoder()
+        let deliveries = BufferDeliveries()
+        let handler = host.upscaledFrameHandler(
+            { buffer, pts, hdr10 in deliveries.record(buffer, pts, hdr10) },
+            decoder: decoder, frameRate: 24)
+        let handoff = try Self.markedBuffer(values: try Self.handoffValues())
+        handler(handoff, CMTime(value: 0, timescale: 24), nil)
+        host.settleFramePipeline()
+        try #require(deliveries.count == 1)
+        #expect(deliveries.hdr10Plus[0] == nil)
+        #expect(Self.metadata(of: handoff)?.masteringPeakNits == Self.generatingPlan.targetPeakNits)
         decoder.close()
     }
 

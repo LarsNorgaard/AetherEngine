@@ -767,7 +767,7 @@ log stream --level debug --predicate 'subsystem == "de.superuser404.AetherEngine
 | I14 | A stall that does not recover ends in a reported stop, never an endless base-layer fallback: `composerStalled` is reported once, outside every lock, after `maxComposeStallBypassFrames` frames in one stall or more than `maxComposeStallEpisodes` verdicts without a healthy stretch; packets are refused afterwards | `DualLayerGpuSlotWaitTests.endlessStallIsReported`, `repeatedStallsAreReported`, `healthyStretchResetsTheEpisodeCount` |
 | I15 | After an in-place frame fails on the GPU, every later frame of that decoder takes the pool path, so a failure shows the base layer instead of dropping the frame | `DoviFelInPlaceComposeTests.corruptFrameTurnsInPlaceOff` |
 | I16 | A composed frame's tone-map marker (per-frame RPU L1, `source_max_pq` fallback, never L6) belongs to exactly that frame's PTS/sequence; every bypass and fallback arrives unmarked | `FELToneMapMetadataCorrelationTests` |
-| I17 | On the FEL-to-HDR10 path a composed frame is mapped, handed off with the target's HDR10 metadata, or dropped — never delivered unmapped — and any disable latches the decoder to the base layer for the session | `FELToneMapperStageTests`, `FELHostDeliveryTests`, `FELForceBaseLayerTests`, `FELHDR10OutputPolicyTests` |
+| I17 | On the FEL-to-HDR10 path a composed frame is mapped, handed off with the target's HDR10 metadata, or dropped, never delivered unmapped unless it carries generated HDR10+ metadata, and any disable latches the decoder to the base layer for the session | `FELToneMapperStageTests`, `FELHostDeliveryTests`, `FELForceBaseLayerTests`, `FELHDR10OutputPolicyTests` |
 
 ### 5.13 FEL-to-HDR10 on an HDR10-only display
 
@@ -784,7 +784,16 @@ With `LoadOptions.videoProcessing` set, a Profile 7 FEL load the dual-layer rout
 - an unmarked frame is the base layer and passes through as decoded;
 - a marked frame that cannot be encoded is dropped and counted as a failure.
 
-A marked frame is never passed through raw: its pixels are graded for the master peak, not the target. The host pipeline's pass-through gate (`SoftwarePlaybackHost.felPassThroughGate`) drops a marked frame its completion never mapped, so a failed completion or an overrun cannot deliver unmapped composed pixels either.
+Without generated HDR10+ (below), a marked frame is never passed through raw: its pixels are graded for the master peak, not the target. The host pipeline's pass-through gate (`SoftwarePlaybackHost.felPassThroughGate`) drops a marked frame its completion never mapped, so a failed completion or an overrun cannot deliver unmapped composed pixels either.
+
+**Generated HDR10+.** With `VideoProcessingOptions.generatesHDR10Plus` the stage skips the tone map and lets an HDR10+ display do it:
+
+- `HDR10PlusFrameStatistics` measures the composed frame on the CPU from a grid of about 32,000 pixels, without the black bars above and below. The RPU's Level 1 cannot replace this: it has no distribution, and its average is a mean of PQ values, not of light. Level 1's maximum only raises `MaxSCL` when the grid missed a small highlight.
+- The message is HDR10+ Profile A: application version 1, nine distribution entries, no tone curve, target luminance 0. The frame's pixels stay unmapped, or the picture would be mapped twice. Its static metadata names the master's peak (10,000 nit when the RPU names none).
+- The metadata travels with its frame through `PipelinedFrameStage` to `SampleBufferRenderer`, which attaches it.
+- A stream with its own HDR10+ never gets generated metadata: it refuses the route at load, or switches the stage off later. A load that strips HDR10+ keeps the tone map.
+- A frame that cannot be measured is tone mapped as usual, and the log says so once. After 48 frames one line gives the mean time per frame.
+- Each frame is measured alone, with no smoothing over time. Whether a display pumps in brightness because of that, and whether tvOS sends the metadata over HDMI, is not verified.
 
 **Precision.** The composed frame is 10-bit PQ in a pixel buffer; the tone-map kernel decodes it to float in registers, applies BT.2390, and encodes 10-bit PQ out. The FEL chain's single stage fuses into the one kernel, so there is no intermediate texture; multi-stage chains use `rgba16Float` intermediates.
 

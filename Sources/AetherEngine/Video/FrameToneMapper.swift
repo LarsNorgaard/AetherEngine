@@ -20,7 +20,9 @@ import Metal
 /// frame carries its own per-frame RPU peak, so the one chain is retargeted per frame rather than rebuilt
 /// per title. Unmarked frames are the base layer and pass through as decoded; marked frames are mapped,
 /// handed off with rewritten HDR10 attachments when they need no curve, or dropped — never passed through
-/// raw, since their pixels are graded for the master peak, not the target. The host's pipeline drops a
+/// raw, since their pixels are graded for the master peak, not the target. The one exception is a plan that
+/// generates HDR10+: the marked frame then goes out unmapped with metadata for the display to map it by.
+/// The host's pipeline drops a
 /// marked frame its completion never mapped (its pass-through gate), so a failure or overrun can never
 /// deliver an unmapped composed frame; disabling also latches the decoder to the base layer at once.
 @available(tvOS 26, iOS 26, macOS 26, visionOS 26, *)
@@ -176,6 +178,10 @@ final class FrameToneMapper: @unchecked Sendable {
     private var lastPassThroughNote: String?
     private var isDisabled = false
     private var backgroundRefusalNoted = false
+    /// Frames sent with generated HDR10+ and the time that took, for the one timing line.
+    private var describedFrames = 0
+    private var describeMs = 0.0
+    private var undescribedNoted = false
     private var _forcedCommandBufferError: Error?
 
     /// Test seam: stands in for the command buffer's error on every frame that completes while set.
@@ -218,7 +224,7 @@ final class FrameToneMapper: @unchecked Sendable {
         let start = DispatchTime.now().uptimeNanoseconds
         switch begin(input, pts: pts, carriesHDR10Plus: carriesHDR10Plus, ipt: ipt) {
         case .passThrough, .later, .drop: return nil
-        case let .ready(output): return output
+        case let .ready(output), let .readyWithHDR10Plus(output, _): return output
         case let .gpu(work, complete):
             work.commandBuffer.commit()
             work.commandBuffer.waitUntilCompleted()
@@ -464,6 +470,10 @@ final class FrameToneMapper: @unchecked Sendable {
         guard let toneMap = DualLayerToneMapAttachment.read(from: input), toneMap.composed else {
             return .passThrough
         }
+        if case .fel(let plan) = mode, plan.generatesHDR10Plus,
+           let described = describeForHDR10Plus(input, picture: picture, toneMap: toneMap) {
+            return described
+        }
         let source = toneMap.hdr10Source()
         guard let peak = toneMap.sourcePeak(),
               let curve = BT2390ToneCurve(sourcePeakNits: peak.nits, targetPeakNits: targetPeakNits) else {
@@ -500,6 +510,49 @@ final class FrameToneMapper: @unchecked Sendable {
             recordFailure(error)
             return .drop
         }
+    }
+
+    /// A composed frame as it is, with HDR10+ metadata generated from its own pixels, for a display that
+    /// tone maps it itself. Its static metadata names the master, not the target: nothing was mapped, and
+    /// a display that ignores HDR10+ has only these values to go by. Nil when the frame cannot be
+    /// described; the caller then maps it to the target. The caller holds `processLock`.
+    private func describeForHDR10Plus(_ input: CVPixelBuffer, picture: FrameUpscaler.PictureRegion,
+                                      toneMap: DualLayerFrameToneMapMetadata) -> PipelinedFrameStage.Begun? {
+        let start = DispatchTime.now().uptimeNanoseconds
+        guard let statistics = HDR10PlusFrameStatistics.measure(input, x: picture.x, y: picture.y,
+                                                                width: picture.width, height: picture.height),
+              let payload = HDR10PlusGeneratedMetadata.coreMediaPayload(statistics: statistics,
+                                                                        l1MaxPQ: toneMap.l1MaxPQ) else {
+            if !undescribedNoted {
+                undescribedNoted = true
+                EngineLog.emit("[DualLayerHDR10] no HDR10+ metadata for a composed frame, tone mapping it instead",
+                               category: .swPlayback)
+            }
+            return nil
+        }
+        let source = toneMap.hdr10Source()
+        let output = HDR10StaticMetadata(maxCLL: source.maxCLL, maxFALL: source.maxFALL,
+                                         masteringPeakNits: toneMap.sourceMaxPQ > 0 ? source.masteringPeakNits : 10_000,
+                                         masteringMinNits: 0)
+        CVBufferSetAttachment(input, kCVImageBufferMasteringDisplayColorVolumeKey,
+                              output.masteringDisplayColorVolume as CFData, .shouldPropagate)
+        CVBufferSetAttachment(input, kCVImageBufferContentLightLevelInfoKey,
+                              output.contentLightLevel as CFData, .shouldPropagate)
+        lastPassThroughNote = nil
+        if let peak = toneMap.sourcePeak() {
+            // No stage: the display does the mapping.
+            let status = VideoProcessingStatus(stages: [], sourcePeakNits: peak.nits,
+                                               sourcePeak: peak.from, targetPeakNits: targetPeakNits)
+            if let handler = publishDelivered(status) { handler(.processed(status)) }
+        }
+        describedFrames += 1
+        describeMs += Double(DispatchTime.now().uptimeNanoseconds - start) / 1_000_000
+        if describedFrames == Self.budgetWindow {
+            EngineLog.emit(String(format: "[DualLayerHDR10] generated HDR10+: %.2f ms mean over %d frames at %.1f ms interval",
+                                  describeMs / Double(describedFrames), describedFrames, frameInterval * 1000),
+                           category: .swPlayback)
+        }
+        return .readyWithHDR10Plus(input, payload)
     }
 
     /// The FEL chain for this frame's curve at this size: built once, then retargeted per frame

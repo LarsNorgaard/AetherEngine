@@ -66,6 +66,8 @@ final class PipelinedFrameStage: @unchecked Sendable {
         case passThrough
         /// Deliver this buffer; nothing is on the GPU.
         case ready(CVPixelBuffer)
+        /// `ready`, with HDR10+ metadata the stage generated for a frame that came in without any.
+        case readyWithHDR10Plus(CVPixelBuffer, Data)
         /// Deliver what `complete` returns once `work` completed (nil: the original frame). `complete` gets
         /// the hold time in milliseconds and runs on a Metal completion thread.
         case gpu(EncodedGPUWork, complete: @Sendable (_ holdMs: Double) -> CVPixelBuffer?)
@@ -116,7 +118,8 @@ final class PipelinedFrameStage: @unchecked Sendable {
     private final class Entry: @unchecked Sendable {
         let original: CVPixelBuffer
         let pts: CMTime
-        let hdr10Plus: Data?
+        /// The frame's own, or what the stage generated; set before the entry is `done`, read after.
+        var hdr10Plus: Data?
         let generation: UInt64
         /// Let go in `hand`, once the frame was delivered or dropped; only `submit` and `hand` touch it.
         var hold: AnyObject?
@@ -182,6 +185,9 @@ final class PipelinedFrameStage: @unchecked Sendable {
             finish(entry, output: nil, inline: alone)
         case let .ready(output):
             finish(entry, output: output, inline: alone)
+        case let .readyWithHDR10Plus(output, metadata):
+            entry.hdr10Plus = metadata
+            finish(entry, output: output, inline: alone)
         case .drop:
             finish(entry, output: nil, inline: alone, dropped: true)
         case let .gpu(work, complete):
@@ -192,6 +198,9 @@ final class PipelinedFrameStage: @unchecked Sendable {
                 switch next {
                 case .passThrough, .later: finish(entry, output: nil, inline: false)
                 case let .ready(output): finish(entry, output: output, inline: false)
+                case let .readyWithHDR10Plus(output, metadata):
+                    entry.hdr10Plus = metadata
+                    finish(entry, output: output, inline: false)
                 case .drop: finish(entry, output: nil, inline: false, dropped: true)
                 case let .gpu(work, complete): commit(entry, work, complete: complete, start: start)
                 }

@@ -12,17 +12,13 @@ the public-API contract.
 
 ### Added
 
-- **HDR10+ dynamic metadata can be generated from a Dolby Vision frame's own scene statistics.** A
-  composed FEL frame from a title without HDR10+ in its base layer left the display with static
-  HDR10 only: no per-scene guidance for its tone mapping. `HDR10PlusGeneratedMetadata` builds the
-  ST 2094-40 (application type 4) message from the RPU's Level 1 statistics — `MaxSCL` and
-  `AverageMaxRGB` from `max_pq` / `avg_pq`, as normalized linear light (1 = 10000 nit, the
-  standard's 0.00001-step unit), one processing window, no L2 curve (`tone_mapping_flag` 0), so a
-  receiver applies its own scene mapping — the receiver-applies-it-once contract CB1's HDR10+
-  recipe states. The message comes out as the T.35 bytes `kCMSampleAttachmentKey_HDR10PlusPerFrameData`
-  documents and is validated with the engine's own complete ST 2094-40 check before it leaves.
-  This chunk is the generator; wiring it into the FEL delivery (and the CB1 Bezier curve fit)
-  follows in the next chunks.
+- **A composed FEL frame can go out with HDR10+ metadata generated for it.** On a display without Dolby
+  Vision, a Profile 7 FEL title was always tone mapped to one fixed peak in the engine. With the new
+  `VideoProcessingOptions.generatesHDR10Plus` (off by default) the engine measures each composed frame,
+  attaches HDR10+ metadata (ST 2094-40, Profile A, no tone curve) and leaves the pixels unmapped, so an
+  HDR10+ display does the mapping scene by scene. A title with HDR10+ of its own never gets generated
+  metadata. A frame that cannot be measured is tone mapped as before. How a display reacts to the
+  generated metadata is not measured yet.
 - **The FEL-to-HDR10 tone map honors the source's CM2.9 Level 2 creative trims.** The composed FEL
   frame was rolled off with BT.2390 alone, ignoring the creative trim blocks the RPU carries for the
   displays the grade was made for. Each frame's L2 blocks now travel with its tone-map metadata, and the

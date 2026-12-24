@@ -4069,7 +4069,7 @@ The frame budget is 90% of the frame interval: 37.5 ms at 24 fps, 15 ms at 60 fp
 
 #### `videoProcessing`
 
-Opt in to picture processing for HDR10 titles brighter than the display (#957). A `VideoProcessingOptions` with `targetPeakNits`, the display's peak luminance, and `followsDolbyVisionLevel1` (default true, Dolby Vision Profile 5 only: see [Profile 5 on an HDR10 display](formats.md#profile-5-on-an-hdr10-display)) and `convertsDolbyVisionProfile5` (default true; false leaves a Profile 5 title to Apple's decoder on the native route and still tone maps HDR10) and `tonemapsHDR10` (default true; false leaves HDR10 titles to the display, so a host can ask for the Profile 5 conversion alone; the log says `not taken (the host leaves HDR10 tone mapping to the display)`). nil (the default) is off.
+Opt in to picture processing for HDR10 titles brighter than the display (#957). A `VideoProcessingOptions` with `targetPeakNits`, the display's peak luminance, and `followsDolbyVisionLevel1` (default true, Dolby Vision Profile 5 only: see [Profile 5 on an HDR10 display](formats.md#profile-5-on-an-hdr10-display)) and `convertsDolbyVisionProfile5` (default true; false leaves a Profile 5 title to Apple's decoder on the native route and still tone maps HDR10) and `tonemapsHDR10` (default true; false leaves HDR10 titles to the display, so a host can ask for the Profile 5 conversion alone; the log says `not taken (the host leaves HDR10 tone mapping to the display)`) and `generatesHDR10Plus` (default false, Profile 7 FEL only: see FEL with generated HDR10+ below). nil (the default) is off.
 
 **What it costs.** A processed title plays on `SoftwarePlaybackHost`, not AVPlayer:
 
@@ -4132,6 +4132,12 @@ A Dolby Vision Profile 5 HEVC source has no HDR10 base layer (IPT-PQ-c2), so a d
 
 **FEL-to-HDR10.** The same option drives a Profile 7 FEL load the dual-layer route took, on a display that takes HDR10 but not Dolby Vision: it composes both layers and tone maps each composed frame to `targetPeakNits` with its own per-frame RPU L1 peak (`source_max_pq` when a frame carries no L1, never L6), strips the Dolby Vision attachments, and presents HDR10 with the target as the mastering peak. A frame at or below the target takes the same HDR10 handoff without a curve, and the base layer passes through as decoded. The peak never refuses the route; the load logs one `[DualLayerHDR10] taken: ...` / `not taken (<reason>)` line either way. Differences from the HDR10 route above: only the first delivery publishes `$activeVideoProcessing` (the L1 peak varies frame to frame); a disable latches the decoder to the base layer instead of the failure memory, never returns to the native route, and a rebuilt host re-arms the stage. Design: [dolby-vision-fel.md, 5.13](dolby-vision-fel.md#513-fel-to-hdr10-on-an-hdr10-only-display).
 
+**FEL with generated HDR10+.** With `generatesHDR10Plus` on, each composed frame goes out unmapped with HDR10+ metadata measured from that frame, and the display does the tone mapping.
+
+- Turn it on only for a display that supports HDR10+. tvOS does not report that, so the host has to ask the user. Any other display maps the full-range picture from its static HDR10 metadata.
+- A title with HDR10+ of its own never gets generated metadata, and neither does a load with `hdr10PlusHandling` `.strip`, which is tone mapped to `targetPeakNits`.
+- `$activeVideoProcessing` publishes with empty `stages`, and `videoFormat` stays `.hdr10`.
+
 #### `autoplay`
 
 `autoplay` describes THIS MOUNT and nothing after it. The rebuilds a session makes on its own (`reloadAtCurrentPosition`, an option correction, the AirPlay LAN swap, an audio-delay change) come back in the transport state the session is in, not in this one.
@@ -4175,7 +4181,7 @@ So correcting it through `reloadAtCurrentPosition(applying:)` does nothing. Call
 | `LineArtSettings` | `mode` (a `LineArtSettings.Mode`: `.restore`, `.restoreSoft`, `.denoise`, `.upscaleOnly`; default `.restore`), `size` (a `LineArtSettings.Size`: `.small`, `.medium`, `.large`; default `.small`). `LoadOptions.lineArt`; see [`lineArt`](#lineart). |
 | `EWALanczosSettings` | `filter` (an `EWALanczosSettings.Filter`, default `.ewaLanczos`), `antiringing` (nil for the filter's own value, or 0 to 1), `sigmoid` (default false). `LoadOptions.ewaLanczos`; see [`ewaLanczos`](#ewalanczos). |
 | `EWALanczosSettings.Filter` | `.ewaLanczos`, `.ewaLanczosSharp`, `.ewaLanczos4Sharpest`, libplacebo's three EWA Lanczos presets; `libplaceboName` gives `ewa_lanczos`, `ewa_lanczossharp`, `ewa_lanczos4sharpest`. |
-| `VideoProcessingOptions` | `targetPeakNits`, the display's peak in nit; `followsDolbyVisionLevel1`, whether a Profile 5 title maps each scene from its own Level 1 peak; `convertsDolbyVisionProfile5`, whether the engine converts a Profile 5 title at all; `tonemapsHDR10`, whether an HDR10 title is tone mapped. `LoadOptions.videoProcessing`; see [`videoProcessing`](#videoprocessing). |
+| `VideoProcessingOptions` | `targetPeakNits`, the display's peak in nit; `followsDolbyVisionLevel1`, whether a Profile 5 title maps each scene from its own Level 1 peak; `convertsDolbyVisionProfile5`, whether the engine converts a Profile 5 title at all; `tonemapsHDR10`, whether an HDR10 title is tone mapped; `generatesHDR10Plus`, whether a composed FEL frame goes out unmapped with generated HDR10+ metadata. `LoadOptions.videoProcessing`; see [`videoProcessing`](#videoprocessing). |
 | `VideoProcessingStatus` | `stages` (`[VideoProcessingStage]`), `sourcePeakNits`, `sourcePeak` (a `ToneMapSourcePeak`), `targetPeakNits`, `convertsDolbyVisionProfile5` (a Profile 5 source reconstructed from IPT), `disabledReason` (set when the processing switched itself off mid-session). See [Picture processing status](#picture-processing-status). |
 | `VideoProcessingStage` | `.toneMap`, the BT.2390 tone map. |
 | `ToneMapSourcePeak` | `.mastering`, `.maxCLL`, `.l1Max` / `.sourceMaxPQ` (FEL-to-HDR10) or `.dolbyVisionL1` (Profile 5 scenes): which of the source's values set the peak the tone map starts from. |

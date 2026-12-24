@@ -37,6 +37,17 @@ struct DualLayerHDR10RouteDecisionTests {
                 == "[DualLayerHDR10] taken: 3840x2160, tone map composed FEL to 800 nit, strip RPU, present HDR10")
     }
 
+    /// Off unless the host asks: tvOS does not say whether the display supports HDR10+.
+    @Test func generatedHDR10PlusFollowsTheOption() throws {
+        #expect(try Self.plan().generatesHDR10Plus == false)
+        let asked = Self.decide(options: VideoProcessingOptions(targetPeakNits: 800, generatesHDR10Plus: true))
+        #expect(asked.plan?.generatesHDR10Plus == true)
+        #expect(asked.logLine == "[DualLayerHDR10] taken: 3840x2160, composed FEL with generated HDR10+, "
+                + "no tone map, strip RPU, present HDR10")
+        #expect(Self.decide(options: VideoProcessingOptions(targetPeakNits: 800, generatesHDR10Plus: true),
+                            carriesHDR10Plus: true) == .notTaken(.hdr10Plus))
+    }
+
     /// Each exit, with every earlier check passing, so the order is pinned too.
     @Test func everyOtherLoadKeepsItsRoute() {
         typealias R = DualLayerHDR10RouteDecision.Reason

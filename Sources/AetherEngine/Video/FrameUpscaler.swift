@@ -380,7 +380,7 @@ final class FrameUpscaler: @unchecked Sendable {
         let output: CVPixelBuffer?
         switch begun {
         case .passThrough, .later, .drop: output = nil
-        case let .ready(buffer): output = buffer
+        case let .ready(buffer), let .readyWithHDR10Plus(buffer, _): output = buffer
         case let .gpu(work, complete):
             work.commandBuffer.commit()
             work.commandBuffer.waitUntilCompleted()

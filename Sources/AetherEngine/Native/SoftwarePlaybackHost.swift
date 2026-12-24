@@ -1666,7 +1666,11 @@ final class SoftwarePlaybackHost {
             #if !targetEnvironment(simulator)
             if #available(tvOS 26, iOS 26, macOS 26, visionOS 26, *) {
                 let interval = frameRate.flatMap { $0.isFinite && $0 > 0 ? 1 / $0 : nil } ?? 1.0 / 25
-                let stage = FrameToneMapper(felPlan: felPlan, frameInterval: interval)
+                // Stripping removes every HDR10+ attachment below, so generated metadata would never
+                // arrive and the frames would go out unmapped without it.
+                var stagePlan = felPlan
+                if stripsHDR10Plus { stagePlan.generatesHDR10Plus = false }
+                let stage = FrameToneMapper(felPlan: stagePlan, frameInterval: interval)
                 // Synchronous, with the disable's reason: no new composition is queued once the stage
                 // gives up. Both die with this host; weakly all the same.
                 stage.onFELDisable = { [weak dual] reason in dual?.forceBaseLayer(reason: reason) }

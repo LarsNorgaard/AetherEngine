@@ -7,6 +7,9 @@ struct DualLayerHDR10Plan: Equatable, Sendable {
     var height: Int
     /// The display's peak luminance in nit, from `VideoProcessingOptions.targetPeakNits`.
     var targetPeakNits: Double
+    /// Send each composed frame unmapped with HDR10+ metadata generated for it, and leave the tone map to
+    /// the display (`VideoProcessingOptions.generatesHDR10Plus`). A frame it cannot describe is mapped.
+    var generatesHDR10Plus = false
 }
 
 /// Whether a Profile 7 FEL load takes the FEL-to-HDR10 path (compose both layers, tone map to the
@@ -56,7 +59,8 @@ enum DualLayerHDR10RouteDecision: Equatable {
         guard !wirelessAirPlayRoute else { return .notTaken(.wirelessAirPlayRoute) }
         guard !demuxedAudioLive else { return .notTaken(.demuxedAudioLive) }
         return .taken(DualLayerHDR10Plan(width: width, height: height,
-                                         targetPeakNits: options.targetPeakNits))
+                                         targetPeakNits: options.targetPeakNits,
+                                         generatesHDR10Plus: options.generatesHDR10Plus))
     }
 
     /// What an in-session rebuild hands the next software host. The option turned off builds no
@@ -79,6 +83,9 @@ enum DualLayerHDR10RouteDecision: Equatable {
         switch self {
         case .notTaken(.preferenceOff):
             return nil
+        case let .taken(plan) where plan.generatesHDR10Plus:
+            return "[DualLayerHDR10] taken: \(plan.width)x\(plan.height), composed FEL with generated HDR10+, "
+                + "no tone map, strip RPU, present HDR10"
         case let .taken(plan):
             return String(format: "[DualLayerHDR10] taken: %dx%d, tone map composed FEL to %g nit, strip RPU, present HDR10",
                           plan.width, plan.height, plan.targetPeakNits)

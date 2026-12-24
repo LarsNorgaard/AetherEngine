@@ -2960,9 +2960,17 @@ public struct VideoProcessingOptions: Sendable, Equatable {
     /// Dolby Vision sources are unaffected.
     public var tonemapsHDR10: Bool = true
 
+    /// Whether a composed Profile 7 FEL frame on a display without Dolby Vision goes out with HDR10+
+    /// metadata generated for it, instead of being tone mapped to `targetPeakNits`: the display then maps
+    /// the full picture itself, scene by scene. Only for a display that supports HDR10+, which tvOS does
+    /// not report; any other maps the picture from its static HDR10 metadata. A title with HDR10+ of its
+    /// own never gets generated metadata, and nor does a load with `hdr10PlusHandling` `.strip`.
+    public var generatesHDR10Plus: Bool = false
+
     public init(targetPeakNits: Double, followsDolbyVisionLevel1: Bool = true,
                 convertsDolbyVisionProfile5: Bool = true, convertsDolbyVisionProfile8: Bool = true,
-                tonemapsHDR10: Bool = true) {
+                tonemapsHDR10: Bool = true, generatesHDR10Plus: Bool = false) {
+        self.generatesHDR10Plus = generatesHDR10Plus
         self.targetPeakNits = targetPeakNits
         self.followsDolbyVisionLevel1 = followsDolbyVisionLevel1
         self.convertsDolbyVisionProfile5 = convertsDolbyVisionProfile5

@@ -1,84 +1,87 @@
 import Foundation
 import AetherLibavutil
 
-/// Generated ST 2094-40 (HDR10+) dynamic metadata for a frame the engine composed itself.
+/// Generated ST 2094-40 (HDR10+) dynamic metadata for a composed FEL frame whose stream has none.
 ///
-/// A Dolby Vision title without HDR10+ in its base layer arrives on the software host's FEL route
-/// as a composed frame plus the RPU's own scene statistics, and the display gets static HDR10
-/// only: its tone mapping then has no per-scene guidance. This generator turns the RPU's Level 1
-/// statistics into the ST 2094-40 (application type 4) message the same display would have
-/// received from an HDR10+ stream, in the shape `kCMSampleAttachmentKey_HDR10PlusPerFrameData`
-/// documents: the registered T.35 bytes from the country code (0xB5) on, ready for
-/// `SampleBufferRenderer` to attach to the frame. An HDR10+ receiver (the TV) then tone maps each
-/// scene from its own statistics, the receiver-applies-it-once contract CB1's HDR10+ recipe
-/// states for generated metadata.
+/// The message describes the frame and leaves the mapping to the display: HDR10+ Profile A, which has no
+/// tone curve (`tone_mapping_flag` 0) and names no target display (0). The pixels must then go out
+/// unmapped, or the picture is mapped twice.
 ///
-/// Level 1 only, one processing window (the whole frame): `MaxSCL` and `AverageMaxRGB` from the
-/// RPU's L1 `max_pq` / `avg_pq`, as normalized linear light with 1 equal to 10000 nit — ST 2094-40's
-/// 0.00001-step unit, which `AVDynamicHDRPlus` carries as rationals over 100000, and the wire holds
-/// as 17-bit codes (a tenth of a nit each). No distribution percentiles, no L2 tone-mapping curve:
-/// with `tone_mapping_flag` 0 the receiver applies its own scene curve from the statistics. A
-/// generated Bezier curve (CB1's fit) is a later chunk; this one reports the scene and leaves the
-/// mapping to the display.
-///
-/// The output is validated with the engine's own complete ST 2094-40 validation
-/// (`HDR10PlusMetadataScan.validT35`, the same check a stream's metadata must pass) before it
-/// leaves, so a message that would not survive the scan is never attached to a frame.
+/// It is written as application version 1, one window, with all nine distribution entries. An HDMI source
+/// cannot build the HDR10+ packet from fewer. In version 1 the second and third entry hold
+/// `DistributionY99` and `DistributionY100nit` instead of the 5th and 10th percentile.
 enum HDR10PlusGeneratedMetadata {
 
-    /// The field scale of `maxscl` / `average_maxrgb`: `AVDynamicHDRPlus` rationals over 100000.
-    private static let linearDen: Int32 = 100_000
-    /// The largest code a normalized linear-light field holds: 100000 × 0.00001 = 1.0 = 10000 nit.
-    private static let maxLinearCode: Int32 = 100_000
+    /// `AVDynamicHDRPlus` holds light as a fraction of 10000 nit, in steps of 1/100000 (0.1 nit).
+    private static let lightDenominator: Int32 = 100_000
 
-    /// The ST 2094-40 message for one frame's Dolby Vision Level 1 statistics, as T.35 bytes from
-    /// the country code on; nil when the values give no message that passes validation.
+    /// The message as the T.35 bytes `kCMSampleAttachmentKey_HDR10PlusPerFrameData` takes, from the country
+    /// code on. Nil when it does not pass the validation a stream's own metadata has to pass.
     ///
-    /// `l1MaxPQ` and `l1AvgPQ` are the frame's RPU L1 `max_pq` / `avg_pq` (12-bit PQ codes; the
-    /// frame's brightest and average level). `sourceMaxPQ` is the RPU's `source_max_pq`, the
-    /// mastering display's peak, which ST 2094-40's `targeted_system_display_maximum_luminance`
-    /// names; 0 (the RPU names none) falls back to full PQ, 10000 nit. The three `MaxSCL` channels
-    /// all carry the L1 maximum: the RPU's statistic is one value over the frame, not per channel,
-    /// and a display mapper reads the brightest of the three anyway.
-    static func coreMediaPayload(l1MaxPQ: UInt16, l1AvgPQ: UInt16, sourceMaxPQ: UInt16) -> Data? {
-        let maxCode = linearCode(pq12: l1MaxPQ)
-        // A scene's average never tops its maximum; an RPU that says otherwise is malformed, and
-        // the receiver must not see an average brighter than the frame's brightest pixel.
-        let averageCode = min(linearCode(pq12: l1AvgPQ), maxCode)
-        let masteringNits = sourceMaxPQ > 0 ? BT2390ToneCurve.nits(pq: Double(sourceMaxPQ) / 4095) : 10_000
-        // 27-bit field, 0.0001 nit per code; the RPU's own ceiling (PQ full scale) fits.
-        let displayCode = min((masteringNits * 10_000).rounded(), 100_000_000)
+    /// `l1MaxPQ` is the frame's Level 1 `max_pq` (12-bit PQ). It raises the brightest `MaxSCL` channel when
+    /// it is above every sample, since the sampling can miss a small highlight.
+    static func coreMediaPayload(statistics: HDR10PlusFrameStatistics, l1MaxPQ: UInt16?) -> Data? {
+        guard statistics.distribution.count == HDR10PlusFrameStatistics.percentages.count else { return nil }
 
-        var metadata = AVDynamicHDRPlus()
-        metadata.application_version = 0
-        metadata.num_windows = 1
-        metadata.targeted_system_display_maximum_luminance = AVRational(num: Int32(displayCode), den: 1)
-        metadata.targeted_system_display_actual_peak_luminance_flag = 0
-        metadata.mastering_display_actual_peak_luminance_flag = 0
-        var window = metadata.params.0
-        window.maxscl.0 = AVRational(num: maxCode, den: linearDen)
-        window.maxscl.1 = AVRational(num: maxCode, den: linearDen)
-        window.maxscl.2 = AVRational(num: maxCode, den: linearDen)
-        window.average_maxrgb = AVRational(num: averageCode, den: linearDen)
-        window.num_distribution_maxrgb_percentiles = 0
+        var maxSCL = statistics.maxSCL
+        if let l1MaxPQ {
+            let l1Peak = BT2390ToneCurve.nits(pq: Double(min(l1MaxPQ, 4095)) / 4095)
+            if l1Peak > maxSCL.max() {
+                if maxSCL.x == maxSCL.max() {
+                    maxSCL.x = l1Peak
+                } else if maxSCL.y == maxSCL.max() {
+                    maxSCL.y = l1Peak
+                } else {
+                    maxSCL.z = l1Peak
+                }
+            }
+        }
+
+        var window = AVHDRPlusColorTransformParams()
+        window.maxscl.0 = light(maxSCL.x)
+        window.maxscl.1 = light(maxSCL.y)
+        window.maxscl.2 = light(maxSCL.z)
+        window.average_maxrgb = light(min(statistics.averageMaxRGB, maxSCL.max()))
+        window.num_distribution_maxrgb_percentiles = UInt8(HDR10PlusFrameStatistics.percentages.count)
+        withUnsafeMutableBytes(of: &window.distribution_maxrgb) { storage in
+            let entries = storage.bindMemory(to: AVHDRPlusPercentile.self)
+            for (index, percentage) in HDR10PlusFrameStatistics.percentages.enumerated() {
+                let value: AVRational
+                switch index {
+                case 1: value = light(statistics.luminance99)
+                case 2:
+                    // A plain percentage in this slot, not light.
+                    let percent = min(max(statistics.percentAtOrBelow100Nits, 0), 100)
+                    value = AVRational(num: Int32(percent.rounded()), den: lightDenominator)
+                default: value = light(statistics.distribution[index])
+                }
+                entries[index].percentage = percentage
+                entries[index].percentile = value
+            }
+        }
         window.fraction_bright_pixels = AVRational(num: 0, den: 1000)
         window.tone_mapping_flag = 0
         window.color_saturation_mapping_flag = 0
+
+        var metadata = AVDynamicHDRPlus()
+        metadata.itu_t_t35_country_code = 0xB5
+        metadata.application_version = 1
+        metadata.num_windows = 1
+        // In nit, not in 0.0001 nit steps: streams carry 400 or 1000 here. 0 goes with having no curve.
+        metadata.targeted_system_display_maximum_luminance = AVRational(num: 0, den: 1)
+        metadata.targeted_system_display_actual_peak_luminance_flag = 0
+        metadata.mastering_display_actual_peak_luminance_flag = 0
         metadata.params.0 = window
 
-        guard let payload = HDR10PlusMetadataScan.coreMediaPayload(&metadata),
-              payload.withUnsafeBytes({ raw in
-                  raw.baseAddress.map {
-                      HDR10PlusMetadataScan.validT35($0.assumingMemoryBound(to: UInt8.self), raw.count)
-                  } ?? false
-              }) else { return nil }
-        return payload
+        guard let payload = HDR10PlusMetadataScan.coreMediaPayload(&metadata) else { return nil }
+        let valid = payload.withUnsafeBytes { raw -> Bool in
+            guard let base = raw.baseAddress else { return false }
+            return HDR10PlusMetadataScan.validT35(base.assumingMemoryBound(to: UInt8.self), raw.count)
+        }
+        return valid ? payload : nil
     }
 
-    /// One L1 PQ code (12 bits) to its normalized linear-light field code: nits through PQ, times
-    /// ten (0.1 nit per code), bounded by the field's 10000-nit ceiling.
-    private static func linearCode(pq12 code: UInt16) -> Int32 {
-        let nits = BT2390ToneCurve.nits(pq: Double(code) / 4095)
-        return Int32(min((nits * 10).rounded(), Double(maxLinearCode)))
+    private static func light(_ nits: Double) -> AVRational {
+        AVRational(num: Int32((min(max(nits, 0), 10_000) * 10).rounded()), den: lightDenominator)
     }
 }

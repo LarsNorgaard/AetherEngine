@@ -917,6 +917,8 @@ HDR10+ metadata (ST 2094-40) stays in the HEVC bitstream as user-data-registered
 - It is debounced across producer restarts, so a scrub does not re-fire it.
 - Hosts can drive an HDR10+ badge or analytics hook off the `$videoFormat` transition.
 
+**Generating HDR10+.** A Profile 7 FEL title without HDR10+ can get it generated per composed frame with `VideoProcessingOptions.generatesHDR10Plus`; see [`videoProcessing`](api.md#videoprocessing).
+
 **Removing HDR10+.** `LoadOptions.hdr10PlusHandling = .strip` presents an HDR10+ source as plain HDR10.
 
 - **Native path.** Before the packet is muxed (and in the keyframes of the I-frame playlist), the producer removes each SEI message that carries a valid ST 2094-40 payload (judged with the same validator the detection uses), and `AV_PKT_DATA_DYNAMIC_HDR10_PLUS` side data. Only those messages go. Mastering display, content light level, A53 captions and any other message in the same SEI unit stay, and a unit left with no message is dropped. This covers H.264 and HEVC, other codecs pass unchanged. A malformed packet passes unchanged.
