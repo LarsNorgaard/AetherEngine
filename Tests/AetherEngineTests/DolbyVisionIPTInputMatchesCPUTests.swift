@@ -78,7 +78,7 @@ struct DolbyVisionIPTInputMatchesCPUTests {
     /// one (the input maps in its own kernel and the tone map stage's per-channel pass is skipped). A low
     /// target puts most of the ramp above the knee. The mapped picture gets one code more of slack, because
     /// the curve's slope above the knee magnifies the error of the intensity.
-    @Test("the GPU kernel matches the CPU reference to within two codes in luma and four in chroma",
+    @Test("the GPU kernel matches the CPU reference to within two codes in luma and four in chroma, plus the dither",
           arguments: [(false, true), (true, true), (true, false)])
     @available(macOS 26, iOS 26, tvOS 26, visionOS 26, *)
     func gpuMatchesCPU(toneMapped: Bool, fuses: Bool) throws {
@@ -149,8 +149,11 @@ struct DolbyVisionIPTInputMatchesCPUTests {
             }
         }
         print("[DolbyVisionIPTInputMatchesCPUTests] worst luma \(worstLuma * 1023)/1023, chroma \(worstChroma * 1023)/1023")
-        #expect(worstLuma < (2.0 + slack) / 1023, "luma \(worstLuma * 1023) codes at \(lumaWhere)")
-        #expect(worstChroma < (4.0 + slack) / 1023, "chroma \(worstChroma * 1023) codes at \(chromaWhere)")
+        // The output dither (AE#957) can put a sample almost a whole video-range code off the value, where a
+        // plain round was at most half a code off. The bounds were set for the round, so they get that half.
+        let luma = 2.0 + slack + 0.5 * 1023 / 876, chroma = 4.0 + slack + 0.5 * 1023 / 896
+        #expect(worstLuma < luma / 1023, "luma \(worstLuma * 1023) codes at \(lumaWhere)")
+        #expect(worstChroma < chroma / 1023, "chroma \(worstChroma * 1023) codes at \(chromaWhere)")
     }
 
     @Test("a chain with the input and no parameters throws, and parameters are used for one frame only")

@@ -998,7 +998,8 @@ enum FrameChainShaderSource {
             float3 mean = s[b * 2] * frameChainChromaWeight(p, 0) + s[b * 2 + 1] * frameChainChromaWeight(p, 1)
                 + s[b * 2 + 4] * frameChainChromaWeight(p, 2) + s[b * 2 + 5] * frameChainChromaWeight(p, 3);
             float y = dot(mean, k.w);
-            uint2 cPos = uint2(gid.x * 2 + b, gid.y * 2);
+            // The chroma plane's own row (one per thread), the position the narrow kernel dithers at.
+            uint2 cPos = uint2(gid.x * 2 + b, gid.y);
             chroma[b * 2] = frameChainFoldedQuantize(k, p, (mean.b - y) * k.cbScale, p.cRange, p.cOffset,
                                                      cPos, uint2(1u, 0u));
             chroma[b * 2 + 1] = frameChainFoldedQuantize(k, p, (mean.r - y) * k.crScale, p.cRange, p.cOffset,
