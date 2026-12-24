@@ -64,13 +64,15 @@ class GitHub:
         return self.opener.open(request, timeout=60)
 
     def get(self, path):
-        # A watch lasts an hour or more, so one bad answer must not end it.
+        # A watch lasts an hour or more, so one bad answer must not end it. A 404 is retried like a
+        # transient error: the list endpoint can show a run a moment before the read endpoint can,
+        # and that gap must not end the fallback with a traceback.
         for attempt in range(6):
             try:
                 with self._open("GET", path) as response:
                     return json.load(response)
             except (urllib.error.URLError, TimeoutError, ConnectionError, json.JSONDecodeError) as error:
-                permanent = isinstance(error, urllib.error.HTTPError) and error.code in (401, 404, 422)
+                permanent = isinstance(error, urllib.error.HTTPError) and error.code in (401, 422)
                 if permanent or attempt == 5:
                     raise
                 time.sleep(10 * (attempt + 1))
@@ -155,7 +157,10 @@ class Fallback:
         if self.state_file:
             with open(self.state_file, "w") as file:
                 file.write(str(run_id))
-        run = self.api.run(run_id)
+        try:
+            run = self.api.run(run_id)
+        except urllib.error.HTTPError as error:
+            raise SystemExit(f"::error::GitHub lists run {run_id} but cannot read it ({error}).")
         self.say(f"Started on {runner}: {run['html_url']}")
         if run["head_sha"] != self.sha:
             self.cancel(run_id)

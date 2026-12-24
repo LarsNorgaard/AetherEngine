@@ -9,8 +9,10 @@ import shlex
 import tempfile
 import threading
 import unittest
+import urllib.error
 import zipfile
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from unittest import mock
 
 try:
     import yaml
@@ -201,6 +203,58 @@ class DownloadTests(unittest.TestCase):
             with open(target, "rb") as file:
                 self.assertEqual(file.read(), b"file")
         self.assertEqual(seen, [("/repos/o/r/x", "Bearer secret"), ("/storage", None)])
+
+
+class RetryTests(unittest.TestCase):
+    """The list endpoint can show a run before the read endpoint can: a 404 must be retried."""
+
+    def serve(self, handler):
+        server = HTTPServer(("127.0.0.1", 0), handler)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        return f"http://127.0.0.1:{server.server_port}"
+
+    def test_a_404_is_retried_until_the_run_is_readable(self):
+        calls = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                calls.append(self.path)
+                if len(calls) < 3:
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(b'{"id": 7}')
+
+            def log_message(self, *args):
+                pass
+
+        api = fallback.GitHub("secret", "o/r", self.serve(Handler))
+        with mock.patch("time.sleep"):
+            self.assertEqual(api.run(7), {"id": 7})
+        self.assertEqual(len(calls), 3)
+
+    def test_a_404_that_never_clears_still_fails(self):
+        calls = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                calls.append(self.path)
+                self.send_response(404)
+                self.end_headers()
+
+            def log_message(self, *args):
+                pass
+
+        api = fallback.GitHub("secret", "o/r", self.serve(Handler))
+        with mock.patch("time.sleep"):
+            with self.assertRaises(urllib.error.HTTPError):
+                api.run(7)
+        self.assertEqual(len(calls), 6)
 
 
 class FailureReportTests(unittest.TestCase):
