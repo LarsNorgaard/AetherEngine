@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Checks ci-mac-fallback.py against a made-up GitHub and clock. Takes under a second."""
+import contextlib
 import glob
 import importlib.util
+import io
 import os
 import shlex
 import tempfile
@@ -199,6 +201,46 @@ class DownloadTests(unittest.TestCase):
             with open(target, "rb") as file:
                 self.assertEqual(file.read(), b"file")
         self.assertEqual(seen, [("/repos/o/r/x", "Bearer secret"), ("/storage", None)])
+
+
+class FailureReportTests(unittest.TestCase):
+    """The run that did the work has its log behind a sign-in, so the report must name the failing tests."""
+
+    LOG = "\n".join("2026-12-24T01:02:03.4567890Z " + line for line in [
+        "\x1b[32m✔\x1b[0m Test \"fine\" passed after 0.1 seconds.",
+        "[AudioBridge] ERROR: a fine test's own log line",
+        "\x1b[31m✘\x1b[0m Test \"dither\" recorded an issue at A.swift:1:2: 50% off",
+        "/x/B.swift:3: error: -[Tests.B testC] : XCTAssertEqual failed",
+        "✘ Test run with 9 tests in 2 suites failed after 3 seconds with 1 issue.",
+    ] + ["noise"] * 400 + ["##[error]Process completed with exit code 1."])
+
+    def report(self, download):
+        class Api:
+            pass
+        Api.download = staticmethod(download)
+        out = io.StringIO()
+        with tempfile.TemporaryDirectory() as folder, contextlib.redirect_stdout(out):
+            fallback.print_failures(Api, [ended(GATE, "failure")], folder)
+        return out.getvalue()
+
+    def write_log(self, path, target):
+        with open(target, "w", encoding="utf-8") as file:
+            file.write(self.LOG)
+
+    def test_the_failing_tests_come_before_the_first_error_line_and_in_it(self):
+        before, _, after = self.report(self.write_log).partition("::error::")
+        annotation = after.splitlines()[0]
+        for text in (before, annotation):
+            self.assertIn("✘ Test \"dither\" recorded an issue at A.swift:1:2", text)
+            self.assertIn("-[Tests.B testC]", text)
+            self.assertNotIn("fine", text)
+            self.assertNotIn("2026-12-24T", text)
+        self.assertIn("50%25 off%0A", annotation)
+
+    def test_a_log_that_cannot_be_read_still_gives_the_error(self):
+        def refuse(path, target):
+            raise OSError("gone")
+        self.assertIn(f"::error::{GATE} failed in", self.report(refuse))
 
 
 class WorkflowTests(unittest.TestCase):

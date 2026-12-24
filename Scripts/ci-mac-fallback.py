@@ -20,6 +20,7 @@ Tests: Scripts/test_ci_mac_fallback.py.
 import argparse
 import json
 import os
+import re
 import shutil
 import sys
 import time
@@ -31,6 +32,12 @@ import zipfile
 HOSTED = "xcode-27"
 MACCI = "macci"
 REAL_FAILURES = ("failure", "timed_out", "startup_failure")
+
+# The time GitHub puts before each log line, and terminal colours.
+LOG_NOISE = re.compile(r"^\ufeff?\d{4}-\d\d-\d\dT[\d:.]+Z |\x1b\[[\d;]*[A-Za-z]")
+# Case matters: green tests print the engine's own "ERROR:" lines.
+FAILURE = re.compile(r"recorded an issue|^error: |:\d+: error: |^(##\[error\]|::error::)|Fatal error: |unexpected signal"
+                     r"|\*\* [A-Z -]+ FAILED \*\*|Test run with .* failed|Executed .* with [1-9]\d* failure")
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -216,20 +223,42 @@ class Fallback:
         return MACCI, run, jobs, run["conclusion"] == "success"
 
 
+def failure_lines(lines, limit=40):
+    """The lines that say what failed: Swift Testing issues, XCTest and compiler errors, crashes. A test
+    log has thousands of lines, and the failing ones are rarely among the last."""
+    found = []
+    for line in lines:
+        text = LOG_NOISE.sub("", line).strip()
+        if FAILURE.search(text) and text[:300] not in found:
+            found.append(text[:300])
+    return found[:limit]
+
+
+def annotation(text):
+    """Text for a `::error::` command, where a line break would end it."""
+    return text.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+
+
 def print_failures(api, jobs, folder):
     for job in really_failed(jobs):
         steps = [s["name"] for s in job.get("steps") or [] if s["conclusion"] in REAL_FAILURES]
-        print(f"::error::{job['name']} failed in: {', '.join(steps) or 'unknown step'}. {job['html_url']}")
         log = os.path.join(folder, f"job-{job['id']}.log")
+        lines = []
         try:
             api.download(f"/actions/jobs/{job['id']}/logs", log)
+            with open(log, encoding="utf-8", errors="replace") as file:
+                lines = file.read().splitlines()
         except OSError as error:
-            print(f"Its log could not be read: {error}")
-            continue
-        with open(log, encoding="utf-8", errors="replace") as file:
-            lines = file.read().splitlines()
+            print(f"The log of {job['name']} could not be read: {error}")
+        failures = failure_lines(lines)
         # The log holds its own `::error::` lines, which must not run as commands of this job.
         token = uuid.uuid4().hex
+        print(f"::stop-commands::{token}\nWhat failed in {job['name']}:")
+        print("\n".join(failures) or "(no failure line found in its log)")
+        print(f"::{token}::")
+        # The first few go into the annotation too: that is readable on the run's page without signing in.
+        summary = f"{job['name']} failed in: {', '.join(steps) or 'unknown step'}. {job['html_url']}"
+        print(f"::error::{annotation(chr(10).join([summary] + failures[:10]))}")
         print(f"::group::Last lines of {job['name']}\n::stop-commands::{token}")
         print("\n".join(lines[-300:]))
         print(f"::{token}::\n::endgroup::", flush=True)
