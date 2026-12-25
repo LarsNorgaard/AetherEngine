@@ -88,6 +88,13 @@ the public-API contract.
 
 ### Fixed
 
+- **A DTS-HD track that starts late goes to the receiver whole (tvOS, experimental).** When the first DTS packet
+  comes after the probe's budget, the track has no profile yet, and the engine sent only its DTS core for the
+  whole title. With `.dts` and `.dtsHD` both let through, such a track now takes the DTS-HD transport, which
+  carries plain DTS as well. Where the session refuses 192 kHz it still goes as its core. With
+  `audioBitstreamDecodesDTSX` it does too unless eight channels are granted, since it may be DTS:X. Not tested on
+  a receiver yet.
+
 - **Segments reused after a stop report their frame times (AE#1319, reported by @samimt55).** With
   `LoadOptions.retainsSessionCacheAfterStop`, the next load of the same source plays the kept segments, and its
   producer starts after them. Only the producer calls `NativeVideoFrameTimeObserver`, so the whole reused stretch

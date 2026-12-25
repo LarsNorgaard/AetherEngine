@@ -168,7 +168,7 @@ struct SpdifMuxerTests {
         #expect(core.codec(for: track("dts", "DTS-HD MA", false)) == .dts)
         #expect(lossless.codec(for: track("dts", "DTS-HD MA", false)) == .dtsHD)
         #expect(lossless.codec(for: track("dts", "DTS-HD MA + DTS:X", true)) == .dtsHD)
-        #expect(lossless.codec(for: track("dts", nil, true)) == .dts, "isDTSX alone is not what the factory sees")
+        #expect(lossless.codec(for: track("dts", "DTS", true)) == .dts, "isDTSX alone is not what the factory sees")
         #expect(lossless.codec(for: track("dts", "DTS", false)) == .dts)
         #expect(granted.codec(for: track("truehd", nil, false)) == .trueHD)
         #expect(core.codec(for: track("truehd", nil, false)) == nil)

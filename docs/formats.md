@@ -1631,6 +1631,7 @@ The older switches still work and map onto the set. `audioBitstreamPassthrough =
 | DTS core | stereo at the source rate | same |
 | DTS-HD MA / HRA, DTS:X | its DTS core, so the receiver shows DTS 5.1 | whole, as type IV at 192 kHz stereo. Each frame too large for that goes as its core. With `audioBitstreamDTSHDHighBitRate`, over eight channels at 192 kHz instead (below). Where the session refuses 192 kHz, its core, if `.dts` is in the set too |
 | DTS Express | not sent: it has no core, and the muxer refuses its frames | same |
+| DTS the probe saw no frame of (it starts late) | its DTS core | with `.dts` in the set too, over the DTS-HD transport, whichever kind it turns out to be. With `audioBitstreamDecodesDTSX`, its core, unless eight channels are granted. With `.dtsHD` alone it decodes |
 | TrueHD, with or without Atmos | not sent: the engine decodes it, its object renderer takes Atmos | whole, in Dolby MAT frames over eight channels at 192 kHz, if tvOS grants eight channels |
 
 Source rates other than 48 and 44.1 kHz (DTS 96/24, 32 kHz AC-3) have no transport and decode. TrueHD also goes at 96 kHz.

@@ -73,7 +73,7 @@ struct BitstreamPassthroughPolicy: Sendable, Equatable {
         case AV_CODEC_ID_EAC3 where codecs.contains(.eac3): codec = .eac3
         case AV_CODEC_ID_DTS:
             guard profile != AV_PROFILE_DTS_EXPRESS else { return nil }
-            if codecs.contains(.dtsHD), Self.dtsHDProfiles.contains(profile) {
+            if codecs.contains(.dtsHD), Self.dtsHDProfiles.contains(profile) || mayTurnOutDTSHD(profile) {
                 codec = dtsHDOverHighBitRate ? .dtsHDHighBitRate : .dtsHD
                 if codec == .dtsHD, keepsOffStereo(profile) { return nil }
             } else if keepsOffStereo(profile) {
@@ -97,7 +97,9 @@ struct BitstreamPassthroughPolicy: Sendable, Equatable {
     func codec(for codecID: AVCodecID, profile: Int32 = AV_PROFILE_UNKNOWN, sampleRate: Int) -> SpdifMuxer.Codec? {
         guard let codec = candidate(for: codecID, profile: profile, sampleRate: sampleRate) else { return nil }
         let rungs: [SpdifMuxer.Codec] = switch codec {
-        case .dtsHDHighBitRate: keepsOffStereo(profile) ? [codec] : [codec, .dtsHD, .dts]
+        case .dtsHDHighBitRate where keepsOffStereo(profile): [codec]
+        case .dtsHDHighBitRate where decodesDTSX && profile == AV_PROFILE_UNKNOWN: [codec, .dts]
+        case .dtsHDHighBitRate: [codec, .dtsHD, .dts]
         case .dtsHD: [.dtsHD, .dts]
         default: [codec]
         }
@@ -110,6 +112,14 @@ struct BitstreamPassthroughPolicy: Sendable, Equatable {
 
     private func keepsOffStereo(_ profile: Int32) -> Bool {
         decodesDTSX && Self.dtsXProfiles.contains(profile)
+    }
+
+    /// A DTS track whose first packet comes after the probe's budget has no profile, and the choice made
+    /// here holds for the whole title. The DTS-HD transport takes both answers: the muxer packs each frame
+    /// as it comes, a core alone included. Only with `.dts` in the set too, since the track may be plain DTS.
+    /// It may also be DTS:X, so under `decodesDTSX` it stays off the stereo transport and goes as its core.
+    private func mayTurnOutDTSHD(_ profile: Int32) -> Bool {
+        profile == AV_PROFILE_UNKNOWN && codecs.contains(.dts) && (dtsHDOverHighBitRate || !decodesDTSX)
     }
 
     private func carries(_ codec: SpdifMuxer.Codec, sampleRate: Int) -> Bool {
@@ -143,7 +153,7 @@ struct BitstreamPassthroughPolicy: Sendable, Equatable {
         case "eac3": return (AV_CODEC_ID_EAC3, AV_PROFILE_UNKNOWN, rate)
         case "truehd": return (AV_CODEC_ID_TRUEHD, AV_PROFILE_UNKNOWN, rate)
         case "dts", "dca":
-            let name = (track.profile ?? "").uppercased()
+            guard let name = track.profile?.uppercased() else { return (AV_CODEC_ID_DTS, AV_PROFILE_UNKNOWN, rate) }
             let profile: Int32 = name.contains("EXPRESS") ? AV_PROFILE_DTS_EXPRESS
                 : name.contains("DTS:X") ? (name.contains("IMAX") ? AV_PROFILE_DTS_HD_MA_X_IMAX : AV_PROFILE_DTS_HD_MA_X)
                 : name.contains("HD") ? AV_PROFILE_DTS_HD_MA : AV_PROFILE_DTS
