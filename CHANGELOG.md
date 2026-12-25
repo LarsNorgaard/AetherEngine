@@ -24,7 +24,9 @@ the public-API contract.
   displays the grade was made for. Each frame's L2 blocks now travel with its tone-map metadata, and the
   stage composes the signed trim curve CB1's LLDV→HDR10 output builds from the three primary words
   (slope, offset, power) after the BT.2390 roll-off, on the target's range: anchors bracketing the
-  configured target peak blend by PQ distance, anything outside takes the nearest anchor, and the shape
+  configured target peak blend by PQ distance, and a target below them all takes the lowest anchor. Above
+  them all the highest anchor fades to neutral at the master's peak, so a 2000 nit target gets about half
+  of a 1000 nit trim from a 4000 nit master, not all of it. The shape
   holds black, the target peak and both end tangents, so the roll-off's endpoints do not move. A source
   without L2 blocks (or neutral words) is bit-identical to before, and the trim only runs on the FEL
   path where an RPU carries it, on frames whose peak builds a curve.

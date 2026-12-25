@@ -57,13 +57,19 @@ struct DoviL2TrimShape: Equatable, Sendable {
     }
 
     /// The shape for a target display of `targetPeakNits`, out of the anchors an RPU carries
-    /// (`DoviL2TrimAnchor`). CB1's rule: two anchors that bracket the target blend by PQ distance,
-    /// a target outside the anchors takes the nearest one — never an extrapolation. Anchors whose
-    /// target peak is 0 name no display and are skipped; with none left there is no shape (nil), and
-    /// the caller keeps its base mapping.
+    /// (`DoviL2TrimAnchor`). CB1's rule: two anchors that bracket the target blend by PQ distance, and
+    /// a target below them all takes the lowest one.
     ///
-    /// Pure: the same anchors and target always give the same shape, so it is testable without a GPU.
-    static func select(anchors: [DoviL2TrimAnchor], targetPeakNits: Double) -> DoviL2TrimShape? {
+    /// Above them all, the master is the upper end: a display as bright as the master needs no trim, so
+    /// the highest anchor fades to neutral on the way up to `sourceMaxPQ` (the RPU's `source_max_pq`,
+    /// 12-bit). With no known master (0), or one no brighter than that anchor, the anchor holds.
+    ///
+    /// Anchors whose target peak is 0 name no display and are skipped; with none left there is no shape
+    /// (nil), and the caller keeps its base mapping.
+    ///
+    /// Pure: the same input always gives the same shape, so it is testable without a GPU.
+    static func select(anchors: [DoviL2TrimAnchor], targetPeakNits: Double,
+                       sourceMaxPQ: UInt16) -> DoviL2TrimShape? {
         guard targetPeakNits.isFinite, targetPeakNits > 0 else { return nil }
         let usable = anchors.filter { $0.targetMaxPQ > 0 }
         guard !usable.isEmpty else { return nil }
@@ -79,15 +85,22 @@ struct DoviL2TrimShape: Equatable, Sendable {
                 // this anchor at or above it, so the weight is 0...1 by construction.
                 let lowerPQ = Double(lower.targetMaxPQ) / 4095
                 let upperPQ = Double(anchor.targetMaxPQ) / 4095
-                let weight = (targetPQ - lowerPQ) / (upperPQ - lowerPQ)
-                let a = lower.shape, b = anchor.shape
-                return DoviL2TrimShape(slopeTrim: a.slopeTrim + (b.slopeTrim - a.slopeTrim) * weight,
-                                      offsetTrim: a.offsetTrim + (b.offsetTrim - a.offsetTrim) * weight,
-                                      powerTrim: a.powerTrim + (b.powerTrim - a.powerTrim) * weight)
+                return lower.shape.blended(to: anchor.shape,
+                                           weight: (targetPQ - lowerPQ) / (upperPQ - lowerPQ))
             }
             lower = anchor
         }
-        // Above every anchor: the highest one, no extrapolation.
-        return lower.shape
+        // Above every anchor: fade to neutral at the master's peak, if there is room up to it.
+        guard sourceMaxPQ > lower.targetMaxPQ else { return lower.shape }
+        let lowerPQ = Double(lower.targetMaxPQ) / 4095
+        let masterPQ = Double(sourceMaxPQ) / 4095
+        return lower.shape.blended(to: .neutral, weight: min((targetPQ - lowerPQ) / (masterPQ - lowerPQ), 1))
+    }
+
+    /// This shape at weight 0, `other` at 1, linear in between.
+    private func blended(to other: DoviL2TrimShape, weight: Double) -> DoviL2TrimShape {
+        DoviL2TrimShape(slopeTrim: slopeTrim + (other.slopeTrim - slopeTrim) * weight,
+                        offsetTrim: offsetTrim + (other.offsetTrim - offsetTrim) * weight,
+                        powerTrim: powerTrim + (other.powerTrim - powerTrim) * weight)
     }
 }

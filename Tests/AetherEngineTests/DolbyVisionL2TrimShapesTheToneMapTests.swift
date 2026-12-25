@@ -4,9 +4,9 @@ import Testing
 
 /// The CM2.9 Level 2 creative trim CB1's LLDV→HDR10 output shapes a software tone map with
 /// (`DoviL2TrimShape`): the signed curve holds black, the target peak and both end tangents, never folds
-/// the range, and leaves a picture without trims bit-identical. The selection follows CB1's rule — anchors
-/// bracketing the target blend by PQ distance, anything outside takes the nearest anchor, never an
-/// extrapolation.
+/// the range, and leaves a picture without trims bit-identical. The selection follows CB1's rule: anchors
+/// bracketing the target blend by PQ distance, a target below them all takes the lowest one, and above
+/// them all the highest one fades to neutral at the master's peak.
 @Suite("Dolby Vision L2 trims shape the FEL-to-HDR10 tone map (CB1)")
 struct DolbyVisionL2TrimShapesTheToneMapTests {
 
@@ -112,7 +112,7 @@ struct DolbyVisionL2TrimShapesTheToneMapTests {
 
     @Test func bracketedTargetsBlendByPQDistance() throws {
         let shape = try #require(DoviL2TrimShape.select(anchors: [Self.highAnchor, Self.lowAnchor],
-                                                       targetPeakNits: 600))
+                                                       targetPeakNits: 600, sourceMaxPQ: Self.pqCode(4000)))
         let targetPQ = BT2390ToneCurve.pq(nits: 600)
         let lowerPQ = Double(Self.lowAnchor.targetMaxPQ) / 4095
         let upperPQ = Double(Self.highAnchor.targetMaxPQ) / 4095
@@ -123,16 +123,40 @@ struct DolbyVisionL2TrimShapesTheToneMapTests {
         #expect(abs(shape.powerTrim - (a.powerTrim + (b.powerTrim - a.powerTrim) * weight)) < 1e-12)
     }
 
-    @Test func targetsOutsideTheAnchorsTakeTheNearestOne() throws {
-        let below = try #require(DoviL2TrimShape.select(anchors: [Self.lowAnchor, Self.highAnchor],
-                                                       targetPeakNits: 40))
-        #expect(below == Self.lowAnchor.shape)
+    /// Above every anchor the trim fades towards the master's peak, where a display needs none: a 1000 nit
+    /// anchor under a 4000 nit master is at about half strength for a 2000 nit target.
+    @Test func aTargetAboveTheAnchorsFadesTheHighestOneToNeutral() throws {
+        let anchors = [Self.lowAnchor, Self.highAnchor]
+        let high = Self.highAnchor.shape
+        let half = try #require(DoviL2TrimShape.select(anchors: anchors, targetPeakNits: 2000,
+                                                       sourceMaxPQ: Self.pqCode(4000)))
+        #expect(abs(half.offsetTrim / high.offsetTrim - 0.5) < 0.01)
+        #expect(abs(half.powerTrim / high.powerTrim - 0.5) < 0.01)
+        // At the master's peak and above it nothing is left, and the fade does not overshoot.
+        for nits in [4001.0, 10_000] {
+            let none = try #require(DoviL2TrimShape.select(anchors: anchors, targetPeakNits: nits,
+                                                           sourceMaxPQ: Self.pqCode(4000)))
+            #expect(abs(none.offsetTrim) < 1e-12)
+            #expect(abs(none.powerTrim) < 1e-12)
+        }
+    }
+
+    /// No room to fade in: the master is unknown (0), or no brighter than the highest anchor.
+    @Test(arguments: [0, 2000, 3079] as [UInt16])
+    func theHighestAnchorHoldsWithoutABrighterMaster(sourceMaxPQ: UInt16) throws {
+        #expect(Self.highAnchor.targetMaxPQ == 3079)
         let above = try #require(DoviL2TrimShape.select(anchors: [Self.lowAnchor, Self.highAnchor],
-                                                       targetPeakNits: 4000))
+                                                       targetPeakNits: 2000, sourceMaxPQ: sourceMaxPQ))
         #expect(above == Self.highAnchor.shape)
+    }
+
+    @Test func targetsBelowOrOnAnAnchorTakeThatOne() throws {
+        let below = try #require(DoviL2TrimShape.select(anchors: [Self.lowAnchor, Self.highAnchor],
+                                                       targetPeakNits: 40, sourceMaxPQ: Self.pqCode(4000)))
+        #expect(below == Self.lowAnchor.shape)
         // A target on an anchor takes that anchor's shape, to within the rounding of its 12-bit PQ code.
         let exact = try #require(DoviL2TrimShape.select(anchors: [Self.lowAnchor, Self.highAnchor],
-                                                        targetPeakNits: 1000))
+                                                        targetPeakNits: 1000, sourceMaxPQ: Self.pqCode(4000)))
         let high = Self.highAnchor.shape
         #expect(abs(exact.slopeTrim - high.slopeTrim) < 1e-4)
         #expect(abs(exact.offsetTrim - high.offsetTrim) < 1e-4)
@@ -141,12 +165,12 @@ struct DolbyVisionL2TrimShapesTheToneMapTests {
 
     @Test func unusableAnchorsAndTargetsGiveNoShape() {
         let blank = DoviL2TrimAnchor(targetMaxPQ: 0, slope: 2148, offset: 1948, power: 2088)
-        #expect(DoviL2TrimShape.select(anchors: [blank], targetPeakNits: 600) == nil)
-        #expect(DoviL2TrimShape.select(anchors: [], targetPeakNits: 600) == nil)
-        #expect(DoviL2TrimShape.select(anchors: [Self.lowAnchor], targetPeakNits: 0) == nil)
-        #expect(DoviL2TrimShape.select(anchors: [Self.lowAnchor], targetPeakNits: .nan) == nil)
+        #expect(DoviL2TrimShape.select(anchors: [blank], targetPeakNits: 600, sourceMaxPQ: 3696) == nil)
+        #expect(DoviL2TrimShape.select(anchors: [], targetPeakNits: 600, sourceMaxPQ: 3696) == nil)
+        #expect(DoviL2TrimShape.select(anchors: [Self.lowAnchor], targetPeakNits: 0, sourceMaxPQ: 3696) == nil)
+        #expect(DoviL2TrimShape.select(anchors: [Self.lowAnchor], targetPeakNits: .nan, sourceMaxPQ: 3696) == nil)
         // The unusable one is skipped, not blended in.
-        let shape = DoviL2TrimShape.select(anchors: [blank, Self.lowAnchor], targetPeakNits: 40)
+        let shape = DoviL2TrimShape.select(anchors: [blank, Self.lowAnchor], targetPeakNits: 40, sourceMaxPQ: 3696)
         #expect(shape == Self.lowAnchor.shape)
     }
 

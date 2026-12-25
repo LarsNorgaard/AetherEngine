@@ -498,7 +498,7 @@ final class FrameToneMapper: @unchecked Sendable {
                                            sourcePeak: peak.from, targetPeakNits: targetPeakNits)
         do {
             let built = try felChain(for: curve, source: source, width: picture.width, height: picture.height,
-                                     l2Trims: toneMap.l2Trims)
+                                     l2Trims: toneMap.l2Trims, sourceMaxPQ: toneMap.sourceMaxPQ)
             let (output, work) = try built.encode(input, picture: picture)
             built.attach(from: input, to: output)
             lastPassThroughNote = nil
@@ -558,12 +558,14 @@ final class FrameToneMapper: @unchecked Sendable {
     /// The FEL chain for this frame's curve at this size: built once, then retargeted per frame
     /// (`FrameChain.updateToneMap`), which reallocates nothing; rebuilt only when the size changes.
     /// `l2Trims` are the frame's CM2.9 Level 2 blocks: `DoviL2TrimShape.select` picks the shape for
-    /// this target peak and the chain composes it after the BT.2390 roll-off, so the creative trim
-    /// rides the same per-frame retarget as the curve (no trim blocks: neutral, the base curve alone).
+    /// this target peak and master (`sourceMaxPQ`), and the chain composes it after the BT.2390 roll-off,
+    /// so the creative trim rides the same per-frame retarget as the curve (no trim blocks: neutral, the
+    /// base curve alone).
     /// Throws when there is no Metal device, like the HDR10 chain.
     private func felChain(for curve: BT2390ToneCurve, source: HDR10StaticMetadata, width: Int, height: Int,
-                          l2Trims: [DoviL2TrimAnchor]) throws -> FrameChain {
-        let trim = DoviL2TrimShape.select(anchors: l2Trims, targetPeakNits: curve.targetPeakNits)
+                          l2Trims: [DoviL2TrimAnchor], sourceMaxPQ: UInt16) throws -> FrameChain {
+        let trim = DoviL2TrimShape.select(anchors: l2Trims, targetPeakNits: curve.targetPeakNits,
+                                          sourceMaxPQ: sourceMaxPQ)
         if let chain, chainSize.map({ $0 == (width, height) }) == true {
             try chain.updateToneMap(curve: curve, source: source, trim: trim)
             return chain
