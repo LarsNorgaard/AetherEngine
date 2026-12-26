@@ -201,8 +201,7 @@ struct DolbyVisionL2TrimShapesTheToneMapTests {
         #expect(DualLayerToneMapAttachment.decode(Data([0x41, 0x45, 0x54, 0x4D, 0x01, 0x01, 0x0F, 0x37,
                                                         0x05, 0xDC, 0x0D, 0xAC])) == nil)
         // A truncated table does too.
-        #expect(DualLayerToneMapAttachment.decode(Data([0x41, 0x45, 0x54, 0x4D, 0x02, 0x01, 0x0F, 0x37,
-                                                        0x05, 0xDC, 0x0D, 0xAC, 0x02, 0x00])) == nil)
+        #expect(DualLayerToneMapAttachment.decode(DualLayerToneMapAttachment.encode(values).dropLast()) == nil)
     }
 
     @Test func aFrameWithoutTrimsRoundTripsAsEmpty() {

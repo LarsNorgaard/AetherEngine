@@ -788,12 +788,13 @@ Without generated HDR10+ (below), a marked frame is never passed through raw: it
 
 **Generated HDR10+.** With `VideoProcessingOptions.generatesHDR10Plus` the stage skips the tone map and lets an HDR10+ display do it:
 
-- `HDR10PlusFrameStatistics` measures the composed frame on the CPU from a grid of about 32,000 pixels, without the black bars above and below. The RPU's Level 1 cannot replace this: it has no distribution, and its average is a mean of PQ values, not of light. Level 1's maximum only raises `MaxSCL` when the grid missed a small highlight.
+- `HDR10PlusFrameStatistics` measures the composed frame on the CPU from a grid of about 32,000 pixels, every other row shifted half a step so a thin upright highlight is not missed. The RPU's Level 5 active area says where the picture is. Without bars in Level 5, or without Level 5, the black rows above and below are found in the pixels. The RPU's Level 1 cannot replace this: it has no distribution, and its average is a mean of PQ values, not of light. Level 1's maximum only raises `MaxSCL` when the grid missed a small highlight.
 - The message is HDR10+ Profile A: application version 1, nine distribution entries, no tone curve, target luminance 0. The frame's pixels stay unmapped, or the picture would be mapped twice. Its static metadata names the master's peak (10,000 nit when the RPU names none).
 - The metadata travels with its frame through `PipelinedFrameStage` to `SampleBufferRenderer`, which attaches it.
 - A stream with its own HDR10+ never gets generated metadata: it refuses the route at load, or switches the stage off later. A load that strips HDR10+ keeps the tone map.
 - A frame that cannot be measured is tone mapped as usual, and the log says so once. After 48 frames one line gives the mean time per frame.
-- Each frame is measured alone, with no smoothing over time. Whether a display pumps in brightness because of that, and whether tvOS sends the metadata over HDMI, is not verified.
+- `HDR10PlusSceneLight` steadies the two values that describe a scene: `DistributionY99` is the scene's highest so far, `DistributionY100nit` its mean so far. A scene starts where the RPU raises `scene_refresh_flag`. Frames come in decode order, so each joins the scene its own time falls in. A stream that never raises the flag, and the frames after a base-layer frame until the next cut, keep their own values.
+- `MaxSCL`, the average and the other percentiles are always the frame's own. Whether a display still pumps in brightness, and whether tvOS sends the metadata over HDMI, is not verified.
 
 **Precision.** The composed frame is 10-bit PQ in a pixel buffer; the tone-map kernel decodes it to float in registers, applies BT.2390, and encodes 10-bit PQ out. The FEL chain's single stage fuses into the one kernel, so there is no intermediate texture; multi-stage chains use `rgba16Float` intermediates.
 

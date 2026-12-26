@@ -30,6 +30,11 @@ struct DualLayerFrameToneMapMetadata: Sendable, Equatable {
     /// RPU has no L2 blocks, in which case the tone map keeps its base BT.2390 shape. Defaults to
     /// empty so the members stay optional in that order.
     var l2Trims: [DoviL2TrimAnchor] = []
+    /// The RPU's Level 5 active area, nil when it carries none.
+    var activeArea: DoviActiveArea? = nil
+    /// The RPU's `scene_refresh_flag`: the frame starts a new scene. False on a frame that borrowed the
+    /// values of an earlier one.
+    var sceneRefresh: Bool = false
     /// True only on a delivered frame whose pixels went through the composer. Side data and
     /// compose requests carry false; bypass and fallback paths carry no metadata at all.
     var composed: Bool
@@ -81,6 +86,25 @@ struct DualLayerFrameToneMapMetadata: Sendable, Equatable {
     }
 }
 
+/// A Dolby Vision Level 5 block: how many pixels of black surround the picture on each side.
+struct DoviActiveArea: Sendable, Equatable {
+    var left: UInt16
+    var right: UInt16
+    var top: UInt16
+    var bottom: UInt16
+
+    /// The picture inside a frame of this size, its corner on an even position (4:2:0 chroma). Nil when
+    /// there are no bars, which is also what a stream writes that never measured them, and when the
+    /// offsets leave no picture.
+    func picture(width: Int, height: Int) -> (x: Int, y: Int, width: Int, height: Int)? {
+        guard left > 0 || right > 0 || top > 0 || bottom > 0 else { return nil }
+        let x = (Int(left) + 1) / 2 * 2, y = (Int(top) + 1) / 2 * 2
+        let inner = (width: width - Int(right) - x, height: height - Int(bottom) - y)
+        guard inner.width >= 2, inner.height >= 2 else { return nil }
+        return (x, y, inner.width, inner.height)
+    }
+}
+
 /// The buffer attachment that carries a composed frame's tone-map metadata across the decoder's
 /// `onFrame` boundary to the host's tone-mapping stage.
 ///
@@ -94,13 +118,16 @@ enum DualLayerToneMapAttachment {
     /// undocumented Dolby Vision keys in `DoviDisplayMetadata`.
     static let key = "AetherEngineFELToneMap"
 
-    /// 12 bytes of header — "AETM", version, flags (bit 0: composed), L1 max, L1 avg (0xFFFF when
-    /// absent), source max, all big endian — then the trim count and each CM2.9 L2 anchor as four
-    /// big-endian 16-bit words (target max, slope, offset, power). Version 1 payloads (the header
-    /// alone) read as absent: a frame from an older build in the same process does not exist, so
-    /// the version only ever moves forward with the code that writes it.
+    /// All big endian: 12 bytes of header ("AETM", version, flags, L1 max, L1 avg (0xFFFF when absent),
+    /// source max), the L5 active area as four 16-bit words (left, right, top, bottom, zero when absent),
+    /// then the trim count and each CM2.9 L2 anchor as four 16-bit words (target max, slope, offset,
+    /// power). An older version reads as absent: a frame from an older build in the same process does not
+    /// exist, so the version only ever moves forward with the code that writes it.
     private static let magic: [UInt8] = [0x41, 0x45, 0x54, 0x4D]
-    private static let version: UInt8 = 2
+    private static let version: UInt8 = 3
+    private static let composedFlag: UInt8 = 1, sceneRefreshFlag: UInt8 = 2, activeAreaFlag: UInt8 = 4
+    /// Where the trim count sits, behind the header and the active area.
+    private static let trimCountIndex = 20
     private static let absent16: UInt16 = 0xFFFF
     /// The most anchors one payload carries. CM2.9 streams carry a handful; an RPU with more keeps
     /// the lowest-target ones, the ones nearest any realistic display peak.
@@ -121,8 +148,15 @@ enum DualLayerToneMapAttachment {
 
     static func encode(_ metadata: DualLayerFrameToneMapMetadata) -> Data {
         var bytes = magic
-        bytes += [version, metadata.composed ? 1 : 0]
-        for value in [metadata.l1MaxPQ ?? absent16, metadata.l1AvgPQ ?? absent16, metadata.sourceMaxPQ] {
+        var flags: UInt8 = 0
+        if metadata.composed { flags |= composedFlag }
+        if metadata.sceneRefresh { flags |= sceneRefreshFlag }
+        if metadata.activeArea != nil { flags |= activeAreaFlag }
+        bytes += [version, flags]
+        let area = metadata.activeArea ?? DoviActiveArea(left: 0, right: 0, top: 0, bottom: 0)
+        let header: [UInt16] = [metadata.l1MaxPQ ?? absent16, metadata.l1AvgPQ ?? absent16, metadata.sourceMaxPQ,
+                                area.left, area.right, area.top, area.bottom]
+        for value in header {
             bytes += [UInt8(value >> 8), UInt8(value & 0xFF)]
         }
         // Sorted by target peak so the cap below drops the anchors farthest above any display.
@@ -138,18 +172,20 @@ enum DualLayerToneMapAttachment {
 
     static func decode(_ data: Data) -> DualLayerFrameToneMapMetadata? {
         let bytes = [UInt8](data)
-        guard bytes.count >= 12,
+        guard bytes.count > trimCountIndex,
               Array(bytes[0..<4]) == magic,
               bytes[4] == version,
-              bytes[5] <= 1 else { return nil }
+              bytes[5] <= composedFlag | sceneRefreshFlag | activeAreaFlag else { return nil }
         func u16(_ i: Int) -> UInt16 { UInt16(bytes[i]) << 8 | UInt16(bytes[i + 1]) }
+        let flags = bytes[5]
         let max = u16(6), avg = u16(8)
-        let count = bytes.count > 12 ? Int(bytes[12]) : 0
-        guard bytes.count == 13 + count * 8, count <= maxTrims else { return nil }
+        let firstTrim = trimCountIndex + 1
+        let count = Int(bytes[trimCountIndex])
+        guard bytes.count == firstTrim + count * 8, count <= maxTrims else { return nil }
         var trims: [DoviL2TrimAnchor] = []
         trims.reserveCapacity(count)
         for i in 0..<count {
-            let base = 13 + i * 8
+            let base = firstTrim + i * 8
             trims.append(DoviL2TrimAnchor(targetMaxPQ: u16(base), slope: u16(base + 2),
                                           offset: u16(base + 4), power: u16(base + 6)))
         }
@@ -158,7 +194,10 @@ enum DualLayerToneMapAttachment {
             l1AvgPQ: avg == absent16 ? nil : avg,
             sourceMaxPQ: u16(10),
             l2Trims: trims,
-            composed: bytes[5] == 1)
+            activeArea: flags & activeAreaFlag == 0 ? nil
+                : DoviActiveArea(left: u16(12), right: u16(14), top: u16(16), bottom: u16(18)),
+            sceneRefresh: flags & sceneRefreshFlag != 0,
+            composed: flags & composedFlag != 0)
     }
 }
 #endif

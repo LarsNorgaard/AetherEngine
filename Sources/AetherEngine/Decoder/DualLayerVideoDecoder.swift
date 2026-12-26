@@ -2028,7 +2028,10 @@ final class DualLayerVideoDecoder: VideoDecodingPipeline, @unchecked Sendable {
         // of its own (no surveyed stream does this) borrows without spending their budget.
         var resolvedToneMap = toneMap
         if let toneMap {
-            lastGoodToneMap = toneMap
+            // The scene starts at this frame, not at one that borrows its values.
+            var lent = toneMap
+            lent.sceneRefresh = false
+            lastGoodToneMap = lent
             borrowedToneMapRun = 0
         } else if let last = lastGoodToneMap {
             if usesPrevious {

@@ -182,6 +182,10 @@ final class FrameToneMapper: @unchecked Sendable {
     private var describedFrames = 0
     private var describeMs = 0.0
     private var undescribedNoted = false
+#if DualLayerDolbyVision
+    /// Steadies the generated HDR10+ over each scene.
+    private var sceneLight = HDR10PlusSceneLight()
+#endif
     private var _forcedCommandBufferError: Error?
 
     /// Test seam: stands in for the command buffer's error on every frame that completes while set.
@@ -275,7 +279,7 @@ final class FrameToneMapper: @unchecked Sendable {
         }
         #if DualLayerDolbyVision
         if case .fel = mode {
-            return beginFEL(input, picture: picture)
+            return beginFEL(input, pts: pts, picture: picture)
         }
         #endif
         guard case .hdr10(let plan) = mode else { return .passThrough }
@@ -466,12 +470,14 @@ final class FrameToneMapper: @unchecked Sendable {
     /// counted as a failure. A marked frame is never passed through raw; the shared checks above already
     /// returned `.passThrough` for one that is not PQ, not 4:2:0 or odd-sized, and the host pipeline's
     /// pass-through gate drops it there too. The caller holds `processLock`.
-    private func beginFEL(_ input: CVPixelBuffer, picture: FrameUpscaler.PictureRegion) -> PipelinedFrameStage.Begun {
+    private func beginFEL(_ input: CVPixelBuffer, pts: CMTime,
+                          picture: FrameUpscaler.PictureRegion) -> PipelinedFrameStage.Begun {
         guard let toneMap = DualLayerToneMapAttachment.read(from: input), toneMap.composed else {
+            sceneLight.reset()
             return .passThrough
         }
         if case .fel(let plan) = mode, plan.generatesHDR10Plus,
-           let described = describeForHDR10Plus(input, picture: picture, toneMap: toneMap) {
+           let described = describeForHDR10Plus(input, pts: pts, picture: picture, toneMap: toneMap) {
             return described
         }
         let source = toneMap.hdr10Source()
@@ -516,13 +522,23 @@ final class FrameToneMapper: @unchecked Sendable {
     /// tone maps it itself. Its static metadata names the master, not the target: nothing was mapped, and
     /// a display that ignores HDR10+ has only these values to go by. Nil when the frame cannot be
     /// described; the caller then maps it to the target. The caller holds `processLock`.
-    private func describeForHDR10Plus(_ input: CVPixelBuffer, picture: FrameUpscaler.PictureRegion,
+    private func describeForHDR10Plus(_ input: CVPixelBuffer, pts: CMTime, picture: FrameUpscaler.PictureRegion,
                                       toneMap: DualLayerFrameToneMapMetadata) -> PipelinedFrameStage.Begun? {
         let start = DispatchTime.now().uptimeNanoseconds
-        guard let statistics = HDR10PlusFrameStatistics.measure(input, x: picture.x, y: picture.y,
-                                                                width: picture.width, height: picture.height),
+        // The stream's own active area knows the bars on all four sides, also in a scene too dark to see them.
+        let active = toneMap.activeArea?.picture(width: picture.width, height: picture.height)
+        let measured = HDR10PlusFrameStatistics.measure(input, x: picture.x + (active?.x ?? 0),
+                                                        y: picture.y + (active?.y ?? 0),
+                                                        width: active?.width ?? picture.width,
+                                                        height: active?.height ?? picture.height,
+                                                        findsBars: active == nil)
+        let statistics = measured.map {
+            sceneLight.steadied($0, at: pts.isNumeric ? pts.seconds : .nan, startsScene: toneMap.sceneRefresh)
+        }
+        guard let statistics,
               let payload = HDR10PlusGeneratedMetadata.coreMediaPayload(statistics: statistics,
                                                                         l1MaxPQ: toneMap.l1MaxPQ) else {
+            sceneLight.reset()
             if !undescribedNoted {
                 undescribedNoted = true
                 EngineLog.emit("[DualLayerHDR10] no HDR10+ metadata for a composed frame, tone mapping it instead",

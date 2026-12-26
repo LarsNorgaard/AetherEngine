@@ -17,8 +17,10 @@ the public-API contract.
   `VideoProcessingOptions.generatesHDR10Plus` (off by default) the engine measures each composed frame,
   attaches HDR10+ metadata (ST 2094-40, Profile A, no tone curve) and leaves the pixels unmapped, so an
   HDR10+ display does the mapping scene by scene. A title with HDR10+ of its own never gets generated
-  metadata. A frame that cannot be measured is tone mapped as before. How a display reacts to the
-  generated metadata is not measured yet.
+  metadata. A frame that cannot be measured is tone mapped as before. The measurement covers the picture
+  the Dolby Vision Level 5 active area names, without the black bars, and the two values that describe a
+  scene (Y99 and Y100nit) hold steady from cut to cut. How a display reacts to the generated metadata is
+  not measured yet.
 - **The FEL-to-HDR10 tone map honors the source's CM2.9 Level 2 creative trims.** The composed FEL
   frame was rolled off with BT.2390 alone, ignoring the creative trim blocks the RPU carries for the
   displays the grade was made for. Each frame's L2 blocks now travel with its tone-map metadata, and the
@@ -87,6 +89,11 @@ the public-API contract.
   `AETHER_BITSTREAM_REMOTEIO_MEDIA_CLOCK` replaces `AETHER_BITSTREAM_REMOTEIO_NO_MEDIA_CLOCK`.
 
 ### Fixed
+
+- **TrueHD audio starts at the right time after a seek in a Matroska file.** A seek often lands between two TrueHD
+  sync points. FFmpeg then skips ahead to the next one, but the first unit it returns kept the time of the first
+  unit it skipped, up to 107 ms early, and the sound could stay out of step until the next seek. The demuxer now
+  places that unit right before the one that follows it. Not tested on a device yet.
 
 - **A DTS-HD track that starts late goes to the receiver whole (tvOS, experimental).** When the first DTS packet
   comes after the probe's budget, the track has no profile yet, and the engine sent only its DTS core for the

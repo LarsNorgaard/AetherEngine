@@ -108,6 +108,67 @@ struct HDR10PlusGeneratedMetadataTests {
         #expect(HDR10PlusGeneratedMetadata.coreMediaPayload(statistics: blackMeasured, l1MaxPQ: 0) != nil)
     }
 
+    /// A dark picture's own black rows look like bars. A caller that knows the picture keeps them in.
+    @Test func aKnownPictureIsMeasuredWithItsOwnBlackRows() throws {
+        let buffer = try Self.frame(width: 640, height: 360) { _, y in (180..<300).contains(y) ? 723 : 64 }
+        let known = try #require(HDR10PlusFrameStatistics.measure(buffer, x: 0, y: 60, width: 640, height: 240,
+                                                                  findsBars: false))
+        #expect(abs(known.percentAtOrBelow100Nits - 50) < 0.01)
+        let guessed = try #require(HDR10PlusFrameStatistics.measure(buffer, x: 0, y: 60, width: 640, height: 240))
+        #expect(guessed.percentAtOrBelow100Nits == 0)
+    }
+
+    /// At 1920 wide the columns are 8 pixels apart: a line between them is seen by the shifted rows only.
+    @Test func aThinUprightHighlightIsNotMissed() throws {
+        let buffer = try Self.frame(width: 1920, height: 1080) { x, _ in (964..<966).contains(x) ? 723 : 200 }
+        let measured = try #require(HDR10PlusFrameStatistics.measure(buffer, x: 0, y: 0, width: 1920, height: 1080))
+        #expect(measured.maxSCL.x > 900)
+    }
+
+    // MARK: - The scene
+
+    @Test func aSceneKeepsItsHighestPeakAndItsMeanShare() {
+        var scene = HDR10PlusSceneLight()
+        let first = scene.steadied(Self.light(400, 90), at: 10, startsScene: true)
+        #expect(first.luminance99 == 400 && first.percentAtOrBelow100Nits == 90)
+        let second = scene.steadied(Self.light(800, 70), at: 10.04, startsScene: false)
+        #expect(second.luminance99 == 800 && second.percentAtOrBelow100Nits == 80)
+        let third = scene.steadied(Self.light(200, 80), at: 10.08, startsScene: false)
+        #expect(third.luminance99 == 800 && third.percentAtOrBelow100Nits == 80)
+        #expect(third.maxSCL == Self.statistics.maxSCL && third.distribution == Self.statistics.distribution
+                && third.averageMaxRGB == Self.statistics.averageMaxRGB, "the rest is the frame's own")
+
+        let cut = scene.steadied(Self.light(100, 99), at: 10.12, startsScene: true)
+        #expect(cut.luminance99 == 100 && cut.percentAtOrBelow100Nits == 99, "a cut starts over")
+    }
+
+    /// Frames come in decode order: one from before the cut can follow the frame that made it.
+    @Test func aFrameFromBeforeTheCutJoinsItsOwnScene() {
+        var scene = HDR10PlusSceneLight()
+        _ = scene.steadied(Self.light(800, 60), at: 10, startsScene: true)
+        _ = scene.steadied(Self.light(100, 99), at: 10.2, startsScene: true)
+        let late = scene.steadied(Self.light(300, 80), at: 10.1, startsScene: false)
+        #expect(late.luminance99 == 800 && late.percentAtOrBelow100Nits == 70)
+        let next = scene.steadied(Self.light(50, 99), at: 10.24, startsScene: false)
+        #expect(next.luminance99 == 100 && next.percentAtOrBelow100Nits == 99)
+    }
+
+    @Test func withoutAKnownSceneAFrameKeepsItsOwnValues() {
+        var scene = HDR10PlusSceneLight()
+        _ = scene.steadied(Self.light(800, 60), at: 10, startsScene: false)
+        #expect(scene.steadied(Self.light(100, 90), at: 10.04, startsScene: false) == Self.light(100, 90))
+
+        _ = scene.steadied(Self.light(800, 60), at: 10.08, startsScene: true)
+        #expect(scene.steadied(Self.light(100, 90), at: 600, startsScene: false) == Self.light(100, 90), "a seek")
+
+        _ = scene.steadied(Self.light(800, 60), at: 600.04, startsScene: true)
+        scene.reset()
+        #expect(scene.steadied(Self.light(100, 90), at: 600.08, startsScene: false) == Self.light(100, 90))
+        #expect(scene.steadied(Self.light(100, 90), at: .nan, startsScene: true) == Self.light(100, 90))
+    }
+
+    // MARK: - What cannot be measured
+
     @Test func aFrameItCannotReadIsNotMeasured() throws {
         var out: CVPixelBuffer?
         CVPixelBufferCreate(kCFAllocatorDefault, 64, 64, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, nil, &out)
@@ -118,6 +179,14 @@ struct HDR10PlusGeneratedMetadataTests {
     }
 
     // MARK: - Helpers
+
+    /// `statistics` with another Y99 (nit) and Y100nit (percent).
+    private static func light(_ luminance99: Double, _ percentAtOrBelow100Nits: Double) -> HDR10PlusFrameStatistics {
+        var light = statistics
+        light.luminance99 = luminance99
+        light.percentAtOrBelow100Nits = percentAtOrBelow100Nits
+        return light
+    }
 
     /// A neutral 10-bit video-range frame with `luma`'s codes.
     private static func frame(width: Int, height: Int, luma: (Int, Int) -> UInt16) throws -> CVPixelBuffer {

@@ -171,6 +171,28 @@ struct FELToneMapMetadataCorrelationTests {
                                                    composed: true)
         DualLayerToneMapAttachment.attach(sparse, to: buffer)
         #expect(DualLayerToneMapAttachment.read(from: buffer) == sparse)
+        // The active area and the scene start, each without the other.
+        var barred = values
+        barred.activeArea = DoviActiveArea(left: 2, right: 4, top: 276, bottom: 278)
+        DualLayerToneMapAttachment.attach(barred, to: buffer)
+        #expect(DualLayerToneMapAttachment.read(from: buffer) == barred)
+        var cut = marked
+        cut.sceneRefresh = true
+        DualLayerToneMapAttachment.attach(cut, to: buffer)
+        #expect(DualLayerToneMapAttachment.read(from: buffer) == cut)
+    }
+
+    @Test("the active area gives the picture between the bars, or nothing when there are none")
+    func activeAreaPicture() throws {
+        let letterbox = try #require(DoviActiveArea(left: 0, right: 0, top: 276, bottom: 276)
+            .picture(width: 3840, height: 2160))
+        #expect([letterbox.x, letterbox.y, letterbox.width, letterbox.height] == [0, 276, 3840, 1608])
+        // An odd offset moves inward to the next even position.
+        let odd = try #require(DoviActiveArea(left: 3, right: 5, top: 1, bottom: 0).picture(width: 100, height: 60))
+        #expect([odd.x, odd.y, odd.width, odd.height] == [4, 2, 91, 58])
+        #expect(DoviActiveArea(left: 0, right: 0, top: 0, bottom: 0).picture(width: 3840, height: 2160) == nil)
+        #expect(DoviActiveArea(left: 0, right: 0, top: 1080, bottom: 1080).picture(width: 3840, height: 2160) == nil)
+        #expect(DoviActiveArea(left: 65_535, right: 0, top: 0, bottom: 0).picture(width: 3840, height: 2160) == nil)
     }
 
     @Test("a malformed marker reads as absent, never as a guess")
@@ -298,8 +320,10 @@ struct FELToneMapMetadataCorrelationTests {
         let deliveries = MarkerDeliveries()
         let decoder = Self.decoder(composer: SucceedingComposer(), recordingInto: deliveries)
         defer { decoder.close() }
+        var first = Self.toneMap(l1Max: 2081, l1Avg: 1500, sourceMax: 3079)
+        first.sceneRefresh = true
         decoder.seedRPUForTesting(pts: Self.pts(0), params: Self.params(), displayMetadataNAL: [0x7C, 0x01],
-                                  toneMap: Self.toneMap(l1Max: 2081, l1Avg: 1500, sourceMax: 3079))
+                                  toneMap: first)
         decoder.seedRPUForTesting(pts: Self.pts(1), params: nil, displayMetadataNAL: nil, usesPrevious: true)
         for frame in 0..<2 {
             decoder.handleEnhancementLayerFrame(elBuffer: try #require(Self.makeBuffer()),
@@ -312,6 +336,8 @@ struct FELToneMapMetadataCorrelationTests {
         #expect(got.count == 2)
         #expect(got[1].marker?.composed == true)
         #expect(got[1].marker?.l1MaxPQ == 2081 && got[1].marker?.l1AvgPQ == 1500)
+        #expect(got[0].marker?.sceneRefresh == true)
+        #expect(got[1].marker?.sceneRefresh == false, "the scene starts once, at the frame that says so")
     }
 
     @Test("a missing RPU borrows the tone map for three frames, then bypasses unmarked")

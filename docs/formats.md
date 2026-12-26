@@ -1153,6 +1153,12 @@ The real frame before a fill is written one frame long, ending where the silence
 
 Each fill logs `AE#1262 … silent … frame(s) before …s` (the first three, then every hundredth).
 
+### TrueHD after a seek in Matroska
+
+A seek often lands between two TrueHD major syncs, up to 128 units (107 ms) apart. FFmpeg's `mlp_parser` skips ahead to the next one, but the first unit it returns keeps the time of the first unit it skipped. An audio clock that starts on that unit stays early.
+
+The demuxer holds the first TrueHD packet after a seek until the next one arrives (`TrueHDSeekStampRepair`). When the two are 4 to 150 ms further apart than one unit lasts, it places the first right before the second. Packets of other tracks that arrive in between wait too, at most 64 packets in all, so their order does not change. Only Matroska is handled. Unit-tested, not measured on a real file yet.
+
 ### Audio shaping
 
 `LoadOptions.audioShaping` / `setAudioShaping(_:)` (AE#923) shape the decoded PCM before it is re-encoded (loopback) or rendered (software host, FFmpeg audio-only host). Six settings, in any combination:

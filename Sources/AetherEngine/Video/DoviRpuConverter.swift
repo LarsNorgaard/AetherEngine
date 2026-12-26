@@ -226,8 +226,16 @@ public enum DoviRpuConverter {
         trims.sort { $0.targetMaxPQ < $1.targetMaxPQ }
         let sourceMax = dm.pointee.source_max_pq
         guard l1Max != nil || sourceMax > 0 else { return nil }
+        var area: DoviActiveArea?
+        if let l5 = dm.pointee.dm_data.level5 {
+            area = DoviActiveArea(left: UInt16(clamping: l5.pointee.active_area_left_offset),
+                                  right: UInt16(clamping: l5.pointee.active_area_right_offset),
+                                  top: UInt16(clamping: l5.pointee.active_area_top_offset),
+                                  bottom: UInt16(clamping: l5.pointee.active_area_bottom_offset))
+        }
         return DualLayerFrameToneMapMetadata(l1MaxPQ: l1Max, l1AvgPQ: l1Avg, sourceMaxPQ: sourceMax,
-                                             l2Trims: trims, composed: false)
+                                             l2Trims: trims, activeArea: area,
+                                             sceneRefresh: dm.pointee.scene_refresh_flag != 0, composed: false)
     }
     #endif
 

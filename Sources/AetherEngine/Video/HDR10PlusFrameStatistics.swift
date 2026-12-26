@@ -36,9 +36,11 @@ struct HDR10PlusFrameStatistics: Equatable, Sendable {
     private static let nits: [Double] = (0..<1024).map { BT2390ToneCurve.nits(pq: Double($0) / 1023) }
 
     /// Measures the given part of a 10-bit 4:2:0 PQ BT.2020 frame. Black bars above and below the picture
-    /// are left out, since they would pull the average and every percentile down. Nil for any other pixel
-    /// format, or a region outside the buffer.
-    static func measure(_ buffer: CVPixelBuffer, x: Int, y: Int, width: Int, height: Int) -> HDR10PlusFrameStatistics? {
+    /// are left out, since they would pull the average and every percentile down. `findsBars` false measures
+    /// the region as given, for a caller that knows where the picture is: a dark scene's own black rows then
+    /// stay in. Nil for any other pixel format, or a region outside the buffer.
+    static func measure(_ buffer: CVPixelBuffer, x: Int, y: Int, width: Int, height: Int,
+                        findsBars: Bool = true) -> HDR10PlusFrameStatistics? {
         let fullRange: Bool
         switch CVPixelBufferGetPixelFormatType(buffer) {
         case kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange: fullRange = false
@@ -59,6 +61,9 @@ struct HDR10PlusFrameStatistics: Equatable, Sendable {
         let stepY = max(2, (height / rows + 1) / 2 * 2)
         let sampleX = Array(stride(from: x, to: x + width, by: stepX))
         let sampleY = Array(stride(from: y, to: y + height, by: stepY))
+        // Every other row samples half a step to the side, so a thin upright highlight cannot fall between
+        // the columns of every row. Zero where the grid is already dense.
+        let shift = stepX / 4 * 2
 
         let lumaBlack = fullRange ? 0 : 64
         let lumaScale = fullRange ? 1023.0 : 876.0
@@ -72,8 +77,8 @@ struct HDR10PlusFrameStatistics: Equatable, Sendable {
             return sampleX.allSatisfy { Int(line[$0] >> 6) <= lumaBlack + barTolerance }
         }
         // A frame that is black all over has no bars: it is measured as it is.
-        let first = sampleY.firstIndex { !isBar($0) } ?? 0
-        let last = sampleY.lastIndex { !isBar($0) } ?? sampleY.count - 1
+        let first = findsBars ? sampleY.firstIndex { !isBar($0) } ?? 0 : 0
+        let last = findsBars ? sampleY.lastIndex { !isBar($0) } ?? sampleY.count - 1 : sampleY.count - 1
 
         var histogram = [Int](repeating: 0, count: 1024)
         var luminanceHistogram = [Int](repeating: 0, count: luminanceBins)
@@ -82,10 +87,14 @@ struct HDR10PlusFrameStatistics: Equatable, Sendable {
         var dark = 0
         var count = 0
         nits.withUnsafeBufferPointer { nits in
-            for row in sampleY[first...last] {
+            for index in first...last {
+                let row = sampleY[index]
+                let offset = index % 2 == 0 ? 0 : shift
                 let luma = lumaRow(row)
                 let chroma = chromaBase.advanced(by: row / 2 * chromaStride).assumingMemoryBound(to: UInt16.self)
-                for column in sampleX {
+                for start in sampleX {
+                    let column = start + offset
+                    guard column < x + width else { break }
                     let pair = column / 2 * 2
                     let yPrime = Double(Int(luma[column] >> 6) - lumaBlack) / lumaScale
                     let cb = Double(Int(chroma[pair] >> 6) - 512) / chromaScale

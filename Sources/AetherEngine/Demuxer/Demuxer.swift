@@ -578,6 +578,9 @@ public final class Demuxer: @unchecked Sendable {
     /// reposition and by `close()`. Guarded by `accessLock`.
     private var peekedPackets: [UnsafeMutablePointer<AVPacket>] = []
 
+    /// Puts the first TrueHD unit behind a Matroska seek on its own time. Guarded by `accessLock`.
+    private var trueHDSeekStamps = TrueHDSeekStampRepair()
+
     /// #407: video streams whose PTS `+genpts` invented out of decode order, because the container
     /// carries none of its own. Cleared on the way out of `readPacketLocked` so the decoder's reorder
     /// owns the presentation axis. Decided once at open, see `armGeneratedPTSSuppression`.
@@ -3965,7 +3968,7 @@ public final class Demuxer: @unchecked Sendable {
     private func readPacketLocked() throws -> UnsafeMutablePointer<AVPacket>? {
         while true {
             if let ready = releaseDolbyVisionBaseLocked() { return ready }
-            guard var read = try readDemuxedPacketLocked() else {
+            guard var read = try readStampedPacketLocked() else {
                 // The last base-layer pictures go out even if their enhancement units never came.
                 return releaseDolbyVisionBaseLocked(atEnd: true)
             }
@@ -4015,8 +4018,46 @@ public final class Demuxer: @unchecked Sendable {
         }
     }
 
+    /// `readDemuxedPacketLocked` through `trueHDSeekStamps`, which holds a few packets right after a seek and
+    /// none otherwise. A read that throws leaves them held for the next call. Caller holds `accessLock`.
+    private func readStampedPacketLocked() throws -> UnsafeMutablePointer<AVPacket>? {
+        while trueHDSeekStamps.isActive {
+            if let ready = trueHDSeekStamps.next() { return ready }
+            guard let packet = try readDemuxedPacketLocked() else { return trueHDSeekStamps.next(atEnd: true) }
+            trueHDSeekStamps.ingest(packet)
+        }
+        return try readDemuxedPacketLocked()
+    }
+
+    /// Frees what `trueHDSeekStamps` holds. Caller holds `accessLock`.
+    private func dropTrueHDSeekStampsLocked() {
+        for held in trueHDSeekStamps.drain() {
+            var packet: UnsafeMutablePointer<AVPacket>? = held
+            trackedPacketFree(&packet)
+        }
+    }
+
+    /// Watches the TrueHD tracks this demuxer reads from a Matroska file, whose parser a reposition just
+    /// restarted. Caller holds `accessLock`.
+    private func armTrueHDSeekStampsLocked() {
+        dropTrueHDSeekStampsLocked()
+        guard let ctx = formatContext, let name = containerFormatName,
+              VFWDecodeOrderPTSRepair.isMatroska(name) else { return }
+        var streams: [Int32: (tick: Double, unit: Double)] = [:]
+        for index in 0..<Int(ctx.pointee.nb_streams) {
+            guard let stream = ctx.pointee.streams[index], stream.pointee.discard != AVDISCARD_ALL,
+                  let par = stream.pointee.codecpar, par.pointee.codec_id == AV_CODEC_ID_TRUEHD else { continue }
+            let tb = stream.pointee.time_base
+            guard tb.num > 0, tb.den > 0 else { continue }
+            streams[Int32(index)] = (tick: Double(tb.num) / Double(tb.den),
+                                     unit: TrueHDSeekStampRepair.unitSeconds(sampleRate: par.pointee.sample_rate))
+        }
+        trueHDSeekStamps.arm(streams: streams)
+    }
+
     /// #651: drop half-joined subpicture units along with libavformat's own parser state.
     private func resetSubpictureAssembly() {
+        armTrueHDSeekStampsLocked()
         // Every caller is a place libavformat just dropped its read state (a seek, a flush): a base-layer picture
         // held for its enhancement unit belongs to the old position too.
         dropHeldDolbyVisionBaseLocked()
@@ -4234,7 +4275,9 @@ public final class Demuxer: @unchecked Sendable {
         let aim = timestamp &- margin
         noteCompositionRepairSeekLocked()
         guard beginByteSpaceRepositionLocked(ctx) else { return false }
-        return avformat_seek_file(ctx, streamIndex, Int64.min, aim, aim, 0) >= 0
+        guard avformat_seek_file(ctx, streamIndex, Int64.min, aim, aim, 0) >= 0 else { return false }
+        armTrueHDSeekStampsLocked()
+        return true
     }
 
     /// Seek on one stream's native timestamp axis, never before `timestamp`.
@@ -5117,6 +5160,7 @@ public final class Demuxer: @unchecked Sendable {
         while streamUsers > 0 { streamTableLock.wait() }
         streamTableLock.unlock()
         dropPeekedPacketsLocked()
+        dropTrueHDSeekStampsLocked()
         dropHeldDolbyVisionBaseLocked()
         doviLayers = nil
         doviJoinsEnhancement = false
